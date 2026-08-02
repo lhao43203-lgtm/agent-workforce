@@ -275,6 +275,192 @@ class Workforce:
             "compaction_count": employee["compaction_count"] if employee else None,
         }
 
+    def employee_status(self, employee_id: str) -> dict[str, Any]:
+        row = self._db().connection.execute(
+            "SELECT * FROM employees WHERE employee_id = ?", (employee_id,)
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("EMPLOYEE_NOT_FOUND", f"Unknown employee: {employee_id}")
+        return dict(row)
+
+    def record_compaction(
+        self,
+        *,
+        session_id: str,
+        source_item_id: str | None = None,
+        provisional_key: str | None = None,
+        trigger: str = "unknown",
+    ) -> dict[str, Any]:
+        if trigger not in {"manual", "auto", "unknown"}:
+            raise WorkforceError("INVALID_COMPACTION_TRIGGER", f"Unsupported trigger: {trigger}")
+        if not source_item_id and not provisional_key:
+            raise WorkforceError(
+                "INVALID_COMPACTION_EVENT",
+                "source_item_id or provisional_key is required",
+            )
+        database = self._db()
+        now = utc_now()
+        claim_token: str | None = None
+        with database.immediate() as connection:
+            employee = self._employee_for_session(connection, session_id, require_active=False)
+            if employee["kind"] != "ROOT":
+                return {
+                    "counted": False,
+                    "reason": "TEMP_SUBAGENT",
+                    "compaction_count": employee["compaction_count"],
+                    "rotation_triggered": False,
+                    "rotation_id": None,
+                }
+            if source_item_id:
+                existing = connection.execute(
+                    "SELECT * FROM compaction_events WHERE employee_id = ? AND source_item_id = ?",
+                    (employee["employee_id"], source_item_id),
+                ).fetchone()
+            else:
+                existing = connection.execute(
+                    "SELECT * FROM compaction_events WHERE employee_id = ? AND provisional_key = ?",
+                    (employee["employee_id"], provisional_key),
+                ).fetchone()
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE from_employee_id = ?",
+                (employee["employee_id"],),
+            ).fetchone()
+            if existing is not None:
+                if rotation is not None:
+                    action = connection.execute(
+                        """
+                        SELECT payload_json FROM outbox_actions
+                        WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                        """,
+                        (rotation["rotation_id"],),
+                    ).fetchone()
+                    if action:
+                        claim_token = json.loads(action["payload_json"]).get("claim_token")
+                return {
+                    "counted": False,
+                    "duplicate": True,
+                    "compaction_count": employee["compaction_count"],
+                    "rotation_triggered": rotation is not None,
+                    "rotation_id": rotation["rotation_id"] if rotation else None,
+                    "claim_token": claim_token,
+                }
+            if not (
+                employee["status"] == "ACTIVE"
+                and employee["session_status"] == "ACTIVE"
+                and employee["role_status"] == "ACTIVE"
+                and employee["active_employee_id"] == employee["employee_id"]
+                and employee["role_routing_epoch"] == employee["routing_epoch"]
+            ):
+                raise WorkforceError("STALE_EMPLOYEE", "A non-active employee cannot add compaction events")
+
+            connection.execute(
+                """
+                INSERT INTO compaction_events(
+                    event_id, employee_id, source_item_id, provisional_key,
+                    trigger, status, created_at, confirmed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("compact"),
+                    employee["employee_id"],
+                    source_item_id,
+                    provisional_key,
+                    trigger,
+                    "CONFIRMED" if source_item_id else "PROVISIONAL",
+                    now,
+                    now if source_item_id else None,
+                ),
+            )
+            count = connection.execute(
+                "SELECT COUNT(*) FROM compaction_events WHERE employee_id = ?",
+                (employee["employee_id"],),
+            ).fetchone()[0]
+            connection.execute(
+                """
+                UPDATE employees SET compaction_count = ?, updated_at = ?
+                WHERE employee_id = ? AND status = 'ACTIVE' AND routing_epoch = ?
+                """,
+                (count, now, employee["employee_id"], employee["routing_epoch"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_EMPLOYEE", "Employee changed while counting compaction")
+
+            rotation_id = None
+            triggered = False
+            if count >= 31:
+                rotation_id = new_id("rot")
+                claim_token = new_id("claim")
+                connection.execute(
+                    """
+                    UPDATE roles SET status = 'ROTATING', updated_at = ?
+                    WHERE role_id = ? AND status = 'ACTIVE'
+                      AND active_employee_id = ? AND routing_epoch = ?
+                    """,
+                    (now, employee["role_id"], employee["employee_id"], employee["routing_epoch"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("STALE_EMPLOYEE", "Role changed before rotation")
+                connection.execute(
+                    """
+                    UPDATE employees SET status = 'DRAINING', updated_at = ?
+                    WHERE employee_id = ? AND status = 'ACTIVE' AND routing_epoch = ?
+                    """,
+                    (now, employee["employee_id"], employee["routing_epoch"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("STALE_EMPLOYEE", "Employee changed before rotation")
+                connection.execute(
+                    """
+                    INSERT INTO rotations(
+                        rotation_id, role_id, from_employee_id, successor_generation_no,
+                        status, claim_token_hash, expected_routing_epoch, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'PREPARING', ?, ?, ?, ?)
+                    """,
+                    (
+                        rotation_id,
+                        employee["role_id"],
+                        employee["employee_id"],
+                        employee["generation_no"] + 1,
+                        content_hash(claim_token),
+                        employee["routing_epoch"],
+                        now,
+                        now,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO outbox_actions(
+                        action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                        status, available_at, created_at, updated_at
+                    ) VALUES (?, 'PREPARE_HANDOFF', ?, ?, ?, 'PENDING', ?, ?, ?)
+                    """,
+                    (
+                        new_id("action"),
+                        rotation_id,
+                        f"prepare:{rotation_id}",
+                        json_dumps(
+                            {
+                                "rotation_id": rotation_id,
+                                "role_id": employee["role_id"],
+                                "from_employee_id": employee["employee_id"],
+                                "claim_token": claim_token,
+                            }
+                        ),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                triggered = True
+            return {
+                "counted": True,
+                "duplicate": False,
+                "compaction_count": count,
+                "rotation_triggered": triggered,
+                "rotation_id": rotation_id,
+                "claim_token": claim_token,
+            }
+
     def create_task(
         self,
         *,
@@ -450,6 +636,650 @@ class Workforce:
         self.render_views()
         return self.get_task(task_id)
 
+    @staticmethod
+    def _task_snapshot(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "task_id": row["task_id"],
+            "objective": row["objective"],
+            "acceptance_criteria": json.loads(row["acceptance_json"]),
+            "owner_role_id": row["owner_role_id"],
+            "current_employee_id": row["current_employee_id"],
+            "status": row["status"],
+            "version": row["version"],
+            "checkpoint": row["checkpoint"],
+            "artifacts": json.loads(row["artifacts_json"]),
+            "verification": json.loads(row["verification_json"]),
+        }
+
+    def prepare_handoff(self, *, session_id: str, rotation_id: str) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            employee = self._employee_for_session(connection, session_id, require_active=False)
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?",
+                (rotation_id,),
+            ).fetchone()
+            if rotation is None:
+                raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            if rotation["from_employee_id"] != employee["employee_id"]:
+                raise WorkforceError("UNAUTHORIZED_HANDOFF", "Only the retiring employee may prepare this handoff")
+            existing = connection.execute(
+                "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
+                (rotation_id,),
+            ).fetchone()
+            if existing is not None:
+                pass
+            else:
+                if not (
+                    employee["status"] == "DRAINING"
+                    and employee["role_status"] == "ROTATING"
+                    and employee["active_employee_id"] == employee["employee_id"]
+                    and employee["role_routing_epoch"] == employee["routing_epoch"]
+                ):
+                    raise WorkforceError("INVALID_ROTATION_STATE", "The employee is not draining this role")
+                role = connection.execute(
+                    "SELECT * FROM roles WHERE role_id = ?",
+                    (employee["role_id"],),
+                ).fetchone()
+                handbook = connection.execute(
+                    "SELECT * FROM handbook_versions WHERE role_id = ? AND version = ?",
+                    (role["role_id"], role["handbook_version"]),
+                ).fetchone()
+                task_rows = connection.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE owner_role_id = ? AND current_employee_id = ?
+                      AND status NOT IN ('DONE', 'CANCELLED')
+                    ORDER BY task_id
+                    """,
+                    (role["role_id"], employee["employee_id"]),
+                ).fetchall()
+                tasks = [self._task_snapshot(row) for row in task_rows]
+                task_set = [{"task_id": item["task_id"], "version": item["version"]} for item in tasks]
+                task_set_hash = content_hash(task_set)
+                pending_messages = [
+                    {
+                        "message_id": row["message_id"],
+                        "sender_role_id": row["sender_role_id"],
+                        "task_id": row["task_id"],
+                        "body": row["body"],
+                        "status": row["status"],
+                    }
+                    for row in connection.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE recipient_role_id = ? AND status != 'ACKED'
+                        ORDER BY created_at, message_id
+                        """,
+                        (role["role_id"],),
+                    ).fetchall()
+                ]
+                handoff_version = 1
+                json_path = self.state_root / "handoffs" / role["role_id"] / f"generation-{employee['generation_no']}.json"
+                markdown_path = json_path.with_suffix(".md")
+                snapshot = {
+                    "schema_version": 1,
+                    "handoff_version": handoff_version,
+                    "rotation_id": rotation_id,
+                    "role": {
+                        "role_id": role["role_id"],
+                        "alias": role["alias"],
+                        "display_name": role["display_name"],
+                        "routing_epoch": role["routing_epoch"],
+                        "work_revision": role["work_revision"],
+                    },
+                    "from_employee": {
+                        "employee_id": employee["employee_id"],
+                        "generation_no": employee["generation_no"],
+                        "compaction_count": employee["compaction_count"],
+                    },
+                    "handbook": {
+                        "version": role["handbook_version"],
+                        "hash": role["handbook_hash"],
+                        "content": json.loads(handbook["body_json"]),
+                    },
+                    "tasks": tasks,
+                    "pending_messages": pending_messages,
+                    "decisions": [],
+                    "assumptions": [],
+                    "blockers": [],
+                    "risks": [],
+                    "next_actions": [
+                        {"task_id": item["task_id"], "checkpoint": item["checkpoint"]}
+                        for item in tasks
+                    ],
+                    "archive_cursor": {"employee_id": employee["employee_id"], "session_id": session_id},
+                }
+                connection.execute(
+                    """
+                    INSERT INTO handoffs(
+                        rotation_id, version, status, snapshot_json, json_path,
+                        markdown_path, created_at
+                    ) VALUES (?, ?, 'STAGING', ?, ?, ?, ?)
+                    """,
+                    (
+                        rotation_id,
+                        handoff_version,
+                        json_dumps(snapshot),
+                        str(json_path),
+                        str(markdown_path),
+                        now,
+                    ),
+                )
+                for item in tasks:
+                    connection.execute(
+                        """
+                        INSERT INTO handoff_tasks(
+                            rotation_id, handoff_version, task_id, task_version, snapshot_json
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rotation_id,
+                            handoff_version,
+                            item["task_id"],
+                            item["version"],
+                            json_dumps(item),
+                        ),
+                    )
+                connection.execute(
+                    """
+                    UPDATE employees SET status = 'QUIESCED', updated_at = ?
+                    WHERE employee_id = ? AND status = 'DRAINING' AND routing_epoch = ?
+                    """,
+                    (now, employee["employee_id"], employee["routing_epoch"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("STALE_EMPLOYEE", "Employee changed while freezing the handoff")
+                connection.execute(
+                    """
+                    UPDATE rotations
+                    SET work_revision = ?, task_set_hash = ?, handbook_version = ?,
+                        handbook_hash = ?, handoff_version = ?, updated_at = ?
+                    WHERE rotation_id = ? AND status = 'PREPARING'
+                    """,
+                    (
+                        role["work_revision"],
+                        task_set_hash,
+                        role["handbook_version"],
+                        role["handbook_hash"],
+                        handoff_version,
+                        now,
+                        rotation_id,
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("INVALID_ROTATION_STATE", "Rotation changed while freezing")
+        return self._seal_handoff(rotation_id)
+
+    @staticmethod
+    def _render_handoff_markdown(snapshot: dict[str, Any]) -> str:
+        role = snapshot["role"]
+        employee = snapshot["from_employee"]
+        lines = [
+            f"# Handoff: {role['display_name']}",
+            "",
+            f"- Role ID: `{role['role_id']}`",
+            f"- Retiring employee: `{employee['employee_id']}`",
+            f"- Generation: {employee['generation_no']}",
+            f"- Work revision: {role['work_revision']}",
+            "",
+            "## Tasks",
+            "",
+        ]
+        if not snapshot["tasks"]:
+            lines.append("No non-terminal tasks.")
+        for task in snapshot["tasks"]:
+            lines.extend(
+                [
+                    f"### {task['task_id']}",
+                    "",
+                    f"- Objective: {task['objective']}",
+                    f"- Status: {task['status']}",
+                    f"- Version: {task['version']}",
+                    f"- Checkpoint: {task['checkpoint'] or 'Not recorded'}",
+                    "",
+                ]
+            )
+        lines.extend(["## Pending messages", ""])
+        if not snapshot["pending_messages"]:
+            lines.append("No pending messages.")
+        for message in snapshot["pending_messages"]:
+            lines.append(f"- `{message['message_id']}` from `{message['sender_role_id']}`: {message['body']}")
+        return "\n".join(lines) + "\n"
+
+    def _seal_handoff(self, rotation_id: str) -> dict[str, Any]:
+        database = self._db()
+        row = database.connection.execute(
+            "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
+            (rotation_id,),
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("HANDOFF_NOT_FOUND", f"No handoff exists for {rotation_id}")
+        snapshot = json.loads(row["snapshot_json"])
+        json_text = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        markdown_text = self._render_handoff_markdown(snapshot)
+        digest = content_hash(json_text)
+        json_path = Path(row["json_path"])
+        markdown_path = Path(row["markdown_path"])
+        atomic_write_text(json_path, json_text)
+        atomic_write_text(markdown_path, markdown_text)
+        now = utc_now()
+        with database.immediate() as connection:
+            current = connection.execute(
+                "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
+                (rotation_id, row["version"]),
+            ).fetchone()
+            if current["status"] == "STAGING":
+                connection.execute(
+                    """
+                    UPDATE handoffs SET status = 'SEALED', content_hash = ?, sealed_at = ?
+                    WHERE rotation_id = ? AND version = ? AND status = 'STAGING'
+                    """,
+                    (digest, now, rotation_id, row["version"]),
+                )
+                connection.execute(
+                    """
+                    UPDATE rotations SET status = 'HANDOFF_READY', handoff_hash = ?, updated_at = ?
+                    WHERE rotation_id = ? AND status = 'PREPARING'
+                    """,
+                    (digest, now, rotation_id),
+                )
+                prepare_action = connection.execute(
+                    """
+                    SELECT * FROM outbox_actions
+                    WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                    """,
+                    (rotation_id,),
+                ).fetchone()
+                if prepare_action is None:
+                    raise WorkforceError("OUTBOX_MISSING", "Rotation claim token is unavailable")
+                claim_token = json.loads(prepare_action["payload_json"])["claim_token"]
+                connection.execute(
+                    "UPDATE outbox_actions SET status = 'DONE', updated_at = ? WHERE action_id = ?",
+                    (now, prepare_action["action_id"]),
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO outbox_actions(
+                        action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                        status, available_at, created_at, updated_at
+                    ) VALUES (?, 'SPAWN_SUCCESSOR', ?, ?, ?, 'PENDING', ?, ?, ?)
+                    """,
+                    (
+                        new_id("action"),
+                        rotation_id,
+                        f"spawn:{rotation_id}",
+                        json_dumps(
+                            {
+                                "rotation_id": rotation_id,
+                                "role_id": snapshot["role"]["role_id"],
+                                "claim_token": claim_token,
+                                "handoff_path": str(json_path),
+                                "handoff_hash": digest,
+                            }
+                        ),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+        rotation = database.connection.execute(
+            "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
+        ).fetchone()
+        sealed = database.connection.execute(
+            "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
+            (rotation_id, row["version"]),
+        ).fetchone()
+        return {
+            "rotation_id": rotation_id,
+            "status": sealed["status"],
+            "handoff_version": sealed["version"],
+            "handoff_hash": sealed["content_hash"],
+            "handbook_version": rotation["handbook_version"],
+            "handbook_hash": rotation["handbook_hash"],
+            "work_revision": rotation["work_revision"],
+            "task_set_hash": rotation["task_set_hash"],
+            "json_path": sealed["json_path"],
+            "markdown_path": sealed["markdown_path"],
+        }
+
+    def create_successor_candidate(self, *, rotation_id: str, session_id: str) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        employee_id = new_id("emp")
+        with database.immediate() as connection:
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?",
+                (rotation_id,),
+            ).fetchone()
+            if rotation is None:
+                raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            if rotation["status"] not in {"HANDOFF_READY", "SUCCESSOR_STARTED", "ACKED"}:
+                raise WorkforceError("INVALID_ROTATION_STATE", "The handoff is not ready for a successor")
+            attempt_no = connection.execute(
+                """
+                SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM employees
+                WHERE role_id = ? AND generation_no = ?
+                """,
+                (rotation["role_id"], rotation["successor_generation_no"]),
+            ).fetchone()[0]
+            connection.execute(
+                """
+                INSERT INTO employees(
+                    employee_id, role_id, generation_no, attempt_no, kind, status,
+                    routing_epoch, compaction_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'ROOT', 'PROVISIONING', ?, 0, ?, ?)
+                """,
+                (
+                    employee_id,
+                    rotation["role_id"],
+                    rotation["successor_generation_no"],
+                    attempt_no,
+                    rotation["expected_routing_epoch"] + 1,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO employee_sessions(
+                    session_id, employee_id, endpoint_kind, status, claim_token_hash,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'ROOT', 'STARTING', ?, ?, ?)
+                """,
+                (session_id, employee_id, rotation["claim_token_hash"], now, now),
+            )
+            if rotation["status"] == "HANDOFF_READY":
+                connection.execute(
+                    "UPDATE rotations SET status = 'SUCCESSOR_STARTED', updated_at = ? WHERE rotation_id = ?",
+                    (now, rotation_id),
+                )
+        return {
+            "employee_id": employee_id,
+            "role_id": rotation["role_id"],
+            "generation_no": rotation["successor_generation_no"],
+            "attempt_no": attempt_no,
+            "status": "PROVISIONING",
+        }
+
+    def claim_handoff(
+        self,
+        *,
+        session_id: str,
+        rotation_id: str,
+        claim_token: str,
+        acceptance: dict[str, Any],
+    ) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            candidate = self._employee_for_session(connection, session_id, require_active=False)
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?",
+                (rotation_id,),
+            ).fetchone()
+            if rotation is None:
+                raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            if rotation["status"] == "ACKED":
+                if rotation["successor_employee_id"] == candidate["employee_id"]:
+                    return {
+                        "rotation_id": rotation_id,
+                        "employee_id": candidate["employee_id"],
+                        "status": "ACKED",
+                    }
+                raise WorkforceError("HANDOFF_ALREADY_CLAIMED", "Another successor already claimed this handoff")
+            if rotation["status"] != "SUCCESSOR_STARTED":
+                raise WorkforceError("INVALID_ROTATION_STATE", "The rotation is not accepting claims")
+            if candidate["status"] != "PROVISIONING" or candidate["role_id"] != rotation["role_id"]:
+                raise WorkforceError("INVALID_SUCCESSOR", "This session is not a successor candidate")
+            if content_hash(claim_token) != rotation["claim_token_hash"]:
+                raise WorkforceError("INVALID_CLAIM_TOKEN", "The handoff claim token is invalid")
+            handoff = connection.execute(
+                "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
+                (rotation_id, rotation["handoff_version"]),
+            ).fetchone()
+            expected = {
+                "handoff_version": handoff["version"],
+                "handoff_hash": handoff["content_hash"],
+                "handbook_version": rotation["handbook_version"],
+                "handbook_hash": rotation["handbook_hash"],
+                "work_revision": rotation["work_revision"],
+                "task_set_hash": rotation["task_set_hash"],
+            }
+            if acceptance != expected:
+                raise WorkforceError(
+                    "HANDOFF_MISMATCH",
+                    "Successor acceptance does not match the sealed handoff",
+                    details={"expected": expected, "actual": acceptance},
+                )
+            connection.execute(
+                """
+                UPDATE rotations SET successor_employee_id = ?, status = 'ACKED', updated_at = ?
+                WHERE rotation_id = ? AND status = 'SUCCESSOR_STARTED'
+                  AND successor_employee_id IS NULL
+                """,
+                (candidate["employee_id"], now, rotation_id),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("HANDOFF_ALREADY_CLAIMED", "Another successor won the claim")
+            return {
+                "rotation_id": rotation_id,
+                "employee_id": candidate["employee_id"],
+                "status": "ACKED",
+            }
+
+    def commit_handoff(self, rotation_id: str) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?",
+                (rotation_id,),
+            ).fetchone()
+            if rotation is None:
+                raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            if rotation["status"] in {"ARCHIVE_PENDING", "ARCHIVED"}:
+                return self.role_status(rotation["role_id"])
+            if rotation["status"] != "ACKED":
+                raise WorkforceError("INVALID_ROTATION_STATE", "The successor has not acknowledged the handoff")
+            role = connection.execute("SELECT * FROM roles WHERE role_id = ?", (rotation["role_id"],)).fetchone()
+            old = connection.execute(
+                "SELECT * FROM employees WHERE employee_id = ?", (rotation["from_employee_id"],)
+            ).fetchone()
+            successor = connection.execute(
+                "SELECT * FROM employees WHERE employee_id = ?", (rotation["successor_employee_id"],)
+            ).fetchone()
+            handoff = connection.execute(
+                "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
+                (rotation_id, rotation["handoff_version"]),
+            ).fetchone()
+            if not (
+                role["status"] == "ROTATING"
+                and role["active_employee_id"] == old["employee_id"]
+                and role["routing_epoch"] == rotation["expected_routing_epoch"]
+                and role["work_revision"] == rotation["work_revision"]
+                and role["handbook_version"] == rotation["handbook_version"]
+                and role["handbook_hash"] == rotation["handbook_hash"]
+                and old["status"] == "QUIESCED"
+                and successor["status"] == "PROVISIONING"
+                and handoff["status"] == "SEALED"
+                and handoff["content_hash"] == rotation["handoff_hash"]
+            ):
+                raise WorkforceError("HANDOFF_STALE", "Role, employee, or handbook changed after handoff sealing")
+            task_rows = connection.execute(
+                """
+                SELECT * FROM tasks
+                WHERE owner_role_id = ? AND current_employee_id = ?
+                  AND status NOT IN ('DONE', 'CANCELLED')
+                ORDER BY task_id
+                """,
+                (role["role_id"], old["employee_id"]),
+            ).fetchall()
+            current_task_set = [
+                {"task_id": row["task_id"], "version": row["version"]} for row in task_rows
+            ]
+            if content_hash(current_task_set) != rotation["task_set_hash"]:
+                raise WorkforceError("HANDOFF_STALE", "Task membership or version changed after handoff sealing")
+
+            next_epoch = role["routing_epoch"] + 1
+            connection.execute(
+                """
+                UPDATE employees SET status = 'RETIRED', retired_at = ?, updated_at = ?
+                WHERE employee_id = ? AND status = 'QUIESCED' AND routing_epoch = ?
+                """,
+                (now, now, old["employee_id"], role["routing_epoch"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("HANDOFF_STALE", "Retiring employee changed during commit")
+            connection.execute(
+                "UPDATE employee_sessions SET status = 'CLOSED', updated_at = ? WHERE employee_id = ?",
+                (now, old["employee_id"]),
+            )
+            connection.execute(
+                """
+                UPDATE employees SET status = 'ACTIVE', routing_epoch = ?, started_at = ?, updated_at = ?
+                WHERE employee_id = ? AND status = 'PROVISIONING'
+                """,
+                (next_epoch, now, now, successor["employee_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("HANDOFF_STALE", "Successor changed during commit")
+            connection.execute(
+                "UPDATE employee_sessions SET status = 'ACTIVE', updated_at = ? WHERE employee_id = ? AND status = 'STARTING'",
+                (now, successor["employee_id"]),
+            )
+            connection.execute(
+                """
+                UPDATE roles
+                SET active_employee_id = ?, routing_epoch = ?, status = 'ACTIVE',
+                    work_revision = work_revision + 1, updated_at = ?
+                WHERE role_id = ? AND active_employee_id = ? AND routing_epoch = ?
+                  AND status = 'ROTATING' AND work_revision = ?
+                """,
+                (
+                    successor["employee_id"],
+                    next_epoch,
+                    now,
+                    role["role_id"],
+                    old["employee_id"],
+                    role["routing_epoch"],
+                    rotation["work_revision"],
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("HANDOFF_STALE", "Role changed during commit")
+
+            for task in task_rows:
+                next_version = task["version"] + 1
+                connection.execute(
+                    """
+                    UPDATE tasks SET current_employee_id = ?, version = ?, updated_at = ?
+                    WHERE task_id = ? AND version = ? AND current_employee_id = ?
+                    """,
+                    (
+                        successor["employee_id"],
+                        next_version,
+                        now,
+                        task["task_id"],
+                        task["version"],
+                        old["employee_id"],
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("HANDOFF_STALE", f"Task changed during commit: {task['task_id']}")
+                connection.execute(
+                    """
+                    INSERT INTO task_events(
+                        event_id, task_id, version, command_id, actor_employee_id,
+                        event_type, payload_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'REASSIGNED', ?, ?)
+                    """,
+                    (
+                        new_id("event"),
+                        task["task_id"],
+                        next_version,
+                        f"handoff:{rotation_id}:{task['task_id']}",
+                        successor["employee_id"],
+                        json_dumps(
+                            {
+                                "from_employee_id": old["employee_id"],
+                                "to_employee_id": successor["employee_id"],
+                                "rotation_id": rotation_id,
+                            }
+                        ),
+                        now,
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE message_deliveries
+                SET leased_employee_id = NULL, attempt_token = NULL, status = 'QUEUED',
+                    lease_until = NULL, delivered_at = NULL, updated_at = ?
+                WHERE recipient_role_id = ? AND status != 'ACKED'
+                """,
+                (now, role["role_id"]),
+            )
+            connection.execute(
+                "UPDATE messages SET status = 'QUEUED', updated_at = ? WHERE recipient_role_id = ? AND status != 'ACKED'",
+                (now, role["role_id"]),
+            )
+            connection.execute(
+                "UPDATE handoffs SET status = 'COMMITTED' WHERE rotation_id = ? AND version = ? AND status = 'SEALED'",
+                (rotation_id, handoff["version"]),
+            )
+            connection.execute(
+                "UPDATE rotations SET status = 'ARCHIVE_PENDING', updated_at = ? WHERE rotation_id = ? AND status = 'ACKED'",
+                (now, rotation_id),
+            )
+            old_session = connection.execute(
+                "SELECT session_id FROM employee_sessions WHERE employee_id = ? ORDER BY created_at LIMIT 1",
+                (old["employee_id"],),
+            ).fetchone()
+            archive_id = new_id("archive")
+            connection.execute(
+                """
+                INSERT INTO archives(
+                    archive_id, employee_id, status, manifest_json, native_thread_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'STAGING', '{}', ?, ?, ?)
+                """,
+                (archive_id, old["employee_id"], old_session["session_id"] if old_session else None, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO outbox_actions(
+                    action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                    status, available_at, created_at, updated_at
+                ) VALUES (?, 'ARCHIVE_EMPLOYEE', ?, ?, ?, 'PENDING', ?, ?, ?)
+                """,
+                (
+                    new_id("action"),
+                    archive_id,
+                    f"archive:{old['employee_id']}",
+                    json_dumps(
+                        {
+                            "archive_id": archive_id,
+                            "rotation_id": rotation_id,
+                            "employee_id": old["employee_id"],
+                            "thread_id": old_session["session_id"] if old_session else None,
+                        }
+                    ),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE outbox_actions SET status = 'DONE', updated_at = ?
+                WHERE aggregate_id = ? AND action_type IN ('PREPARE_HANDOFF', 'SPAWN_SUCCESSOR')
+                """,
+                (now, rotation_id),
+            )
+        self.render_views()
+        return self.role_status(rotation["role_id"])
+
     def send_message(
         self,
         *,
@@ -539,6 +1369,136 @@ class Workforce:
             )
             return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
 
+    def receive_messages(self, *, session_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        if limit < 1 or limit > 100:
+            raise WorkforceError("INVALID_LIMIT", "limit must be between 1 and 100")
+        database = self._db()
+        now = utc_now()
+        received: list[dict[str, Any]] = []
+        with database.immediate() as connection:
+            recipient = self._employee_for_session(connection, session_id)
+            rows = connection.execute(
+                """
+                SELECT m.*
+                FROM messages m
+                JOIN message_deliveries d
+                  ON d.message_id = m.message_id AND d.recipient_role_id = m.recipient_role_id
+                WHERE m.recipient_role_id = ? AND d.status = 'QUEUED'
+                ORDER BY m.created_at, m.message_id
+                LIMIT ?
+                """,
+                (recipient["role_id"], limit),
+            ).fetchall()
+            for message in rows:
+                attempt_token = new_id("attempt")
+                connection.execute(
+                    """
+                    UPDATE message_deliveries
+                    SET leased_employee_id = ?, attempt_token = ?, status = 'DELIVERED',
+                        attempt_count = attempt_count + 1, delivered_at = ?, updated_at = ?
+                    WHERE message_id = ? AND recipient_role_id = ? AND status = 'QUEUED'
+                    """,
+                    (
+                        recipient["employee_id"],
+                        attempt_token,
+                        now,
+                        now,
+                        message["message_id"],
+                        recipient["role_id"],
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    continue
+                connection.execute(
+                    "UPDATE messages SET status = 'DELIVERED', updated_at = ? WHERE message_id = ?",
+                    (now, message["message_id"]),
+                )
+                item = dict(message)
+                item["status"] = "DELIVERED"
+                item["attempt_token"] = attempt_token
+                received.append(item)
+        return received
+
+    def ack_message(
+        self,
+        *,
+        session_id: str,
+        message_id: str,
+        attempt_token: str,
+        handler: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        handler = handler.strip()
+        if not handler:
+            raise WorkforceError("INVALID_HANDLER", "handler is required")
+        database = self._db()
+        result_json = json_dumps(result)
+        now = utc_now()
+        with database.immediate() as connection:
+            recipient = self._employee_for_session(connection, session_id)
+            delivery = connection.execute(
+                """
+                SELECT d.*, m.status AS message_status
+                FROM message_deliveries d JOIN messages m ON m.message_id = d.message_id
+                WHERE d.message_id = ? AND d.recipient_role_id = ?
+                """,
+                (message_id, recipient["role_id"]),
+            ).fetchone()
+            if delivery is None:
+                raise WorkforceError("MESSAGE_NOT_FOUND", f"Unknown inbox message: {message_id}")
+            if delivery["leased_employee_id"] != recipient["employee_id"]:
+                raise WorkforceError("STALE_ATTEMPT", "The delivery belongs to another employee")
+            if delivery["attempt_token"] != attempt_token:
+                raise WorkforceError("INVALID_ATTEMPT_TOKEN", "The delivery attempt token does not match")
+
+            consumed = connection.execute(
+                """
+                SELECT result_json FROM consumed_messages
+                WHERE recipient_role_id = ? AND handler = ? AND message_id = ?
+                """,
+                (recipient["role_id"], handler, message_id),
+            ).fetchone()
+            if consumed is not None:
+                if consumed["result_json"] != result_json:
+                    raise WorkforceError(
+                        "IDEMPOTENCY_CONFLICT",
+                        "The message was already consumed with a different result",
+                    )
+                return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
+            if delivery["status"] != "DELIVERED":
+                raise WorkforceError("INVALID_DELIVERY_STATE", "The message is not awaiting acknowledgement")
+
+            connection.execute(
+                """
+                INSERT INTO consumed_messages(
+                    recipient_role_id, handler, message_id, result_json, consumed_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (recipient["role_id"], handler, message_id, result_json, now),
+            )
+            connection.execute(
+                """
+                UPDATE message_deliveries SET status = 'ACKED', acked_at = ?, updated_at = ?
+                WHERE message_id = ? AND recipient_role_id = ?
+                  AND leased_employee_id = ? AND attempt_token = ? AND status = 'DELIVERED'
+                """,
+                (
+                    now,
+                    now,
+                    message_id,
+                    recipient["role_id"],
+                    recipient["employee_id"],
+                    attempt_token,
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_ATTEMPT", "The delivery changed before acknowledgement")
+            connection.execute(
+                "UPDATE messages SET status = 'ACKED', updated_at = ? WHERE message_id = ?",
+                (now, message_id),
+            )
+            return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
+
     def force_replace_for_test(self, role_id: str, *, successor_session_id: str) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
@@ -595,6 +1555,22 @@ class Workforce:
                 """,
                 (successor_id, now, role_id, old_id, *sorted(TERMINAL_TASK_STATUSES)),
             )
+            connection.execute(
+                """
+                UPDATE message_deliveries
+                SET leased_employee_id = NULL, attempt_token = NULL, status = 'QUEUED',
+                    lease_until = NULL, delivered_at = NULL, updated_at = ?
+                WHERE recipient_role_id = ? AND status != 'ACKED'
+                """,
+                (now, role_id),
+            )
+            connection.execute(
+                """
+                UPDATE messages SET status = 'QUEUED', updated_at = ?
+                WHERE recipient_role_id = ? AND status != 'ACKED'
+                """,
+                (now, role_id),
+            )
         self.render_views()
         return self.role_status(role_id)
 
@@ -611,6 +1587,16 @@ class Workforce:
     def count_outbox(self, action_type: str) -> int:
         return self._db().connection.execute(
             "SELECT COUNT(*) FROM outbox_actions WHERE action_type = ?", (action_type,)
+        ).fetchone()[0]
+
+    def count_consumptions(self, message_id: str) -> int:
+        return self._db().connection.execute(
+            "SELECT COUNT(*) FROM consumed_messages WHERE message_id = ?", (message_id,)
+        ).fetchone()[0]
+
+    def count_rotations(self, role_id: str) -> int:
+        return self._db().connection.execute(
+            "SELECT COUNT(*) FROM rotations WHERE role_id = ?", (role_id,)
         ).fetchone()[0]
 
     def render_views(self) -> None:
