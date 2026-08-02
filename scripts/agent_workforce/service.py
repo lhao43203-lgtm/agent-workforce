@@ -23,6 +23,7 @@ MAX_BODY_CHARS = 100_000
 MAX_STATE_JSON_BYTES = 1_048_576
 MAX_COMMAND_ID_CHARS = 256
 MESSAGE_LEASE_SECONDS = 300
+CONTINUATION_HOLD_AT = "9999-12-31T23:59:59.999999Z"
 AUTO_GATE_STATUSES = {"UNVERIFIED", "READY", "DEGRADED", "DISABLED"}
 
 
@@ -574,6 +575,7 @@ class Workforce:
                 """
                 SELECT 1 FROM subagent_runs
                 WHERE parent_session_id = ? AND turn_id = ?
+                  AND status IN ('AUTHORIZED', 'ACTIVE')
                 LIMIT 1
                 """,
                 (parent_session_id, turn_id),
@@ -898,7 +900,7 @@ class Workforce:
                                 "claim_token": claim_token,
                             }
                         ),
-                        now,
+                        CONTINUATION_HOLD_AT,
                         now,
                         now,
                     ),
@@ -911,6 +913,46 @@ class Workforce:
                 "rotation_triggered": triggered,
                 "rotation_id": rotation_id,
                 "claim_token": claim_token,
+            }
+
+    def release_rotation_continuation(self, *, session_id: str) -> dict[str, Any]:
+        """Release the prepare job after the retiring root's one Stop continuation."""
+
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            employee = self._employee_for_session(
+                connection, session_id, require_active=False
+            )
+            if employee["kind"] != "ROOT" or employee["status"] != "DRAINING":
+                return {"released": False, "rotation_id": None}
+            if not (
+                employee["role_status"] == "ROTATING"
+                and employee["active_employee_id"] == employee["employee_id"]
+                and employee["role_routing_epoch"] == employee["routing_epoch"]
+            ):
+                raise WorkforceError("STALE_EMPLOYEE", "The draining employee lost its role epoch")
+            rotation = connection.execute(
+                """
+                SELECT * FROM rotations
+                WHERE from_employee_id = ? AND status = 'PREPARING'
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (employee["employee_id"],),
+            ).fetchone()
+            if rotation is None:
+                return {"released": False, "rotation_id": None}
+            connection.execute(
+                """
+                UPDATE outbox_actions SET available_at = ?, updated_at = ?
+                WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                  AND status = 'PENDING' AND available_at > ?
+                """,
+                (now, now, rotation["rotation_id"], now),
+            )
+            return {
+                "released": connection.execute("SELECT changes()").fetchone()[0] == 1,
+                "rotation_id": rotation["rotation_id"],
             }
 
     def reconcile_compactions(
@@ -3556,13 +3598,15 @@ class Workforce:
         return violations
 
     def doctor(self) -> dict[str, Any]:
-        integrity = self._db().integrity()
+        database = self._db()
+        integrity = database.integrity()
         violations = self.check_invariants()
-        mode_row = self._db().connection.execute(
+        connection = database.connection
+        mode_row = connection.execute(
             "SELECT value_json FROM project_settings WHERE key = 'mode'"
         ).fetchone()
         mode = json.loads(mode_row["value_json"]) if mode_row else "unknown"
-        gate_row = self._db().connection.execute(
+        gate_row = connection.execute(
             "SELECT value_json FROM project_settings WHERE key = 'auto_gate'"
         ).fetchone()
         auto_gate = json.loads(gate_row["value_json"]) if gate_row else "UNVERIFIED"
@@ -3573,18 +3617,31 @@ class Workforce:
             and not violations
             else "FAIL"
         )
+        now = utc_now()
+        pending_outbox = connection.execute(
+            "SELECT COUNT(*) FROM outbox_actions WHERE status IN ('PENDING', 'LEASED')"
+        ).fetchone()[0]
+        runnable_outbox = connection.execute(
+            "SELECT COUNT(*) FROM outbox_actions WHERE status = 'PENDING' AND available_at <= ?",
+            (now,),
+        ).fetchone()[0]
+        next_outbox = connection.execute(
+            "SELECT MIN(available_at) FROM outbox_actions WHERE status = 'PENDING'"
+        ).fetchone()[0]
+        failed_outbox = connection.execute(
+            "SELECT COUNT(*) FROM outbox_actions WHERE status = 'FAILED'"
+        ).fetchone()[0]
         return {
             "database_status": database_status,
             "mode": mode,
             "auto_gate": auto_gate,
             "integrity": integrity,
             "invariant_violations": violations,
-            "pending_outbox": self._db().connection.execute(
-                "SELECT COUNT(*) FROM outbox_actions WHERE status IN ('PENDING', 'LEASED')"
-            ).fetchone()[0],
-            "failed_outbox": self._db().connection.execute(
-                "SELECT COUNT(*) FROM outbox_actions WHERE status = 'FAILED'"
-            ).fetchone()[0],
+            "pending_outbox": pending_outbox,
+            "runnable_outbox": runnable_outbox,
+            "next_outbox_at": next_outbox,
+            "failed_outbox": failed_outbox,
+            "lifecycle_status": "DEGRADED" if failed_outbox else "READY",
         }
 
     def reconcile(self) -> dict[str, Any]:

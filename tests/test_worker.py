@@ -148,6 +148,7 @@ class CoordinatorTests(unittest.TestCase):
                 source_item_id=f"compact-{number}",
                 trigger="auto",
             )
+        self.workforce.release_rotation_continuation(session_id="thread-builder")
         platform = FakePlatform(self.workforce)
 
         def claim(thread_id):

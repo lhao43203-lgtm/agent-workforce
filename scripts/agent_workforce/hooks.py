@@ -219,11 +219,16 @@ def _postcompact(
     workforce: Workforce,
     payload: dict[str, Any],
     binding: dict[str, Any] | None,
+    *,
+    mode: str,
 ) -> dict[str, Any]:
     trigger = payload.get("trigger")
     turn_id = payload.get("turn_id")
     if trigger not in {"manual", "auto"} or not isinstance(turn_id, str) or not turn_id:
         return {"continue": True}
+    # The Hook event is recorded provisionally so the current root sees DRAINING
+    # before its Stop event. In automatic mode the worker later associates this
+    # row with a stable contextCompaction.id from App Server history.
     session_id = _session_id(payload)
     if session_id and workforce.is_subagent_turn(
         parent_session_id=session_id, turn_id=turn_id
@@ -243,6 +248,19 @@ def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, A
     if binding is None or binding["kind"] == "TEMP_SUBAGENT":
         return {}
     tool_name = payload.get("tool_name")
+    command = ""
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, str):
+        encoded_tool_input = tool_input
+    else:
+        try:
+            encoded_tool_input = json.dumps(
+                tool_input, ensure_ascii=False, sort_keys=True
+            )
+        except (TypeError, ValueError, RecursionError):
+            encoded_tool_input = ""
+    if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+        command = tool_input["command"].lower()
     if _is_current_root(binding):
         if isinstance(tool_name, str) and tool_name.casefold() in {"agent", "spawn_agent"}:
             tool_input = payload.get("tool_input")
@@ -284,11 +302,29 @@ def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, A
                         "permissionDecisionReason": f"Agent Workforce delegation rejected: {exc.code}.",
                     }
                 }
+        turn_id = payload.get("turn_id")
+        if (
+            isinstance(turn_id, str)
+            and any(
+                marker in encoded_tool_input.casefold()
+                for marker in ("workforce.py", "agent_workforce", "agent-workforce")
+            )
+            and workforce.is_subagent_turn(
+                parent_session_id=binding["session_id"], turn_id=turn_id
+            )
+        ):
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": (
+                        "Agent Workforce temporary subagents cannot invoke the workforce CLI "
+                        "under their parent's root identity. Return results through the parent "
+                        "task gateway."
+                    ),
+                }
+            }
         return {}
-    command = ""
-    tool_input = payload.get("tool_input")
-    if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
-        command = tool_input["command"].lower()
     if (
         binding["employee_status"] == "DRAINING"
         and "workforce" in command
@@ -312,6 +348,8 @@ def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, A
 
 def _stop(workforce: Workforce, payload: dict[str, Any], binding: dict[str, Any] | None) -> dict[str, Any]:
     if payload.get("stop_hook_active") is True:
+        if binding and binding["kind"] == "ROOT" and binding["employee_status"] == "DRAINING":
+            workforce.release_rotation_continuation(session_id=binding["session_id"])
         return {"continue": True}
     if binding and binding["kind"] == "ROOT" and binding["employee_status"] == "DRAINING":
         rotation = _rotation(workforce, binding)
@@ -319,9 +357,11 @@ def _stop(workforce: Workforce, payload: dict[str, Any], binding: dict[str, Any]
             return {
                 "decision": "block",
                 "reason": (
-                    f"Complete exactly one durable continuation: call $manage-agent-workforce "
-                    f"handoff prepare {rotation['rotation_id']}, record current task checkpoints, "
-                    "then allow the turn to end. Do not start new work."
+                    "Complete exactly one durable continuation: first update every unfinished "
+                    "task checkpoint, next action, artifacts, and verification; then call "
+                    f"$manage-agent-workforce handoff prepare {rotation['rotation_id']} with "
+                    "structured decisions, assumptions, blockers, and risks. Allow the turn to "
+                    "end after that; do not start new work."
                 ),
             }
     return {"continue": True}
@@ -406,7 +446,7 @@ def handle_hook(
         binding = _binding(workforce, session_id)
 
         if event == "PostCompact":
-            result = _postcompact(workforce, payload, binding)
+            result = _postcompact(workforce, payload, binding, mode=mode)
             binding = _binding(workforce, session_id)
             if not binding or binding["employee_status"] != "DRAINING":
                 _kick(mode, root, launcher)

@@ -87,11 +87,14 @@ class Coordinator:
             lease_seconds=self.lease_seconds,
         )
         if lease is None:
+            health = self.workforce.doctor()
             return {
                 "status": "ALREADY_RUNNING",
                 "processed": 0,
                 "failed": 0,
-                "remaining": self.workforce.doctor()["pending_outbox"],
+                "remaining": health["pending_outbox"],
+                "runnable": health["runnable_outbox"],
+                "next_available_at": health["next_outbox_at"],
             }
 
         processed = 0
@@ -167,7 +170,8 @@ class Coordinator:
 
         remaining = Workforce(self.project_root)
         try:
-            pending = remaining.doctor()["pending_outbox"]
+            health = remaining.doctor()
+            pending = health["pending_outbox"]
         finally:
             remaining.close()
         return {
@@ -175,6 +179,8 @@ class Coordinator:
             "processed": processed,
             "failed": failed,
             "remaining": pending,
+            "runnable": health["runnable_outbox"],
+            "next_available_at": health["next_outbox_at"],
             "errors": errors,
         }
 

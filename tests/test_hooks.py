@@ -167,6 +167,18 @@ class WorkforceHookTests(unittest.TestCase):
             worker_launcher=lambda root: launches.append(root) or True,
         )
         launches_after_postcompact = list(launches)
+        stable = workforce.reconcile_compactions(
+            session_id="thread-root",
+            source_item_ids=["context-compaction-31"],
+        )
+        rotation_id = workforce.database.connection.execute(
+            "SELECT rotation_id FROM rotations WHERE from_employee_id = ?",
+            (role["employee_id"],),
+        ).fetchone()["rotation_id"]
+        held_until = workforce.database.connection.execute(
+            "SELECT available_at FROM outbox_actions WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?",
+            (rotation_id,),
+        ).fetchone()["available_at"]
         first_stop = handle_hook(
             self.payload("Stop", stop_hook_active=False),
             worker_launcher=lambda root: launches.append(root) or True,
@@ -176,16 +188,61 @@ class WorkforceHookTests(unittest.TestCase):
             self.payload("Stop", stop_hook_active=True),
             worker_launcher=lambda root: launches.append(root) or True,
         )
+        released_at = workforce.database.connection.execute(
+            "SELECT available_at FROM outbox_actions WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?",
+            (rotation_id,),
+        ).fetchone()["available_at"]
         employee_status = workforce.employee_status(role["employee_id"])["status"]
         workforce.close()
 
         self.assertEqual(postcompact, {"continue": True})
+        self.assertEqual(stable["confirmed_from_provisional"], 1)
+        self.assertTrue(held_until.startswith("9999-"))
+        self.assertFalse(released_at.startswith("9999-"))
         self.assertEqual(employee_status, "DRAINING")
         self.assertEqual(launches_after_postcompact, [])
         self.assertEqual(first_stop["decision"], "block")
         self.assertEqual(launches_after_first_stop, [])
         self.assertEqual(second_stop, {"continue": True})
         self.assertEqual(launches, [self.project.resolve()])
+
+    def test_fallback_root_compaction_after_subagent_stop_is_not_lost_forever(self):
+        workforce, role = self.initialize()
+        task = workforce.create_task(
+            session_id="thread-root",
+            objective="Finish delegated work",
+            acceptance_criteria=["Result returned"],
+        )
+        workforce.authorize_subagent_delegation(
+            parent_session_id="thread-root",
+            turn_id="shared-turn",
+            tool_use_id="tool-shared",
+            task_id=task["task_id"],
+        )
+        handle_hook(
+            self.payload(
+                "SubagentStart",
+                turn_id="shared-turn",
+                agent_id="agent-shared",
+                agent_type="worker",
+            )
+        )
+        handle_hook(
+            self.payload(
+                "SubagentStop",
+                turn_id="shared-turn",
+                agent_id="agent-shared",
+                agent_type="worker",
+            )
+        )
+
+        result = handle_hook(
+            self.payload("PostCompact", turn_id="shared-turn", trigger="manual")
+        )
+
+        self.assertEqual(result, {"continue": True})
+        self.assertEqual(workforce.role_status(role["role_id"])["compaction_count"], 1)
+        workforce.close()
 
     def test_auto_mode_launches_worker_and_fallback_injects_actionable_context(self):
         workforce, _ = self.initialize(mode="auto")
@@ -303,6 +360,40 @@ class WorkforceHookTests(unittest.TestCase):
                 agent_type="worker",
             )
         )
+        child_cli = handle_hook(
+            self.payload(
+                "PreToolUse",
+                turn_id="turn-delegate",
+                tool_name="Bash",
+                tool_use_id="call-child-workforce",
+                tool_input={
+                    "command": f"python scripts/workforce.py task update {task['task_id']}"
+                },
+            )
+        )
+        child_nested_cli = handle_hook(
+            self.payload(
+                "PreToolUse",
+                turn_id="turn-delegate",
+                tool_name="functions.exec",
+                tool_use_id="call-child-nested-workforce",
+                tool_input={
+                    "code": (
+                        "await tools.exec_command({cmd: 'python scripts/"
+                        "workforce.py task list'})"
+                    )
+                },
+            )
+        )
+        child_freeform_cli = handle_hook(
+            self.payload(
+                "PreToolUse",
+                turn_id="turn-delegate",
+                tool_name="functions.exec",
+                tool_use_id="call-child-freeform-workforce",
+                tool_input="python scripts/workforce.py task list",
+            )
+        )
         compacted = handle_hook(
             self.payload(
                 "PostCompact",
@@ -324,6 +415,15 @@ class WorkforceHookTests(unittest.TestCase):
         )
         self.assertEqual(authorized, {})
         self.assertIn(task["task_id"], started["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(
+            child_cli["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
+        self.assertEqual(
+            child_nested_cli["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
+        self.assertEqual(
+            child_freeform_cli["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
         self.assertEqual(compacted, {"continue": True})
         self.assertEqual(stopped, {"continue": True})
         self.assertEqual(workforce.role_status(role["role_id"])["compaction_count"], 0)
