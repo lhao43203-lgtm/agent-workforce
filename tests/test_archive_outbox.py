@@ -135,6 +135,30 @@ class WorkforceArchiveAndOutboxTests(unittest.TestCase):
         self.assertEqual(history["employee_id"], self.sender["employee_id"])
         self.assertEqual(self.workforce.count_audit_events("HISTORY_ACCESSED"), 1)
 
+    def test_archive_verification_detects_markdown_tamper_and_unsafe_database_path(self):
+        sealed = self.workforce.seal_employee_archive(
+            employee_id=self.sender["employee_id"],
+            native_thread_id="thread-sender",
+            thread={"id": "thread-sender", "turns": []},
+        )
+        markdown_path = Path(sealed["markdown_path"])
+        markdown_path.write_text("tampered\n", encoding="utf-8")
+
+        tampered = self.workforce.verify_archive(self.sender["employee_id"])
+        reconciled = self.workforce.reconcile()
+        with self.workforce.database.immediate() as connection:
+            connection.execute(
+                "UPDATE archives SET json_path = ? WHERE employee_id = ?",
+                (str(self.project.parent / "outside.json"), self.sender["employee_id"]),
+            )
+        unsafe = self.workforce.verify_archive(self.sender["employee_id"])
+
+        self.assertFalse(tampered["valid"])
+        self.assertIn("portable Markdown hash mismatch", tampered["problems"])
+        self.assertIn(self.sender["employee_id"], reconciled["invalid_archives"])
+        self.assertFalse(unsafe["valid"])
+        self.assertTrue(any("outside project state" in item for item in unsafe["problems"]))
+
     def test_outbox_lease_token_fences_late_worker(self):
         sent = self.workforce.send_message(
             session_id="thread-sender",

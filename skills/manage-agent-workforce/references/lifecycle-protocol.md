@@ -26,6 +26,7 @@ Run `reconcile` after process interruption. It:
 
 - expires abandoned outbox leases;
 - regenerates staging handoff files from the database snapshot;
+- verifies sealed handoff files, deterministically repairs pre-claim file loss, and refuses a claimant if hashes still differ;
 - verifies sealed archives and marks corrupt/incomplete ones partial;
 - preserves every task, message, event, employee, and rotation record.
 

@@ -191,6 +191,44 @@ class WorkforceLifecycleTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(tuple(row), ("context-compaction-1", "CONFIRMED"))
 
+    def test_successor_claim_rejects_a_tampered_sealed_handoff(self):
+        trigger = None
+        for number in range(1, 32):
+            trigger = self.workforce.record_compaction(
+                session_id="thread-old",
+                source_item_id=f"tamper-compact-{number}",
+                trigger="auto",
+            )
+        handoff = self.workforce.prepare_handoff(
+            session_id="thread-old", rotation_id=trigger["rotation_id"]
+        )
+        self.workforce.create_successor_candidate(
+            rotation_id=trigger["rotation_id"], session_id="thread-new"
+        )
+        Path(handoff["json_path"]).write_text("{}\n", encoding="utf-8")
+        acceptance = {
+            key: handoff[key]
+            for key in (
+                "handoff_version",
+                "handoff_hash",
+                "handbook_version",
+                "handbook_hash",
+                "work_revision",
+                "task_set_hash",
+            )
+        }
+
+        with self.assertRaises(WorkforceError) as raised:
+            self.workforce.claim_handoff(
+                session_id="thread-new",
+                rotation_id=trigger["rotation_id"],
+                claim_token=trigger["claim_token"],
+                acceptance=acceptance,
+            )
+
+        self.assertEqual(raised.exception.code, "HANDOFF_INVALID")
+        self.assertFalse(self.workforce.verify_handoff(trigger["rotation_id"])["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()

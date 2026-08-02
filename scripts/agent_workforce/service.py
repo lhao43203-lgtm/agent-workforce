@@ -1310,6 +1310,75 @@ class Workforce:
             "markdown_path": sealed["markdown_path"],
         }
 
+    def _state_file_path(
+        self,
+        raw_path: Any,
+        *,
+        label: str,
+        problems: list[str],
+    ) -> Path | None:
+        if not isinstance(raw_path, str) or not raw_path:
+            problems.append(f"{label} path is missing")
+            return None
+        try:
+            resolved = Path(raw_path).resolve(strict=False)
+            resolved.relative_to(self.state_root.resolve())
+        except (OSError, RuntimeError, ValueError):
+            problems.append(f"{label} path points outside project state")
+            return None
+        return resolved
+
+    def verify_handoff(self, rotation_id: str) -> dict[str, Any]:
+        row = self._db().connection.execute(
+            "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
+            (rotation_id,),
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("HANDOFF_NOT_FOUND", f"No handoff exists for {rotation_id}")
+        problems: list[str] = []
+        try:
+            snapshot = json.loads(row["snapshot_json"])
+        except (TypeError, json.JSONDecodeError):
+            snapshot = None
+            problems.append("database handoff snapshot is invalid")
+        expected_json = (
+            json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+            if isinstance(snapshot, dict)
+            else None
+        )
+        if expected_json is not None and content_hash(expected_json) != row["content_hash"]:
+            problems.append("database handoff hash mismatch")
+
+        json_path = self._state_file_path(
+            row["json_path"], label="handoff JSON", problems=problems
+        )
+        markdown_path = self._state_file_path(
+            row["markdown_path"], label="handoff Markdown", problems=problems
+        )
+        if json_path is not None:
+            if not json_path.is_file():
+                problems.append("handoff JSON is missing")
+            else:
+                try:
+                    actual_json = json_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    problems.append("handoff JSON is unreadable")
+                else:
+                    if content_hash(actual_json) != row["content_hash"]:
+                        problems.append("handoff JSON hash mismatch")
+        if markdown_path is not None:
+            if not markdown_path.is_file():
+                problems.append("handoff Markdown is missing")
+            else:
+                try:
+                    actual_markdown = markdown_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    problems.append("handoff Markdown is unreadable")
+                else:
+                    if isinstance(snapshot, dict) and actual_markdown != self._render_handoff_markdown(snapshot):
+                        problems.append("handoff Markdown content mismatch")
+        return {"rotation_id": rotation_id, "valid": not problems, "problems": problems}
+
     def create_successor_candidate(self, *, rotation_id: str, session_id: str) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
@@ -1456,6 +1525,13 @@ class Workforce:
         claim_token: str,
         acceptance: dict[str, Any],
     ) -> dict[str, Any]:
+        verification = self.verify_handoff(rotation_id)
+        if not verification["valid"]:
+            raise WorkforceError(
+                "HANDOFF_INVALID",
+                "The sealed handoff files do not match durable state",
+                details=verification,
+            )
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
@@ -2089,6 +2165,8 @@ class Workforce:
             "message_count": archive["message_count"],
             "tool_reference_count": archive["tool_reference_count"],
             "content_hash": digest,
+            "json_sha256": digest,
+            "markdown_sha256": content_hash(markdown_text),
         }
         now = utc_now()
         with database.immediate() as connection:
@@ -2210,24 +2288,52 @@ class Workforce:
         if row is None:
             raise WorkforceError("ARCHIVE_NOT_FOUND", f"No archive exists for {employee_id}")
         problems: list[str] = []
-        json_path = Path(row["json_path"] or "")
-        markdown_path = Path(row["markdown_path"] or "")
-        if not json_path.is_file():
-            problems.append("portable JSON is missing")
-        if not markdown_path.is_file():
-            problems.append("portable Markdown is missing")
-        if json_path.is_file():
-            text = json_path.read_text(encoding="utf-8")
-            if content_hash(text) != row["content_hash"]:
-                problems.append("portable JSON hash mismatch")
+        try:
+            manifest = json.loads(row["manifest_json"])
+        except (TypeError, json.JSONDecodeError):
+            manifest = {}
+            problems.append("archive manifest is invalid")
+        if manifest.get("content_hash") != row["content_hash"]:
+            problems.append("archive database/manifest hash mismatch")
+        if manifest.get("json_path") != row["json_path"] or manifest.get("markdown_path") != row["markdown_path"]:
+            problems.append("archive database/manifest path mismatch")
+        json_path = self._state_file_path(
+            row["json_path"], label="portable JSON", problems=problems
+        )
+        markdown_path = self._state_file_path(
+            row["markdown_path"], label="portable Markdown", problems=problems
+        )
+        if json_path is not None:
+            if not json_path.is_file():
+                problems.append("portable JSON is missing")
             else:
                 try:
-                    payload = json.loads(text)
-                except json.JSONDecodeError:
-                    problems.append("portable JSON is invalid")
+                    text = json_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    problems.append("portable JSON is unreadable")
                 else:
-                    if payload.get("employee_id") != employee_id:
-                        problems.append("portable JSON employee mismatch")
+                    digest = content_hash(text)
+                    if digest != row["content_hash"] or digest != manifest.get("json_sha256"):
+                        problems.append("portable JSON hash mismatch")
+                    else:
+                        try:
+                            payload = json.loads(text)
+                        except json.JSONDecodeError:
+                            problems.append("portable JSON is invalid")
+                        else:
+                            if payload.get("employee_id") != employee_id:
+                                problems.append("portable JSON employee mismatch")
+        if markdown_path is not None:
+            if not markdown_path.is_file():
+                problems.append("portable Markdown is missing")
+            else:
+                try:
+                    markdown = markdown_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    problems.append("portable Markdown is unreadable")
+                else:
+                    if content_hash(markdown) != manifest.get("markdown_sha256"):
+                        problems.append("portable Markdown hash mismatch")
         return {"employee_id": employee_id, "valid": not problems, "problems": problems}
 
     def history_show(
@@ -2640,6 +2746,28 @@ class Workforce:
             except Exception as exc:
                 errors.append({"rotation_id": rotation_id, "error": str(exc)})
 
+        repaired_handoffs: list[str] = []
+        invalid_handoffs: list[str] = []
+        sealed_handoffs = database.connection.execute(
+            "SELECT rotation_id, status FROM handoffs WHERE status IN ('SEALED', 'COMMITTED')"
+        ).fetchall()
+        for handoff_row in sealed_handoffs:
+            verification = self.verify_handoff(handoff_row["rotation_id"])
+            if verification["valid"]:
+                continue
+            if handoff_row["status"] == "SEALED":
+                try:
+                    self._seal_handoff(handoff_row["rotation_id"])
+                    verification = self.verify_handoff(handoff_row["rotation_id"])
+                except Exception as exc:
+                    errors.append(
+                        {"rotation_id": handoff_row["rotation_id"], "error": str(exc)}
+                    )
+                if verification["valid"]:
+                    repaired_handoffs.append(handoff_row["rotation_id"])
+                    continue
+            invalid_handoffs.append(handoff_row["rotation_id"])
+
         invalid_archives: list[str] = []
         archive_rows = database.connection.execute(
             "SELECT employee_id FROM archives WHERE status IN ('SEALED', 'NATIVE_ARCHIVED')"
@@ -2658,6 +2786,8 @@ class Workforce:
                     )
         return {
             "sealed_handoffs": sealed,
+            "repaired_handoffs": repaired_handoffs,
+            "invalid_handoffs": invalid_handoffs,
             "invalid_archives": invalid_archives,
             "errors": errors,
             "invariant_violations": self.check_invariants(),
