@@ -249,7 +249,7 @@ class Coordinator:
         try:
             thread = platform.read_thread(thread_id=thread_id, include_turns=True)
         except Exception as exc:
-            if getattr(exc, "code", None) != "RESPONSE_TOO_LARGE":
+            if getattr(exc, "code", None) not in {"RESPONSE_TOO_LARGE", "APP_SERVER_LINE_TOO_LARGE"}:
                 raise
             self.workforce.mark_archive_partial(
                 employee_id=payload["employee_id"],

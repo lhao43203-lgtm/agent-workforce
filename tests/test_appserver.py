@@ -13,6 +13,7 @@ from agent_workforce.appserver import (
     AppServerLineTooLarge,
     AppServerRemoteError,
     AppServerTimeout,
+    CodexAppServerPlatform,
     discover_codex_executable,
 )
 
@@ -241,6 +242,95 @@ class AppServerClientTests(unittest.TestCase):
             self.assertEqual(initialized, [{"method": "initialized", "params": {}}])
         finally:
             client.close()
+
+
+class _PlatformClientStub:
+    def __init__(self):
+        self.requests = []
+        self.turn_items = []
+        self.waited = []
+
+    def thread_start(self, **params):
+        self.requests.append(("thread/start", params))
+        return {"thread": {"id": "thread-new"}}
+
+    def request(self, method, params):
+        self.requests.append((method, params))
+        return {}
+
+    def turn_start(self, thread_id, input_items):
+        self.turn_items.append((thread_id, input_items))
+        return {"turn": {"id": "turn-new", "status": "inProgress"}}
+
+    def wait_turn_completed(self, **params):
+        self.waited.append(params)
+        return type(
+            "Notification",
+            (),
+            {"params": {"threadId": params["thread_id"], "turn": {"id": params["turn_id"], "status": "completed"}}},
+        )()
+
+    def thread_resume(self, thread_id):
+        self.requests.append(("thread/resume", {"threadId": thread_id}))
+        return {"thread": {"id": thread_id}}
+
+    def thread_read(self, thread_id, include_turns=True):
+        return {"thread": {"id": thread_id, "turns": []}}
+
+    def thread_archive(self, thread_id):
+        self.requests.append(("thread/archive", {"threadId": thread_id}))
+        return {}
+
+    def close(self):
+        return None
+
+
+class CodexPlatformAdapterTests(unittest.TestCase):
+    def test_platform_uses_fresh_thread_skill_item_and_waits_for_completion(self):
+        client = _PlatformClientStub()
+        platform = CodexAppServerPlatform(client)
+
+        thread_id = platform.create_thread(cwd=".", title="Successor")
+        completed = platform.start_turn(
+            thread_id=thread_id,
+            prompt="Claim the handoff",
+            skill_path="D:/plugin/skills/manage-agent-workforce/SKILL.md",
+        )
+
+        self.assertEqual(thread_id, "thread-new")
+        self.assertEqual(
+            client.requests[1],
+            ("thread/name/set", {"threadId": "thread-new", "name": "Successor"}),
+        )
+        self.assertEqual(
+            client.turn_items[0][1],
+            [
+                {"type": "text", "text": "Claim the handoff", "text_elements": []},
+                {
+                    "type": "skill",
+                    "name": "manage-agent-workforce",
+                    "path": "D:/plugin/skills/manage-agent-workforce/SKILL.md",
+                },
+            ],
+        )
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(client.waited, [{"turn_id": "turn-new", "thread_id": "thread-new"}])
+
+    def test_platform_unwraps_read_response_and_resumes_before_wake(self):
+        client = _PlatformClientStub()
+        platform = CodexAppServerPlatform(client)
+
+        platform.wake_thread(
+            thread_id="thread-old",
+            prompt="Receive message",
+            skill_path="D:/plugin/SKILL.md",
+        )
+        thread = platform.read_thread(thread_id="thread-old", include_turns=True)
+        platform.archive_thread(thread_id="thread-old")
+
+        self.assertEqual(client.requests[0][0], "thread/resume")
+        self.assertEqual(thread, {"id": "thread-old", "turns": []})
+        self.assertEqual(client.requests[-1][0], "thread/archive")
 
     def test_notifications_wait_and_server_requests_are_rejected(self):
         factory, holder = _factory_for(_initialize_handler)

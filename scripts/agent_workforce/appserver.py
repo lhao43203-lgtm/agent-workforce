@@ -63,9 +63,14 @@ class AppServerRemoteError(AppServerError):
     def __init__(self, method: str, error: Any) -> None:
         error_object = error if isinstance(error, Mapping) else {"message": str(error)}
         message = str(error_object.get("message", "App Server returned an error."))
+        retryable = any(
+            token in message.casefold()
+            for token in ("active turn", "busy", "conflict", "temporarily unavailable", "try again")
+        )
         super().__init__(
             "APP_SERVER_REMOTE_ERROR",
             message,
+            retryable=retryable,
             details={"method": method, "remote_error": dict(error_object)},
         )
 
@@ -631,6 +636,87 @@ class AppServerClient:
         self.close()
 
 
+class CodexAppServerPlatform:
+    """Synchronous platform facade used by the durable coordinator."""
+
+    def __init__(self, client: AppServerClient):
+        self.client = client
+
+    @classmethod
+    def from_environment(cls) -> "CodexAppServerPlatform":
+        client = AppServerClient.discover()
+        client.start()
+        return cls(client)
+
+    @staticmethod
+    def _mapping(value: Any, label: str) -> Mapping[str, Any]:
+        if not isinstance(value, Mapping):
+            raise AppServerError("APP_SERVER_PROTOCOL_ERROR", f"{label} response must be an object.")
+        return value
+
+    def create_thread(self, *, cwd: str, title: str) -> str:
+        response = self._mapping(self.client.thread_start(cwd=cwd), "thread/start")
+        thread = self._mapping(response.get("thread"), "thread/start thread")
+        thread_id = thread.get("id")
+        if not isinstance(thread_id, str) or not thread_id:
+            raise AppServerError("APP_SERVER_PROTOCOL_ERROR", "thread/start returned no thread id.")
+        self.client.request("thread/name/set", {"threadId": thread_id, "name": title})
+        return thread_id
+
+    @staticmethod
+    def _turn_items(prompt: str, skill_path: str) -> list[dict[str, Any]]:
+        return [
+            {"type": "text", "text": prompt, "text_elements": []},
+            {
+                "type": "skill",
+                "name": "manage-agent-workforce",
+                "path": skill_path,
+            },
+        ]
+
+    def start_turn(self, *, thread_id: str, prompt: str, skill_path: str) -> dict[str, Any]:
+        response = self._mapping(
+            self.client.turn_start(thread_id, self._turn_items(prompt, skill_path)),
+            "turn/start",
+        )
+        turn = self._mapping(response.get("turn"), "turn/start turn")
+        turn_id = turn.get("id")
+        if not isinstance(turn_id, str) or not turn_id:
+            raise AppServerError("APP_SERVER_PROTOCOL_ERROR", "turn/start returned no turn id.")
+        if turn.get("status") == "completed":
+            return dict(turn)
+        notification = self.client.wait_turn_completed(turn_id=turn_id, thread_id=thread_id)
+        params = self._mapping(notification.params, "turn/completed")
+        completed = self._mapping(params.get("turn"), "turn/completed turn")
+        status = completed.get("status")
+        if status != "completed":
+            raise AppServerError(
+                "APP_SERVER_TURN_INCOMPLETE",
+                f"Codex turn {turn_id} ended with status {status!r}.",
+                retryable=True,
+                details={"thread_id": thread_id, "turn_id": turn_id, "status": status},
+            )
+        return dict(completed)
+
+    def wake_thread(self, *, thread_id: str, prompt: str, skill_path: str) -> dict[str, Any]:
+        self.client.thread_resume(thread_id)
+        return self.start_turn(thread_id=thread_id, prompt=prompt, skill_path=skill_path)
+
+    def read_thread(self, *, thread_id: str, include_turns: bool) -> dict[str, Any]:
+        response = self._mapping(
+            self.client.thread_read(thread_id, include_turns=include_turns),
+            "thread/read",
+        )
+        return dict(self._mapping(response.get("thread"), "thread/read thread"))
+
+    def archive_thread(self, *, thread_id: str) -> dict[str, Any]:
+        result = self.client.thread_archive(thread_id)
+        return {"ok": True, "result": result}
+
+    def close(self) -> None:
+        self.client.close()
+
+
 __all__ = [
     "AppServerClient",
     "AppServerDiscoveryError",
@@ -639,5 +725,6 @@ __all__ = [
     "AppServerNotification",
     "AppServerRemoteError",
     "AppServerTimeout",
+    "CodexAppServerPlatform",
     "discover_codex_executable",
 ]
