@@ -1,0 +1,24 @@
+{
+  "name": "agent-workforce",
+  "version": "0.1.0",
+  "description": "Durable local roles, employees, tasks, messages, handoffs, and successor continuity for Codex.",
+  "author": {
+    "name": "Local developer"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agent Workforce",
+    "shortDescription": "Manage durable agent roles, tasks, and handoffs.",
+    "longDescription": "Operates a project-local workforce registry with stable role identities, versioned task state, ID-routed reliable messaging, context-compaction retirement, sealed handoffs, fresh successor onboarding, and auditable history.",
+    "developerName": "Local developer",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Use $manage-agent-workforce to initialize this project and register my first permanent role.",
+      "Use $manage-agent-workforce to inspect the current workforce and continue pending work."
+    ]
+  }
+}
