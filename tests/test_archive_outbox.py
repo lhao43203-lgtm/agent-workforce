@@ -42,7 +42,18 @@ class PortableArchiveTests(unittest.TestCase):
                             "status": "completed",
                             "arguments": {"secret": "SECRET_ARGUMENT"},
                             "appContext": {"resourceUri": "file:///artifact.txt"},
-                            "result": {"text": "SECRET_RESULT"},
+                            "result": {
+                                "text": "SECRET_RESULT",
+                                "content": [
+                                    {"resource": {"uri": "file:///result-artifact.json"}}
+                                ],
+                            },
+                        },
+                        {
+                            "type": "webSearch",
+                            "id": "w1",
+                            "query": "SECRET_SEARCH_QUERY",
+                            "action": {"type": "search"},
                         },
                     ],
                 }
@@ -58,12 +69,17 @@ class PortableArchiveTests(unittest.TestCase):
 
         self.assertIn("Build it", encoded)
         self.assertIn("Done", encoded)
-        self.assertIn("python -m unittest", encoded)
         self.assertIn("file:///artifact.txt", encoded)
+        self.assertIn("file:///result-artifact.json", encoded)
         self.assertNotIn("PRIVATE_REASONING", encoded)
+        self.assertNotIn("python -m unittest", encoded)
+        self.assertNotIn("D:/project", encoded)
+        self.assertNotIn("SECRET_SEARCH_QUERY", encoded)
         self.assertNotIn("SECRET_RAW_OUTPUT", encoded)
         self.assertNotIn("SECRET_ARGUMENT", encoded)
         self.assertNotIn("SECRET_RESULT", encoded)
+        self.assertIn("command_sha256", encoded)
+        self.assertIn("query_sha256", encoded)
         self.assertIn("output_sha256", encoded)
 
 

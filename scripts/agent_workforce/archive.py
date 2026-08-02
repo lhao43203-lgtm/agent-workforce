@@ -75,12 +75,15 @@ class PortableArchiveBuilder:
             summary: dict[str, Any] = {
                 "type": item_type,
                 "id": item_id,
-                "command": item.get("command"),
-                "cwd": item.get("cwd"),
                 "status": item.get("status"),
                 "exit_code": item.get("exitCode"),
                 "duration_ms": item.get("durationMs"),
             }
+            command = item.get("command")
+            if isinstance(command, str):
+                encoded = command.encode("utf-8")
+                summary["command_sha256"] = hashlib.sha256(encoded).hexdigest()
+                summary["command_bytes"] = len(encoded)
             output = item.get("aggregatedOutput")
             if isinstance(output, str):
                 encoded = output.encode("utf-8")
@@ -118,12 +121,17 @@ class PortableArchiveBuilder:
                 "new_thread_id": item.get("newThreadId"),
             }
         if item_type == "webSearch":
-            return {
+            summary = {
                 "type": item_type,
                 "id": item_id,
-                "query": item.get("query"),
                 "action_type": (item.get("action") or {}).get("type"),
             }
+            query = item.get("query")
+            if isinstance(query, str):
+                encoded = query.encode("utf-8")
+                summary["query_sha256"] = hashlib.sha256(encoded).hexdigest()
+                summary["query_bytes"] = len(encoded)
+            return summary
         if item_type == "fileChange":
             return {
                 "type": item_type,
@@ -147,7 +155,15 @@ class PortableArchiveBuilder:
                 for key, child in current.items():
                     if key in {"uri", "resourceUri"} and isinstance(child, str):
                         found.add(child)
-                    elif key not in {"arguments", "result", "text", "content", "summary", "encrypted_content"}:
+                    elif key not in {
+                        "arguments",
+                        "text",
+                        "summary",
+                        "encrypted_content",
+                        "aggregatedOutput",
+                        "command",
+                        "cwd",
+                    }:
                         walk(child)
             elif isinstance(current, list):
                 for child in current:

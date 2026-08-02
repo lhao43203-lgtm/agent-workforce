@@ -37,4 +37,4 @@ Run `doctor` for `PRAGMA integrity_check`, `foreign_key_check`, custom invariant
 
 The plugin is local-first and single-machine. It does not add an MCP server, network database, management UI, multi-machine sync, or strict exactly-once guarantees for arbitrary external systems.
 
-Portable archives use a positive allowlist. They exclude reasoning, encrypted content, raw MCP/tool arguments, raw tool results, and raw command output. They retain visible user/agent/plan messages, command metadata and output hashes, safe file-change summaries, tool names/statuses, and resource references. History access requires an explicit reason and writes an audit event.
+Portable archives use a positive allowlist. They exclude reasoning, encrypted content, raw MCP/tool arguments, raw tool results, raw commands, working directories, search queries, and raw command output. They retain visible user/agent/plan messages, tool names/statuses, command/query/output hashes and sizes, safe file-change summaries, and resource references. History access requires an explicit reason and writes an audit event.
