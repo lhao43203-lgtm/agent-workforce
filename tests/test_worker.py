@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from agent_workforce.coordinator import Coordinator
-from agent_workforce.service import Workforce
+from agent_workforce.service import Workforce, WorkforceError
 
 
 class FakePlatform:
@@ -175,6 +175,13 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status["compaction_count"], 31)
         self.assertEqual(status["status"], "ROTATING")
         self.assertEqual(self.workforce.count_rotations(self.builder["role_id"]), 1)
+
+    def test_real_platform_worker_refuses_unverified_automatic_mode(self):
+        with self.assertRaises(WorkforceError) as raised:
+            Coordinator(self.project, worker_id="worker-unverified")
+
+        self.assertEqual(raised.exception.code, "AUTO_MODE_NOT_READY")
+        self.assertTrue(raised.exception.retryable)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,24 @@ class Coordinator:
             / "SKILL.md"
         )
         self._owns_platform = platform is None
+        if self._owns_platform:
+            health = self.workforce.doctor()
+            if not (
+                health["database_status"] == "PASS"
+                and health["mode"] == "auto"
+                and health["auto_gate"] == "READY"
+            ):
+                self.workforce.close()
+                raise WorkforceError(
+                    "AUTO_MODE_NOT_READY",
+                    "Automatic coordination is disabled until project doctor passes",
+                    retryable=True,
+                    details={
+                        "database_status": health["database_status"],
+                        "mode": health["mode"],
+                        "auto_gate": health["auto_gate"],
+                    },
+                )
 
     def run_until_idle(self, *, max_actions: int = 100) -> dict[str, Any]:
         if max_actions < 1 or max_actions > 10_000:
