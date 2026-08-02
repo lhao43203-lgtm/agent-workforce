@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_workforce.cli import main
 from agent_workforce.service import Workforce
@@ -340,6 +341,29 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(shown["data"]["employee_id"], archived_role["employee_id"])
         self.assertEqual(doctor["data"]["database_status"], "PASS")
         self.assertIn("sealed_handoffs", reconciled["data"])
+
+    def test_doctor_is_the_hard_gate_for_automatic_mode(self):
+        init_code, initialized, _ = self.run_cli("init", body={"mode": "auto"})
+        platform = {
+            "automatic_mode": "READY",
+            "cli": {"usable": True, "path": "codex.exe", "version": "test"},
+            "app_server": {"initialized": True},
+            "checks": {},
+            "failures": [],
+        }
+
+        with mock.patch("agent_workforce.cli.run_platform_doctor", return_value=platform):
+            doctor_code, doctor, _ = self.run_cli("doctor")
+
+        marker = json.loads(
+            (self.project / ".agent-workforce" / "project.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(init_code, 0)
+        self.assertEqual(initialized["data"]["auto_gate"], "UNVERIFIED")
+        self.assertEqual(doctor_code, 0)
+        self.assertEqual(doctor["data"]["auto_gate"], "READY")
+        self.assertEqual(doctor["data"]["platform"], platform)
+        self.assertEqual(marker["auto_gate"], "READY")
 
 
 if __name__ == "__main__":

@@ -164,6 +164,33 @@ class WorkforceLifecycleTests(unittest.TestCase):
         self.assertNotEqual(first["employee_id"], second["employee_id"])
         self.assertEqual(raised.exception.code, "HANDOFF_ALREADY_CLAIMED")
 
+    def test_app_server_compaction_ids_confirm_provisional_hooks_without_double_counting(self):
+        provisional = self.workforce.record_compaction(
+            session_id="thread-old",
+            provisional_key="hook:thread-old:turn-1:auto",
+            trigger="auto",
+        )
+        self.assertEqual(provisional["compaction_count"], 1)
+
+        first = self.workforce.reconcile_compactions(
+            session_id="thread-old",
+            source_item_ids=["context-compaction-1"],
+        )
+        second = self.workforce.reconcile_compactions(
+            session_id="thread-old",
+            source_item_ids=["context-compaction-1"],
+        )
+
+        self.assertEqual(first["confirmed_from_provisional"], 1)
+        self.assertEqual(second["new_confirmed"], 0)
+        self.assertEqual(
+            self.workforce.role_status(self.role["role_id"])["compaction_count"], 1
+        )
+        row = self.workforce.database.connection.execute(
+            "SELECT source_item_id, status FROM compaction_events"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("context-compaction-1", "CONFIRMED"))
+
 
 if __name__ == "__main__":
     unittest.main()

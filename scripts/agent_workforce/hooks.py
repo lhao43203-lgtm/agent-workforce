@@ -73,7 +73,11 @@ def _mode(workforce: Workforce) -> str:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return "fallback"
-    return "auto" if marker.get("mode") == "auto" else "fallback"
+    return (
+        "auto"
+        if marker.get("mode") == "auto" and marker.get("auto_gate") == "READY"
+        else "fallback"
+    )
 
 
 def _binding(workforce: Workforce, session_id: str | None) -> dict[str, Any] | None:

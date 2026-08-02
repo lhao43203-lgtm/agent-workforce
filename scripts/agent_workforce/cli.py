@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, TextIO
 
+from .platform_doctor import run_platform_doctor
 from .service import Workforce, WorkforceError
 
 
@@ -434,7 +435,23 @@ def _dispatch(
         return "HISTORY_VERIFIED", workforce.verify_archive(args.employee_id)
 
     if args.command == "doctor":
-        return "DOCTOR_COMPLETED", workforce.doctor()
+        report = workforce.doctor()
+        if report["mode"] == "auto":
+            platform = run_platform_doctor()
+            gate = (
+                "READY"
+                if report["database_status"] == "PASS"
+                and platform["automatic_mode"] == "READY"
+                else "DEGRADED"
+            )
+            workforce.set_auto_gate(gate, platform)
+            report["platform"] = platform
+            report["auto_gate"] = gate
+        else:
+            workforce.set_auto_gate("DISABLED", {"reason": "fallback mode selected"})
+            report["platform"] = {"automatic_mode": "DISABLED", "failures": []}
+            report["auto_gate"] = "DISABLED"
+        return "DOCTOR_COMPLETED", report
 
     if args.command == "reconcile":
         return "RECONCILED", workforce.reconcile()

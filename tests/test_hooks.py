@@ -18,6 +18,8 @@ class WorkforceHookTests(unittest.TestCase):
     def initialize(self, mode="fallback"):
         workforce = Workforce(self.project)
         workforce.initialize(mode=mode)
+        if mode == "auto":
+            workforce.set_auto_gate("READY", {"source": "test"})
         role = workforce.register_role(
             alias="builder",
             display_name="Builder",
@@ -157,6 +159,27 @@ class WorkforceHookTests(unittest.TestCase):
         context = fallback["hookSpecificOutput"]["additionalContext"]
         self.assertIn("DEGRADED", context)
         self.assertIn("$manage-agent-workforce", context)
+        workforce.close()
+
+    def test_unverified_auto_mode_never_launches_worker(self):
+        workforce = Workforce(self.project)
+        initialized = workforce.initialize(mode="auto")
+        workforce.register_role(
+            alias="builder",
+            display_name="Builder",
+            handbook={"duties": ["Build"]},
+            session_id="thread-root",
+        )
+        launches = []
+
+        result = handle_hook(
+            self.payload("UserPromptSubmit", prompt="continue"),
+            worker_launcher=lambda root: launches.append(root) or True,
+        )
+
+        self.assertEqual(initialized["auto_gate"], "UNVERIFIED")
+        self.assertEqual(launches, [])
+        self.assertIn("DEGRADED", result["hookSpecificOutput"]["additionalContext"])
         workforce.close()
 
     def test_subagent_registration_requires_task_and_stop_retires_registered_employee(self):

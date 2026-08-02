@@ -14,6 +14,7 @@ class FakePlatform:
         self.turns = []
         self.wakes = []
         self.archived = []
+        self.compactions = []
         self.next_thread = 1
         self.claim_on_turn = None
 
@@ -41,6 +42,10 @@ class FakePlatform:
                     "id": "turn-old",
                     "status": "completed",
                     "items": [
+                        *[
+                            {"type": "contextCompaction", "id": compaction_id}
+                            for compaction_id in self.compactions
+                        ],
                         {
                             "type": "userMessage",
                             "id": "user-old",
@@ -154,6 +159,22 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(len(platform.wakes), 1)
         self.assertEqual(platform.wakes[0][0], "thread-reviewer")
         self.assertIn(message["message_id"], platform.wakes[0][1])
+
+    def test_worker_reconciles_stable_app_server_compaction_ids(self):
+        platform = FakePlatform(self.workforce)
+        platform.compactions = [f"context-compaction-{number}" for number in range(1, 32)]
+
+        result = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-compaction-sync",
+        ).run_until_idle(max_actions=1)
+
+        status = self.workforce.role_status(self.builder["role_id"])
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(status["compaction_count"], 31)
+        self.assertEqual(status["status"], "ROTATING")
+        self.assertEqual(self.workforce.count_rotations(self.builder["role_id"]), 1)
 
 
 if __name__ == "__main__":

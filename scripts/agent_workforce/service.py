@@ -21,6 +21,7 @@ MAX_HANDBOOK_BYTES = 1_048_576
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_BODY_CHARS = 100_000
 MAX_STATE_JSON_BYTES = 1_048_576
+AUTO_GATE_STATUSES = {"UNVERIFIED", "READY", "DEGRADED", "DISABLED"}
 
 
 class WorkforceError(RuntimeError):
@@ -107,7 +108,16 @@ class Workforce:
                 "schema_version": SCHEMA_VERSION,
                 "created_at": utc_now(),
             }
+        previous_mode = marker.get("mode")
+        previous_gate = marker.get("auto_gate")
+        if mode == "fallback":
+            auto_gate = "DISABLED"
+        elif previous_mode == "auto" and previous_gate in AUTO_GATE_STATUSES:
+            auto_gate = previous_gate
+        else:
+            auto_gate = "UNVERIFIED"
         marker["mode"] = mode
+        marker["auto_gate"] = auto_gate
         marker["updated_at"] = utc_now()
         atomic_write_text(marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n")
 
@@ -122,8 +132,52 @@ class Workforce:
                 """,
                 (json_dumps(mode), utc_now()),
             )
+            connection.execute(
+                """
+                INSERT INTO project_settings(key, value_json, updated_at) VALUES ('auto_gate', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json_dumps(auto_gate), utc_now()),
+            )
         self.render_views()
-        return {"project_id": marker["project_id"], "mode": mode, "schema_version": SCHEMA_VERSION}
+        return {
+            "project_id": marker["project_id"],
+            "mode": mode,
+            "auto_gate": auto_gate,
+            "schema_version": SCHEMA_VERSION,
+        }
+
+    def set_auto_gate(self, status: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
+        if status not in AUTO_GATE_STATUSES:
+            raise WorkforceError("INVALID_AUTO_GATE", f"Unsupported automatic-mode gate: {status}")
+        details = details or {}
+        details_body = json_dumps(details)
+        if len(details_body.encode("utf-8")) > MAX_STATE_JSON_BYTES:
+            raise WorkforceError("INPUT_TOO_LARGE", "automatic-mode diagnostics exceed 1 MiB")
+        now = utc_now()
+        with self._db().immediate() as connection:
+            for key, value in (("auto_gate", status), ("auto_gate_details", details)):
+                connection.execute(
+                    """
+                    INSERT INTO project_settings(key, value_json, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (key, json_dumps(value), now),
+                )
+
+        marker_path = self.state_root / "project.json"
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise WorkforceError(
+                "PROJECT_MARKER_INVALID",
+                "Cannot update the automatic-mode gate because project.json is unreadable",
+                details={"path": str(marker_path)},
+            ) from exc
+        marker["auto_gate"] = status
+        marker["updated_at"] = now
+        atomic_write_text(marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n")
+        return {"status": status, "details": details}
 
     def close(self) -> None:
         if self.database is not None:
@@ -615,6 +669,120 @@ class Workforce:
                 "rotation_id": rotation_id,
                 "claim_token": claim_token,
             }
+
+    def reconcile_compactions(
+        self,
+        *,
+        session_id: str,
+        source_item_ids: list[str],
+    ) -> dict[str, Any]:
+        """Associate hook evidence with stable App Server compaction item IDs."""
+
+        canonical = list(dict.fromkeys(source_item_ids))
+        if len(canonical) > 10_000 or any(
+            not isinstance(item, str)
+            or not item
+            or len(item) > 256
+            or re.search(r"[\x00-\x1f]", item)
+            for item in canonical
+        ):
+            raise WorkforceError("INVALID_COMPACTION_EVENT", "Invalid App Server compaction IDs")
+        database = self._db()
+        now = utc_now()
+        confirmed_from_provisional = 0
+        missing: list[str] = []
+        ignored = 0
+        with database.immediate() as connection:
+            employee = self._employee_for_session(connection, session_id, require_active=False)
+            if employee["kind"] != "ROOT":
+                return {
+                    "employee_id": employee["employee_id"],
+                    "new_confirmed": 0,
+                    "confirmed_from_provisional": 0,
+                    "ignored": len(canonical),
+                    "compaction_count": employee["compaction_count"],
+                }
+            existing = {
+                row["source_item_id"]
+                for row in connection.execute(
+                    """
+                    SELECT source_item_id FROM compaction_events
+                    WHERE employee_id = ? AND source_item_id IS NOT NULL
+                    """,
+                    (employee["employee_id"],),
+                ).fetchall()
+            }
+            provisional = list(
+                connection.execute(
+                    """
+                    SELECT event_id FROM compaction_events
+                    WHERE employee_id = ? AND source_item_id IS NULL AND status = 'PROVISIONAL'
+                    ORDER BY created_at, event_id
+                    """,
+                    (employee["employee_id"],),
+                ).fetchall()
+            )
+            for source_item_id in canonical:
+                if source_item_id in existing:
+                    continue
+                if provisional:
+                    event = provisional.pop(0)
+                    connection.execute(
+                        """
+                        UPDATE compaction_events
+                        SET source_item_id = ?, status = 'CONFIRMED', confirmed_at = ?
+                        WHERE event_id = ? AND source_item_id IS NULL AND status = 'PROVISIONAL'
+                        """,
+                        (source_item_id, now, event["event_id"]),
+                    )
+                    if connection.execute("SELECT changes()").fetchone()[0] == 1:
+                        confirmed_from_provisional += 1
+                        existing.add(source_item_id)
+                        continue
+                missing.append(source_item_id)
+
+        inserted = 0
+        for source_item_id in missing:
+            try:
+                result = self.record_compaction(
+                    session_id=session_id,
+                    source_item_id=source_item_id,
+                    trigger="unknown",
+                )
+            except WorkforceError as exc:
+                if exc.code == "STALE_EMPLOYEE":
+                    ignored += 1
+                    continue
+                raise
+            if result.get("counted"):
+                inserted += 1
+        employee = self._employee_for_session(
+            database.connection, session_id, require_active=False
+        )
+        return {
+            "employee_id": employee["employee_id"],
+            "new_confirmed": confirmed_from_provisional + inserted,
+            "confirmed_from_provisional": confirmed_from_provisional,
+            "inserted_confirmed": inserted,
+            "ignored": ignored,
+            "compaction_count": employee["compaction_count"],
+        }
+
+    def root_sessions_for_compaction_sync(self) -> list[dict[str, Any]]:
+        rows = self._db().connection.execute(
+            """
+            SELECT s.session_id, e.employee_id, e.role_id, e.status AS employee_status,
+                   e.compaction_count, r.status AS role_status
+            FROM roles r
+            JOIN employees e ON e.employee_id = r.active_employee_id
+            JOIN employee_sessions s ON s.employee_id = e.employee_id
+            WHERE e.kind = 'ROOT' AND e.status IN ('ACTIVE', 'DRAINING', 'QUIESCED')
+              AND s.endpoint_kind = 'ROOT' AND s.status = 'ACTIVE'
+              AND r.status IN ('ACTIVE', 'ROTATING')
+            ORDER BY r.role_id
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def create_task(
         self,
@@ -2423,6 +2591,10 @@ class Workforce:
             "SELECT value_json FROM project_settings WHERE key = 'mode'"
         ).fetchone()
         mode = json.loads(mode_row["value_json"]) if mode_row else "unknown"
+        gate_row = self._db().connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = 'auto_gate'"
+        ).fetchone()
+        auto_gate = json.loads(gate_row["value_json"]) if gate_row else "UNVERIFIED"
         database_status = (
             "PASS"
             if integrity["integrity"] == "ok"
@@ -2433,6 +2605,7 @@ class Workforce:
         return {
             "database_status": database_status,
             "mode": mode,
+            "auto_gate": auto_gate,
             "integrity": integrity,
             "invariant_violations": violations,
             "pending_outbox": self._db().connection.execute(

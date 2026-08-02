@@ -63,6 +63,7 @@ class Coordinator:
         errors: list[dict[str, Any]] = []
         try:
             self.workforce.reconcile()
+            errors.extend(self._sync_compactions())
             while processed + failed < max_actions:
                 self.workforce.renew_coordinator_lease(
                     lease_name="project-worker",
@@ -114,12 +115,44 @@ class Coordinator:
         finally:
             remaining.close()
         return {
-            "status": "DEGRADED" if failed else "IDLE",
+            "status": "DEGRADED" if failed or errors else "IDLE",
             "processed": processed,
             "failed": failed,
             "remaining": pending,
             "errors": errors,
         }
+
+    def _sync_compactions(self) -> list[dict[str, Any]]:
+        errors: list[dict[str, Any]] = []
+        sessions = self.workforce.root_sessions_for_compaction_sync()
+        if not sessions:
+            return errors
+        try:
+            platform = self._platform()
+        except Exception as exc:
+            return [{"phase": "compaction_sync", **self._error_payload(exc)}]
+        for session in sessions:
+            try:
+                thread = platform.read_thread(
+                    thread_id=session["session_id"], include_turns=True
+                )
+                source_ids: list[str] = []
+                for turn in thread.get("turns") or []:
+                    for item in turn.get("items") or []:
+                        if item.get("type") == "contextCompaction" and isinstance(item.get("id"), str):
+                            source_ids.append(item["id"])
+                self.workforce.reconcile_compactions(
+                    session_id=session["session_id"], source_item_ids=source_ids
+                )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "phase": "compaction_sync",
+                        "session_id": session["session_id"],
+                        **self._error_payload(exc),
+                    }
+                )
+        return errors
 
     @staticmethod
     def _error_payload(exc: Exception) -> dict[str, Any]:

@@ -29,7 +29,7 @@ Read [CLI protocol](references/cli-protocol.md) before constructing a command. F
 
 ## Start or resume work
 
-1. Run `doctor`. If the project is uninitialized, run `init` once; default to `auto` unless the user explicitly requests fallback.
+1. Run `doctor`. If the project is uninitialized, run `init` once; default to `auto` unless the user explicitly requests fallback, then run `doctor` again. `init(auto)` leaves the automatic worker gated as `UNVERIFIED`; only a passing post-init `doctor` changes it to `READY`.
 2. If this root task has no binding, register a permanent role or claim the supplied sealed handoff. A permanent role must use an independent root task.
 3. Read role status, list unfinished tasks for the role, and receive queued messages.
 4. Continue from the newest task checkpoint and verification state. Do not reconstruct current state from chat history.
