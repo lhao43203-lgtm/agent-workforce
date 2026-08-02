@@ -699,6 +699,42 @@ class Workforce:
         result["verification"] = json.loads(result.pop("verification_json"))
         return result
 
+    def list_tasks(
+        self,
+        *,
+        owner: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if status is not None and status not in TASK_STATUSES:
+            raise WorkforceError("INVALID_TASK_STATUS", f"Unsupported task status: {status}")
+        if limit < 1 or limit > 1000:
+            raise WorkforceError("INVALID_LIMIT", "limit must be between 1 and 1000")
+        connection = self._db().connection
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if owner is not None:
+            role = self._role_by_address(connection, owner)
+            clauses.append("owner_role_id = ?")
+            parameters.append(role["role_id"])
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        parameters.append(limit)
+        rows = connection.execute(
+            f"SELECT * FROM tasks{where} ORDER BY created_at, task_id LIMIT ?",
+            parameters,
+        ).fetchall()
+        tasks: list[dict[str, Any]] = []
+        for row in rows:
+            task = dict(row)
+            task["acceptance_criteria"] = json.loads(task.pop("acceptance_json"))
+            task["artifacts"] = json.loads(task.pop("artifacts_json"))
+            task["verification"] = json.loads(task.pop("verification_json"))
+            tasks.append(task)
+        return tasks
+
     def update_task(
         self,
         *,

@@ -1,0 +1,541 @@
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Mapping, TextIO
+
+from .service import Workforce, WorkforceError
+
+
+MAX_INPUT_BYTES = 1024 * 1024
+
+
+class CliError(RuntimeError):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        details: dict[str, Any] | None = None,
+        exit_code: int = 2,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+        self.details = details or {}
+        self.exit_code = exit_code
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise CliError("CLI_USAGE", message)
+
+
+def _add_input_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--input", metavar="PATH", help="Read the JSON body from PATH")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = JsonArgumentParser(prog="workforce", description="Manage a durable agent workforce")
+    parser.add_argument(
+        "--project-root",
+        default=".",
+        help="Project whose .agent-workforce state should be used (default: current directory)",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = commands.add_parser("init", help="Initialize workforce state")
+    _add_input_argument(init_parser)
+
+    role_parser = commands.add_parser("role", help="Manage roles")
+    role_commands = role_parser.add_subparsers(dest="role_command", required=True)
+    role_register = role_commands.add_parser("register", help="Register a role and first employee")
+    _add_input_argument(role_register)
+    role_status = role_commands.add_parser("status", help="Show role status")
+    role_status.add_argument("role", help="Role ID or alias")
+
+    task_parser = commands.add_parser("task", help="Manage tasks")
+    task_commands = task_parser.add_subparsers(dest="task_command", required=True)
+    task_create = task_commands.add_parser("create", help="Create a task owned by this role")
+    _add_input_argument(task_create)
+    task_update = task_commands.add_parser("update", help="Update an owned task")
+    task_update.add_argument("task_id")
+    _add_input_argument(task_update)
+    task_list = task_commands.add_parser("list", help="List tasks")
+    task_list.add_argument("--role", help="Filter by role ID or alias")
+    task_list.add_argument("--status", help="Filter by task status")
+    task_list.add_argument("--limit", type=int, default=100)
+
+    message_parser = commands.add_parser("message", help="Route messages by role")
+    message_commands = message_parser.add_subparsers(dest="message_command", required=True)
+    message_send = message_commands.add_parser("send", help="Send a message to a role")
+    message_send.add_argument("recipient", help="Recipient role ID or alias")
+    _add_input_argument(message_send)
+    message_receive = message_commands.add_parser("receive", help="Receive queued messages")
+    message_receive.add_argument("--limit", type=int, default=10)
+    message_ack = message_commands.add_parser("ack", help="Acknowledge a delivered message")
+    message_ack.add_argument("message_id")
+    _add_input_argument(message_ack)
+
+    handoff_parser = commands.add_parser("handoff", help="Manage role succession")
+    handoff_commands = handoff_parser.add_subparsers(dest="handoff_command", required=True)
+    handoff_prepare = handoff_commands.add_parser("prepare", help="Seal a retiring employee handoff")
+    handoff_prepare.add_argument("rotation_id")
+    handoff_claim = handoff_commands.add_parser("claim", help="Claim a sealed handoff")
+    handoff_claim.add_argument("rotation_id")
+    _add_input_argument(handoff_claim)
+    handoff_commit = handoff_commands.add_parser("commit", help="Commit an acknowledged handoff")
+    handoff_commit.add_argument("rotation_id")
+
+    history_parser = commands.add_parser("history", help="Inspect sealed conversation history")
+    history_commands = history_parser.add_subparsers(dest="history_command", required=True)
+    history_show = history_commands.add_parser("show", help="Show archived employee history")
+    history_show.add_argument("employee_id")
+    _add_input_argument(history_show)
+    history_verify = history_commands.add_parser("verify", help="Verify an employee archive")
+    history_verify.add_argument("employee_id")
+
+    commands.add_parser("doctor", help="Check database health and invariants")
+    commands.add_parser("reconcile", help="Repair recoverable incomplete lifecycle work")
+
+    return parser
+
+
+def _read_limited_text(stream: TextIO) -> str:
+    text = stream.read(MAX_INPUT_BYTES + 1)
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise CliError("INVALID_JSON_BODY", "JSON input must be valid UTF-8") from exc
+    if size > MAX_INPUT_BYTES:
+        raise CliError(
+            "INPUT_TOO_LARGE",
+            "JSON input exceeds the 1 MiB limit",
+            details={"maxBytes": MAX_INPUT_BYTES},
+        )
+    return text
+
+
+def _read_input_file(path: str) -> str:
+    input_path = Path(path)
+    try:
+        if input_path.stat().st_size > MAX_INPUT_BYTES:
+            raise CliError(
+                "INPUT_TOO_LARGE",
+                "JSON input exceeds the 1 MiB limit",
+                details={"maxBytes": MAX_INPUT_BYTES},
+            )
+        with input_path.open("rb") as handle:
+            raw = handle.read(MAX_INPUT_BYTES + 1)
+    except CliError:
+        raise
+    except OSError as exc:
+        raise CliError(
+            "INPUT_UNREADABLE",
+            f"Cannot read JSON input file: {input_path}",
+            details={"path": str(input_path)},
+        ) from exc
+    if len(raw) > MAX_INPUT_BYTES:
+        raise CliError(
+            "INPUT_TOO_LARGE",
+            "JSON input exceeds the 1 MiB limit",
+            details={"maxBytes": MAX_INPUT_BYTES},
+        )
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CliError("INVALID_JSON_BODY", "JSON input must be valid UTF-8") from exc
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def _json_body(args: argparse.Namespace, stdin: TextIO, *, required: bool = True) -> dict[str, Any]:
+    if getattr(args, "input", None):
+        text = _read_input_file(args.input)
+    elif not required and stdin.isatty():
+        return {}
+    else:
+        text = _read_limited_text(stdin)
+    if not text.strip():
+        if not required:
+            return {}
+        raise CliError("JSON_BODY_REQUIRED", "A JSON object is required on stdin or via --input")
+    try:
+        value = json.loads(text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise CliError(
+            "INVALID_JSON_BODY",
+            "Input is not valid JSON",
+            details={"line": exc.lineno, "column": exc.colno},
+        ) from exc
+    except (RecursionError, ValueError) as exc:
+        raise CliError("INVALID_JSON_BODY", "Input is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise CliError("INVALID_JSON_BODY", "JSON input must be an object")
+    return value
+
+
+def _validate_fields(
+    body: dict[str, Any],
+    *,
+    required: set[str] = frozenset(),
+    optional: set[str] = frozenset(),
+) -> None:
+    missing = sorted(required - body.keys())
+    unexpected = sorted(body.keys() - required - optional)
+    if missing or unexpected:
+        raise CliError(
+            "INVALID_JSON_BODY",
+            "JSON body fields do not match the command contract",
+            details={"missing": missing, "unexpected": unexpected},
+        )
+
+
+def _required_string(body: dict[str, Any], field: str) -> str:
+    value = body.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise CliError(
+            "INVALID_JSON_BODY",
+            f"{field} must be a non-empty string",
+            details={"field": field},
+        )
+    return value
+
+
+def _optional_string(body: dict[str, Any], field: str) -> str | None:
+    value = body.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise CliError(
+            "INVALID_JSON_BODY",
+            f"{field} must be a string",
+            details={"field": field},
+        )
+    return value
+
+
+def _required_integer(body: dict[str, Any], field: str) -> int:
+    value = body.get(field)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CliError(
+            "INVALID_JSON_BODY",
+            f"{field} must be an integer",
+            details={"field": field},
+        )
+    return value
+
+
+def _session_identity(environ: Mapping[str, str]) -> str:
+    for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        value = environ.get(name, "").strip()
+        if value:
+            return value
+    raise CliError(
+        "IDENTITY_REQUIRED",
+        "Set CODEX_THREAD_ID or CODEX_SESSION_ID for commands that act as an employee",
+        details={"environmentVariables": ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]},
+    )
+
+
+def _dispatch(
+    workforce: Workforce,
+    args: argparse.Namespace,
+    *,
+    stdin: TextIO,
+    environ: Mapping[str, str],
+) -> tuple[str, Any]:
+    if args.command == "init":
+        body = _json_body(args, stdin, required=False)
+        _validate_fields(body, optional={"mode"})
+        mode = body.get("mode", "auto")
+        if not isinstance(mode, str):
+            raise CliError("INVALID_JSON_BODY", "mode must be a string", details={"field": "mode"})
+        return "INITIALIZED", workforce.initialize(mode=mode)
+
+    if args.command == "role" and args.role_command == "register":
+        body = _json_body(args, stdin)
+        _validate_fields(body, required={"alias", "display_name", "handbook"})
+        handbook = body["handbook"]
+        if not isinstance(handbook, dict):
+            raise CliError(
+                "INVALID_JSON_BODY", "handbook must be an object", details={"field": "handbook"}
+            )
+        return "ROLE_REGISTERED", workforce.register_role(
+            alias=_required_string(body, "alias"),
+            display_name=_required_string(body, "display_name"),
+            handbook=handbook,
+            session_id=_session_identity(environ),
+        )
+
+    if args.command == "role" and args.role_command == "status":
+        return "ROLE_STATUS", workforce.role_status(args.role)
+
+    if args.command == "task" and args.task_command == "create":
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={"objective", "acceptance_criteria"},
+            optional={"status", "command_id"},
+        )
+        criteria = body["acceptance_criteria"]
+        if not isinstance(criteria, list) or not criteria or not all(
+            isinstance(item, str) and item.strip() for item in criteria
+        ):
+            raise CliError(
+                "INVALID_JSON_BODY",
+                "acceptance_criteria must be a non-empty list of non-empty strings",
+                details={"field": "acceptance_criteria"},
+            )
+        status = body.get("status", "READY")
+        if not isinstance(status, str):
+            raise CliError("INVALID_JSON_BODY", "status must be a string", details={"field": "status"})
+        return "TASK_CREATED", workforce.create_task(
+            session_id=_session_identity(environ),
+            objective=_required_string(body, "objective"),
+            acceptance_criteria=criteria,
+            status=status,
+            command_id=_optional_string(body, "command_id"),
+        )
+
+    if args.command == "task" and args.task_command == "update":
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={"expected_version"},
+            optional={"status", "checkpoint", "artifacts", "verification", "command_id"},
+        )
+        artifacts = body.get("artifacts")
+        verification = body.get("verification")
+        if artifacts is not None and not isinstance(artifacts, list):
+            raise CliError(
+                "INVALID_JSON_BODY", "artifacts must be an array", details={"field": "artifacts"}
+            )
+        if verification is not None and not isinstance(verification, dict):
+            raise CliError(
+                "INVALID_JSON_BODY",
+                "verification must be an object",
+                details={"field": "verification"},
+            )
+        status = body.get("status")
+        if status is not None and not isinstance(status, str):
+            raise CliError("INVALID_JSON_BODY", "status must be a string", details={"field": "status"})
+        return "TASK_UPDATED", workforce.update_task(
+            session_id=_session_identity(environ),
+            task_id=args.task_id,
+            expected_version=_required_integer(body, "expected_version"),
+            status=status,
+            checkpoint=_optional_string(body, "checkpoint"),
+            artifacts=artifacts,
+            verification=verification,
+            command_id=_optional_string(body, "command_id"),
+        )
+
+    if args.command == "task" and args.task_command == "list":
+        return "TASKS_LISTED", workforce.list_tasks(
+            owner=args.role,
+            status=args.status,
+            limit=args.limit,
+        )
+
+    if args.command == "message" and args.message_command == "send":
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={"body", "idempotency_key"},
+            optional={"task_id"},
+        )
+        task_id = body.get("task_id")
+        if task_id is not None and not isinstance(task_id, str):
+            raise CliError(
+                "INVALID_JSON_BODY", "task_id must be a string", details={"field": "task_id"}
+            )
+        return "MESSAGE_SENT", workforce.send_message(
+            session_id=_session_identity(environ),
+            recipient=args.recipient,
+            body=_required_string(body, "body"),
+            idempotency_key=_required_string(body, "idempotency_key"),
+            task_id=task_id,
+        )
+
+    if args.command == "message" and args.message_command == "receive":
+        return "MESSAGES_RECEIVED", workforce.receive_messages(
+            session_id=_session_identity(environ),
+            limit=args.limit,
+        )
+
+    if args.command == "message" and args.message_command == "ack":
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={"attempt_token", "handler", "result"},
+        )
+        result = body["result"]
+        if not isinstance(result, dict):
+            raise CliError(
+                "INVALID_JSON_BODY", "result must be an object", details={"field": "result"}
+            )
+        return "MESSAGE_ACKNOWLEDGED", workforce.ack_message(
+            session_id=_session_identity(environ),
+            message_id=args.message_id,
+            attempt_token=_required_string(body, "attempt_token"),
+            handler=_required_string(body, "handler"),
+            result=result,
+        )
+
+    if args.command == "handoff" and args.handoff_command == "prepare":
+        return "HANDOFF_PREPARED", workforce.prepare_handoff(
+            session_id=_session_identity(environ),
+            rotation_id=args.rotation_id,
+        )
+
+    if args.command == "handoff" and args.handoff_command == "claim":
+        body = _json_body(args, stdin)
+        _validate_fields(body, required={"claim_token", "acceptance"})
+        acceptance = body["acceptance"]
+        if not isinstance(acceptance, dict):
+            raise CliError(
+                "INVALID_JSON_BODY",
+                "acceptance must be an object",
+                details={"field": "acceptance"},
+            )
+        session_id = _session_identity(environ)
+        claim_token = _required_string(body, "claim_token")
+        claimed = workforce.claim_handoff(
+            session_id=session_id,
+            rotation_id=args.rotation_id,
+            claim_token=claim_token,
+            acceptance=acceptance,
+        )
+        return "HANDOFF_CLAIMED", claimed
+
+    if args.command == "handoff" and args.handoff_command == "commit":
+        return "HANDOFF_COMMITTED", workforce.commit_handoff(args.rotation_id)
+
+    if args.command == "history" and args.history_command == "show":
+        body = _json_body(args, stdin)
+        _validate_fields(body, required={"reason"})
+        return "HISTORY_SHOWN", workforce.history_show(
+            requester_session_id=_session_identity(environ),
+            employee_id=args.employee_id,
+            reason=_required_string(body, "reason"),
+        )
+
+    if args.command == "history" and args.history_command == "verify":
+        return "HISTORY_VERIFIED", workforce.verify_archive(args.employee_id)
+
+    if args.command == "doctor":
+        return "DOCTOR_COMPLETED", workforce.doctor()
+
+    if args.command == "reconcile":
+        return "RECONCILED", workforce.reconcile()
+
+    raise CliError("CLI_USAGE", "Unsupported command")
+
+
+def _success(code: str, data: Any) -> dict[str, Any]:
+    return {"ok": True, "code": code, "data": data, "nextActions": []}
+
+
+def _error(code: str, message: str, retryable: bool, details: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": {
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+            "details": details,
+        },
+    }
+
+
+def _service_exit_code(error: WorkforceError) -> int:
+    if error.retryable:
+        return 6
+    if error.code.endswith("_NOT_FOUND") or error.code in {"ROLE_NOT_FOUND", "NOT_INITIALIZED"}:
+        return 4
+    if error.code.startswith("UNAUTHORIZED") or error.code in {
+        "UNBOUND_SESSION",
+        "STALE_EMPLOYEE",
+        "STALE_ATTEMPT",
+        "INVALID_ATTEMPT_TOKEN",
+        "INVALID_CLAIM_TOKEN",
+    }:
+        return 3
+    if error.code.endswith("_CONFLICT") or error.code.startswith("STALE_") or error.code in {
+        "ROLE_EXISTS",
+        "HANDOFF_ALREADY_CLAIMED",
+        "HANDOFF_MISMATCH",
+        "HANDOFF_STALE",
+        "INVALID_ROTATION_STATE",
+        "INVALID_DELIVERY_STATE",
+    }:
+        return 5
+    return 2 if error.code.startswith("INVALID_") or error.code == "INPUT_TOO_LARGE" else 1
+
+
+def _write_json(stream: TextIO, value: dict[str, Any]) -> None:
+    stream.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
+    environ = os.environ if environ is None else environ
+    workforce: Workforce | None = None
+    try:
+        parser = build_parser()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                args = parser.parse_args(argv)
+            except SystemExit as exc:
+                return int(exc.code or 0)
+        workforce = Workforce(args.project_root)
+        code, data = _dispatch(workforce, args, stdin=stdin, environ=environ)
+        workforce.close()
+        workforce = None
+        _write_json(stdout, _success(code, data))
+        return 0
+    except CliError as exc:
+        _write_json(stderr, _error(exc.code, exc.message, exc.retryable, exc.details))
+        return exc.exit_code
+    except WorkforceError as exc:
+        _write_json(stderr, _error(exc.code, exc.message, exc.retryable, exc.details))
+        return _service_exit_code(exc)
+    except (OSError, sqlite3.Error):
+        _write_json(
+            stderr,
+            _error("INTERNAL_ERROR", "The workforce command could not be completed", False, {}),
+        )
+        return 1
+    except Exception:
+        _write_json(stderr, _error("INTERNAL_ERROR", "Unexpected internal error", False, {}))
+        return 1
+    finally:
+        if workforce is not None:
+            try:
+                workforce.close()
+            except Exception:
+                # Preserve the structured error already selected for the command.
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
