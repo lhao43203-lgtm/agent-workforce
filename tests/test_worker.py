@@ -35,7 +35,7 @@ class FakePlatform:
         if self.claim_on_turn is not None:
             callback = self.claim_on_turn
             self.claim_on_turn = None
-            callback(thread_id)
+            callback(thread_id, prompt)
         return {"status": "completed"}
 
     def wake_thread(self, *, thread_id, prompt, skill_path):
@@ -43,7 +43,7 @@ class FakePlatform:
         if self.claim_on_turn is not None:
             callback = self.claim_on_turn
             self.claim_on_turn = None
-            callback(thread_id)
+            callback(thread_id, prompt)
         if self.ack_on_wake is not None:
             self.ack_on_wake(thread_id, prompt)
         return {"status": "completed"}
@@ -118,6 +118,16 @@ class CoordinatorTests(unittest.TestCase):
                 source_item_id=f"compact-{number}",
                 trigger="auto",
             )
+        current_task = self.workforce.get_task(self.task["task_id"])
+        self.workforce.update_task(
+            session_id="thread-builder",
+            task_id=self.task["task_id"],
+            expected_version=current_task["version"],
+            checkpoint=current_task["checkpoint"] or "Worker test checkpoint before handoff.",
+        )
+        self.workforce.request_rotation_continuation(
+            session_id="thread-builder", rotation_id=trigger["rotation_id"]
+        )
         self.workforce.prepare_handoff(
             session_id="thread-builder", rotation_id=trigger["rotation_id"]
         )
@@ -132,6 +142,16 @@ class CoordinatorTests(unittest.TestCase):
             (action_type,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def _claim_token(self, rotation_id):
+        action = self.workforce._db().connection.execute(
+            """
+            SELECT payload_json FROM outbox_actions
+            WHERE action_type = 'SPAWN_SUCCESSOR' AND aggregate_id = ?
+            """,
+            (rotation_id,),
+        ).fetchone()
+        return json.loads(action["payload_json"])["claim_token"]
 
     def _make_outbox_due(self, action_id):
         with self.workforce._db().immediate() as connection:
@@ -148,15 +168,26 @@ class CoordinatorTests(unittest.TestCase):
                 source_item_id=f"compact-{number}",
                 trigger="auto",
             )
+        self.workforce.update_task(
+            session_id="thread-builder",
+            task_id=self.task["task_id"],
+            expected_version=self.task["version"],
+            checkpoint="Full worker saga checkpoint before handoff.",
+        )
+        self.workforce.request_rotation_continuation(
+            session_id="thread-builder", rotation_id=trigger["rotation_id"]
+        )
         self.workforce.release_rotation_continuation(session_id="thread-builder")
         platform = FakePlatform(self.workforce)
 
-        def claim(thread_id):
+        def claim(thread_id, prompt):
             bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+            onboarding = json.loads(prompt.rsplit("\n", 1)[-1])
             self.workforce.claim_handoff(
                 session_id=thread_id,
                 rotation_id=trigger["rotation_id"],
-                claim_token=trigger["claim_token"],
+                claim_token=onboarding["claim_token"],
+                session_capability=onboarding["session_capability"],
                 acceptance=bundle["acceptance"],
             )
 
@@ -181,6 +212,8 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn("$manage-agent-workforce", prompt)
         self.assertIn(trigger["rotation_id"], prompt)
         self.assertIn("handoff_hash", prompt)
+        self.assertIn("stdin JSON", prompt)
+        self.assertNotIn("AGENT_WORKFORCE_SESSION_CAPABILITY", prompt)
         self.assertNotIn("Finish the task", prompt)
 
     def test_worker_wakes_current_employee_by_role_not_stale_employee(self):
@@ -352,6 +385,45 @@ class CoordinatorTests(unittest.TestCase):
             self.workforce.role_status(self.builder["role_id"])["compaction_count"], 3
         )
 
+    def test_poisoned_compaction_sync_stops_before_leasing_outbox(self):
+        reviewer = self.workforce.register_role(
+            alias="reviewer-poisoned-sync",
+            display_name="Reviewer poisoned sync",
+            handbook={"duties": ["Review"]},
+            session_id="thread-reviewer-poisoned-sync",
+        )
+        message = self.workforce.send_message(
+            session_id="thread-builder",
+            recipient=reviewer["role_id"],
+            body="Do not lease this while the App Server client is poisoned",
+            idempotency_key="poisoned-sync-no-lease",
+        )
+
+        class PoisonedPlatform(FakePlatform):
+            def read_thread(self, *, thread_id, include_turns):
+                raise AppServerLineTooLarge(1_024)
+
+            def wake_thread(self, *, thread_id, prompt, skill_path):
+                raise AssertionError("outbox processing reused a poisoned client")
+
+        result = Coordinator(
+            self.project,
+            platform=PoisonedPlatform(self.workforce),
+            worker_id="worker-poisoned-compaction-sync",
+        ).run_until_idle(max_actions=1)
+
+        action = self.workforce._db().connection.execute(
+            """
+            SELECT status, attempt_count FROM outbox_actions
+            WHERE action_type = 'WAKE_MESSAGE' AND aggregate_id = ?
+            """,
+            (message["message_id"],),
+        ).fetchone()
+        self.assertEqual(result["processed"], 0)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["errors"][0]["code"], "APP_SERVER_LINE_TOO_LARGE")
+        self.assertEqual(tuple(action), ("PENDING", 0))
+
     def test_unclaimed_successor_is_failed_and_candidate_archive_retries(self):
         trigger = self._prepare_rotation()
         platform = FakePlatform(self.workforce)
@@ -416,13 +488,15 @@ class CoordinatorTests(unittest.TestCase):
         )
         platform = FakePlatform(self.workforce)
 
-        def claim(thread_id):
+        def claim(thread_id, prompt):
             self.assertEqual(thread_id, candidate_session)
             bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+            onboarding = json.loads(prompt.rsplit("\n", 1)[-1])
             self.workforce.claim_handoff(
                 session_id=thread_id,
                 rotation_id=trigger["rotation_id"],
-                claim_token=trigger["claim_token"],
+                claim_token=onboarding["claim_token"],
+                session_capability=onboarding["session_capability"],
                 acceptance=bundle["acceptance"],
             )
 
@@ -454,12 +528,14 @@ class CoordinatorTests(unittest.TestCase):
         ]
         platform = FakePlatform(self.workforce)
 
-        def claim(thread_id):
+        def claim(thread_id, prompt):
             bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+            onboarding = json.loads(prompt.rsplit("\n", 1)[-1])
             self.workforce.claim_handoff(
                 session_id=thread_id,
                 rotation_id=trigger["rotation_id"],
-                claim_token=trigger["claim_token"],
+                claim_token=onboarding["claim_token"],
+                session_capability=onboarding["session_capability"],
                 acceptance=bundle["acceptance"],
             )
 
@@ -523,10 +599,15 @@ class CoordinatorTests(unittest.TestCase):
         self.workforce.claim_handoff(
             session_id="thread-successor-oversized",
             rotation_id=trigger["rotation_id"],
-            claim_token=trigger["claim_token"],
+            claim_token=self._claim_token(trigger["rotation_id"]),
+            session_capability=candidate["session_capability"],
             acceptance=bundle["acceptance"],
         )
-        self.workforce.commit_handoff(trigger["rotation_id"])
+        self.workforce.commit_handoff(
+            trigger["rotation_id"],
+            session_id="thread-successor-oversized",
+            session_capability=candidate["session_capability"],
+        )
         self.workforce.set_auto_gate("READY", {"test": True})
         with self.workforce._db().immediate() as connection:
             connection.execute(
@@ -577,17 +658,22 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_heartbeat_prevents_a_second_worker_from_stealing_a_long_action(self):
         trigger = self._prepare_rotation()
-        self.workforce.create_successor_candidate(
+        candidate = self.workforce.create_successor_candidate(
             rotation_id=trigger["rotation_id"], session_id="thread-successor-slow"
         )
         bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
         self.workforce.claim_handoff(
             session_id="thread-successor-slow",
             rotation_id=trigger["rotation_id"],
-            claim_token=trigger["claim_token"],
+            claim_token=self._claim_token(trigger["rotation_id"]),
+            session_capability=candidate["session_capability"],
             acceptance=bundle["acceptance"],
         )
-        self.workforce.commit_handoff(trigger["rotation_id"])
+        self.workforce.commit_handoff(
+            trigger["rotation_id"],
+            session_id="thread-successor-slow",
+            session_capability=candidate["session_capability"],
+        )
         with self.workforce._db().immediate() as connection:
             connection.execute(
                 "UPDATE outbox_actions SET available_at = '2099-01-01T00:00:00.000000Z' WHERE action_type = 'ARCHIVE_EMPLOYEE'"
@@ -647,14 +733,15 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_expired_spawn_action_cannot_commit_a_claimed_successor(self):
         trigger = self._prepare_rotation()
-        self.workforce.create_successor_candidate(
+        candidate = self.workforce.create_successor_candidate(
             rotation_id=trigger["rotation_id"], session_id="thread-successor-stale-worker"
         )
         bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
         self.workforce.claim_handoff(
             session_id="thread-successor-stale-worker",
             rotation_id=trigger["rotation_id"],
-            claim_token=trigger["claim_token"],
+            claim_token=self._claim_token(trigger["rotation_id"]),
+            session_capability=candidate["session_capability"],
             acceptance=bundle["acceptance"],
         )
         action = self.workforce.lease_outbox(

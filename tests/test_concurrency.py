@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import multiprocessing
 import queue
 import sys
@@ -130,6 +131,7 @@ def _claim_same_handoff(
     rotation_id: str,
     claim_token: str,
     acceptance: dict[str, Any],
+    session_capabilities: dict[str, str],
 ) -> None:
     """Race distinct provisioned candidates for the same durable claim."""
 
@@ -143,6 +145,7 @@ def _claim_same_handoff(
                 session_id=session_id,
                 rotation_id=rotation_id,
                 claim_token=claim_token,
+                session_capability=session_capabilities[session_id],
                 acceptance=acceptance,
             )
         except WorkforceError as exc:
@@ -329,7 +332,7 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                 handbook={"duties": ["Build"], "quality_bar": ["Verify"]},
                 session_id="thread-builder",
             )
-            workforce.create_task(
+            task = workforce.create_task(
                 session_id="thread-builder",
                 objective="Survive concurrent handoff preparation",
                 acceptance_criteria=["One sealed handoff"],
@@ -342,6 +345,15 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                     source_item_id=f"compact-{number}",
                     trigger="auto",
                 )
+            workforce.update_task(
+                session_id="thread-builder",
+                task_id=task["task_id"],
+                expected_version=task["version"],
+                checkpoint="Concurrent preparation checkpoint is complete.",
+            )
+            workforce.request_rotation_continuation(
+                session_id="thread-builder", rotation_id=trigger["rotation_id"]
+            )
             workforce.close()
             rotation_id = trigger["rotation_id"]
 
@@ -429,6 +441,9 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                     source_item_id=f"compact-{number}",
                     trigger="auto",
                 )
+            workforce.request_rotation_continuation(
+                session_id="thread-old", rotation_id=trigger["rotation_id"]
+            )
             handoff = workforce.prepare_handoff(
                 session_id="thread-old",
                 rotation_id=trigger["rotation_id"],
@@ -452,13 +467,30 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                 )
                 for session_id in session_ids
             ]
+            session_capabilities = {
+                session_id: candidate["session_capability"]
+                for session_id, candidate in zip(session_ids, candidates)
+            }
+            action = workforce.database.connection.execute(
+                """
+                SELECT payload_json FROM outbox_actions
+                WHERE action_type = 'SPAWN_SUCCESSOR' AND aggregate_id = ?
+                """,
+                (trigger["rotation_id"],),
+            ).fetchone()
+            claim_token = json.loads(action["payload_json"])["claim_token"]
             workforce.close()
 
             reports = self._run_competitors(
                 _claim_same_handoff,
                 project_root=project_root,
                 session_ids=session_ids,
-                worker_args=(trigger["rotation_id"], trigger["claim_token"], acceptance),
+                worker_args=(
+                    trigger["rotation_id"],
+                    claim_token,
+                    acceptance,
+                    session_capabilities,
+                ),
             )
 
             winners = [report for report in reports if report["claimed"]]
@@ -473,6 +505,11 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
             )
             winner_employee_id = winners[0]["result"]["employee_id"]
             self.assertIn(winner_employee_id, {candidate["employee_id"] for candidate in candidates})
+            winner_session_id = next(
+                session_id
+                for session_id, candidate in zip(session_ids, candidates)
+                if candidate["employee_id"] == winner_employee_id
+            )
             self.assertEqual(winners[0]["result"]["status"], "ACKED")
 
             verifier = Workforce(project_root)
@@ -489,7 +526,11 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                 self.assertEqual(before_commit["successor_employee_id"], winner_employee_id)
                 self.assertEqual(before_commit["expected_routing_epoch"], 1)
 
-                committed = verifier.commit_handoff(trigger["rotation_id"])
+                committed = verifier.commit_handoff(
+                    trigger["rotation_id"],
+                    session_id=winner_session_id,
+                    session_capability=session_capabilities[winner_session_id],
+                )
                 self.assertEqual(committed["routing_epoch"], 2)
                 self.assertEqual(committed["active_employee_id"], winner_employee_id)
                 self.assertEqual(committed["status"], "ACTIVE")

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
 import sqlite3
 import tempfile
+import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .archive import PortableArchiveBuilder
@@ -25,6 +28,7 @@ MAX_COMMAND_ID_CHARS = 256
 MESSAGE_LEASE_SECONDS = 300
 CONTINUATION_HOLD_AT = "9999-12-31T23:59:59.999999Z"
 AUTO_GATE_STATUSES = {"UNVERIFIED", "READY", "DEGRADED", "DISABLED"}
+DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{3,128}$")
 
 
 class WorkforceError(RuntimeError):
@@ -87,16 +91,345 @@ def atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _file_sha256_bytes(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_reparse_path(path: Path) -> bool:
+    try:
+        stat_result = path.lstat()
+    except OSError:
+        return False
+    if path.is_symlink():
+        return True
+    attributes = getattr(stat_result, "st_file_attributes", 0)
+    reparse_flag = getattr(stat_result, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def _validate_device_state_root(project_root: Path, configured_root: str | Path) -> Path:
+    expanded = Path(configured_root).expanduser()
+    lexical = expanded.absolute()
+    resolved = lexical.resolve(strict=False)
+    project_lexical = project_root.absolute()
+    project_resolved = project_root.resolve(strict=False)
+    if any(
+        _is_within(candidate, project)
+        for candidate in (lexical, resolved)
+        for project in (project_lexical, project_resolved)
+    ):
+        raise WorkforceError(
+            "DEVICE_STATE_UNSAFE",
+            "Device-private capability state must be outside the project tree",
+            details={"path": str(lexical), "project_root": str(project_resolved)},
+        )
+    for candidate in (lexical, *lexical.parents):
+        if _is_reparse_path(candidate):
+            raise WorkforceError(
+                "DEVICE_STATE_UNSAFE",
+                "Device-private capability state cannot traverse a reparse point",
+                details={"path": str(lexical), "reparse_point": str(candidate)},
+            )
+    return resolved
+
+
+def _validate_device_capability_path(
+    project_root: Path, device_state_root: Path, capability_path: Path
+) -> Path:
+    root = device_state_root.resolve(strict=False)
+    lexical = capability_path.absolute()
+    resolved = lexical.resolve(strict=False)
+    project = project_root.resolve(strict=False)
+    if not _is_within(lexical, root) or not _is_within(resolved, root):
+        raise WorkforceError(
+            "DEVICE_STATE_UNSAFE",
+            "Device capability path escapes its private state root",
+            details={"path": str(lexical), "device_state_root": str(root)},
+        )
+    if _is_within(lexical, project) or _is_within(resolved, project):
+        raise WorkforceError(
+            "DEVICE_STATE_UNSAFE",
+            "Device capability path resolves inside the project tree",
+            details={"path": str(lexical), "project_root": str(project)},
+        )
+    for candidate in (lexical, *lexical.parents):
+        if _is_reparse_path(candidate):
+            raise WorkforceError(
+                "DEVICE_STATE_UNSAFE",
+                "Device capability path cannot traverse a reparse point",
+                details={"path": str(lexical), "reparse_point": str(candidate)},
+            )
+        if candidate == root:
+            break
+    return resolved
+
+
+def _preflight_sealed_export(
+    state_root: Path, *, device_state_root: Path, device_id: str
+) -> None:
+    """Reject a copied WAL and verify sealed bytes before SQLite can recover it."""
+
+    marker_path = state_root / "project.json"
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+        return
+    if marker.get("ownership_state") != "EXPORTED":
+        return
+    transfer_id = marker.get("active_transfer_id")
+    if not isinstance(transfer_id, str) or re.fullmatch(r"xfer_[0-9a-f]{32}", transfer_id) is None:
+        raise WorkforceError("PROJECT_MARKER_INVALID", "Sealed export transfer ID is invalid")
+    project_id = marker.get("project_id")
+    source_recovery = False
+    if (
+        isinstance(project_id, str)
+        and marker.get("device_id") == device_id
+        and re.fullmatch(r"project_[0-9a-f]{32}", project_id) is not None
+    ):
+        device_key = hashlib.sha256(device_id.encode("utf-8")).hexdigest()
+        capability_path = _validate_device_capability_path(
+            state_root.parent,
+            device_state_root,
+            device_state_root
+            / "source-capabilities"
+            / device_key
+            / project_id
+            / f"{transfer_id}.json",
+        )
+        try:
+            capability = json.loads(capability_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+            capability = None
+        source_recovery = (
+            isinstance(capability, dict)
+            and capability.get("transfer_id") == transfer_id
+            and isinstance(capability.get("transfer_token"), str)
+            and capability.get("manifest_hash") is None
+        )
+    if source_recovery:
+        return
+    sidecars = [
+        state_root / "workforce.sqlite3-wal",
+        state_root / "workforce.sqlite3-shm",
+    ]
+    present_sidecars = [str(path) for path in sidecars if path.exists()]
+    if present_sidecars:
+        raise WorkforceError(
+            "DEVICE_EXPORT_SIDECAR_PRESENT",
+            "A sealed project copy contains SQLite WAL/SHM sidecars; close the source and copy it again",
+            details={"paths": present_sidecars},
+        )
+    manifest_path = state_root / "transfers" / transfer_id / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+        raise WorkforceError("MANIFEST_INVALID", "Sealed export manifest is unreadable") from exc
+    declared = manifest.get("files")
+    if not isinstance(declared, list) or any(not isinstance(item, dict) for item in declared):
+        raise WorkforceError("MANIFEST_INVALID", "Sealed export file list is invalid")
+    paths: set[str] = set()
+    for item in declared:
+        raw_path = item.get("path")
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path
+            or "\\" in raw_path
+            or ":" in raw_path
+        ):
+            raise WorkforceError("MANIFEST_INVALID", "Sealed export path is invalid")
+        relative = PurePosixPath(raw_path)
+        if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+            raise WorkforceError("MANIFEST_INVALID", "Sealed export path is not canonical")
+        if raw_path in paths:
+            raise WorkforceError("MANIFEST_INVALID", "Sealed export path is duplicated")
+        paths.add(raw_path)
+        path = (state_root / Path(*relative.parts)).resolve(strict=False)
+        try:
+            path.relative_to(state_root.resolve())
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise WorkforceError("MANIFEST_INVALID", "Sealed export path escapes project state") from exc
+        if path.is_symlink() or not path.is_file():
+            raise WorkforceError(
+                "MANIFEST_FILE_MISMATCH",
+                "A sealed export file is missing or linked",
+                details={"path": raw_path},
+            )
+        if (
+            type(item.get("size")) is not int
+            or item["size"] != path.stat().st_size
+            or not isinstance(item.get("sha256"), str)
+            or item["sha256"] != _file_sha256_bytes(path)
+        ):
+            raise WorkforceError(
+                "MANIFEST_FILE_MISMATCH",
+                "A sealed export file changed before SQLite was opened",
+                details={"path": raw_path},
+            )
+    if not {"project.json", "workforce.sqlite3"}.issubset(paths):
+        raise WorkforceError("MANIFEST_INVALID", "Sealed export manifest is incomplete")
+
+
+def local_device_id() -> str:
+    override = os.environ.get("AGENT_WORKFORCE_DEVICE_ID", "").strip()
+    if override:
+        if DEVICE_ID_PATTERN.fullmatch(override) is None:
+            raise WorkforceError(
+                "INVALID_DEVICE_ID", "AGENT_WORKFORCE_DEVICE_ID is invalid"
+            )
+        return override
+    configured_path = os.environ.get("AGENT_WORKFORCE_DEVICE_FILE", "").strip()
+    identity_path = (
+        Path(configured_path).expanduser()
+        if configured_path
+        else Path.home() / ".agents" / "agent-workforce" / "device.json"
+    )
+    def read_identity() -> str:
+        try:
+            payload = json.loads(identity_path.read_text(encoding="utf-8"))
+            value = payload.get("device_id")
+        except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
+            raise WorkforceError(
+                "DEVICE_ID_INVALID",
+                "The installation device identity is unreadable",
+                details={"path": str(identity_path)},
+            ) from exc
+        if not isinstance(value, str) or DEVICE_ID_PATTERN.fullmatch(value) is None:
+            raise WorkforceError(
+                "DEVICE_ID_INVALID",
+                "The installation device identity is invalid",
+                details={"path": str(identity_path)},
+            )
+        return value
+
+    identity_path.parent.mkdir(parents=True, exist_ok=True)
+    last_read_error: WorkforceError | None = None
+    for attempt in range(100):
+        if identity_path.exists():
+            try:
+                return read_identity()
+            except WorkforceError as exc:
+                last_read_error = exc
+                if attempt < 99:
+                    time.sleep(0.01)
+                    continue
+                raise
+        value = new_id("dev")
+        body = (
+            json.dumps(
+                {"device_id": value, "created_at": utc_now()},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        ).encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            descriptor = os.open(identity_path, flags, 0o600)
+        except FileExistsError:
+            time.sleep(0.01)
+            continue
+        except OSError as exc:
+            raise WorkforceError(
+                "DEVICE_ID_CREATE_FAILED",
+                "The installation device identity could not be created",
+                retryable=True,
+                details={"path": str(identity_path)},
+            ) from exc
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            try:
+                identity_path.unlink()
+            except OSError:
+                pass
+            raise
+        return value
+    if last_read_error is not None:
+        raise last_read_error
+    raise WorkforceError(
+        "DEVICE_ID_CREATE_BUSY",
+        "Another process is still creating the installation device identity",
+        retryable=True,
+        details={"path": str(identity_path)},
+    )
+
+
 class Workforce:
-    def __init__(self, project_root: str | Path):
+    def __init__(
+        self,
+        project_root: str | Path,
+        *,
+        device_id: str | None = None,
+        device_state_root: str | Path | None = None,
+    ):
         self.project_root = Path(project_root).resolve()
         self.state_root = self.project_root / ".agent-workforce"
+        self.device_id = device_id or local_device_id()
+        if DEVICE_ID_PATTERN.fullmatch(self.device_id) is None:
+            raise WorkforceError("INVALID_DEVICE_ID", "device_id is invalid")
+        configured_device_state = os.environ.get(
+            "AGENT_WORKFORCE_DEVICE_STATE_DIR", ""
+        ).strip()
+        configured_device_state_root = (
+            device_state_root
+            or configured_device_state
+            or (Path.home() / ".agents" / "agent-workforce")
+        )
+        self.device_state_root = _validate_device_state_root(
+            self.project_root, configured_device_state_root
+        )
         self.database: Database | None = None
+        self._ownership_bypass_depth = 0
         database_path = self.state_root / "workforce.sqlite3"
         if database_path.is_file():
+            _preflight_sealed_export(
+                self.state_root,
+                device_state_root=self.device_state_root,
+                device_id=self.device_id,
+            )
             database = Database(database_path)
+            ownership_table = database.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_ownership'"
+            ).fetchone()
+            preflight_ownership = (
+                database.connection.execute(
+                    "SELECT * FROM project_ownership WHERE singleton_id = 1"
+                ).fetchone()
+                if ownership_table is not None
+                else None
+            )
+            sealed_export = (
+                preflight_ownership is not None
+                and preflight_ownership["state"] == "EXPORTED"
+            )
             try:
-                database.migrate(utc_now())
+                previous_schema_version = database.current_schema_version()
+                if sealed_export and previous_schema_version != SCHEMA_VERSION:
+                    raise WorkforceError(
+                        "DEVICE_PLUGIN_VERSION_MISMATCH",
+                        "A sealed export must be claimed with the exact plugin schema version used to create it",
+                        details={
+                            "database_version": previous_schema_version,
+                            "required_version": SCHEMA_VERSION,
+                        },
+                    )
+                if not sealed_export:
+                    previous_schema_version = database.migrate(utc_now())
             except SchemaVersionError as exc:
                 database.close()
                 raise WorkforceError(
@@ -107,7 +440,53 @@ class Workforce:
                         "supported_version": exc.supported_version,
                     },
                 ) from exc
+            except Exception:
+                database.close()
+                raise
             self.database = database
+            try:
+                database.write_guard = self._assert_project_writable
+                self._bootstrap_project_ownership()
+                if sealed_export:
+                    try:
+                        marker_state = json.loads(
+                            (self.state_root / "project.json").read_text(encoding="utf-8")
+                        ).get("ownership_state")
+                    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+                        marker_state = None
+                    if marker_state != "EXPORTED":
+                        sealed_transfer = database.connection.execute(
+                            "SELECT exported_at FROM device_transfers WHERE transfer_id = ?",
+                            (preflight_ownership["active_transfer_id"],),
+                        ).fetchone()
+                        if sealed_transfer is None or not sealed_transfer["exported_at"]:
+                            raise WorkforceError(
+                                "DEVICE_EXPORT_STATE_INVALID",
+                                "A sealed export has no deterministic marker timestamp",
+                            )
+                        self._write_ownership_marker(
+                            updated_at=sealed_transfer["exported_at"]
+                        )
+                managed_paths_version = database.connection.execute(
+                    "SELECT value_json FROM project_settings WHERE key = 'managed_paths_version'"
+                ).fetchone()
+                managed_paths_current = (
+                    managed_paths_version is not None
+                    and managed_paths_version["value_json"] == json_dumps(7)
+                )
+                if sealed_export and not managed_paths_current:
+                    raise WorkforceError(
+                        "DEVICE_EXPORT_STATE_INVALID",
+                        "A sealed export is missing its managed-path migration marker",
+                    )
+                if not sealed_export and (
+                    previous_schema_version < 7 or not managed_paths_current
+                ):
+                    self._migrate_managed_paths()
+            except Exception:
+                self.database = None
+                database.close()
+                raise
 
     def initialize(self, mode: str = "auto") -> dict[str, Any]:
         if mode not in {"auto", "fallback"}:
@@ -135,13 +514,49 @@ class Workforce:
         marker["mode"] = mode
         marker["auto_gate"] = auto_gate
         marker["schema_version"] = SCHEMA_VERSION
+        marker["device_id"] = self.device_id
         marker["updated_at"] = utc_now()
-        atomic_write_text(marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n")
+        marker_text = json.dumps(marker, ensure_ascii=False, indent=2) + "\n"
 
-        if self.database is None:
-            self.database = Database(self.state_root / "workforce.sqlite3")
+        if self.database is not None:
+            with self.database.immediate() as connection:
+                atomic_write_text(marker_path, marker_text)
+                connection.execute(
+                    """
+                    INSERT INTO project_settings(key, value_json, updated_at) VALUES ('mode', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (json_dumps(mode), utc_now()),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO project_settings(key, value_json, updated_at) VALUES ('auto_gate', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (json_dumps(auto_gate), utc_now()),
+                )
+            self.render_views()
+            return {
+                "project_id": marker["project_id"],
+                "mode": mode,
+                "auto_gate": auto_gate,
+                "schema_version": SCHEMA_VERSION,
+                "device_id": self.device_id,
+            }
+
+        atomic_write_text(marker_path, marker_text)
+        self.database = Database(self.state_root / "workforce.sqlite3")
+        self.database.write_guard = self._assert_project_writable
         self.database.initialize(utc_now())
         with self.database.immediate() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO project_ownership(
+                    singleton_id, project_id, state, device_id, ownership_epoch, updated_at
+                ) VALUES (1, ?, 'ACTIVE', ?, 1, ?)
+                """,
+                (marker["project_id"], self.device_id, utc_now()),
+            )
             connection.execute(
                 """
                 INSERT INTO project_settings(key, value_json, updated_at) VALUES ('mode', ?, ?)
@@ -156,12 +571,14 @@ class Workforce:
                 """,
                 (json_dumps(auto_gate), utc_now()),
             )
+        self._migrate_managed_paths()
         self.render_views()
         return {
             "project_id": marker["project_id"],
             "mode": mode,
             "auto_gate": auto_gate,
             "schema_version": SCHEMA_VERSION,
+            "device_id": self.device_id,
         }
 
     def set_auto_gate(self, status: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -181,25 +598,1598 @@ class Workforce:
                     """,
                     (key, json_dumps(value), now),
                 )
-
-        marker_path = self.state_root / "project.json"
-        try:
-            marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise WorkforceError(
-                "PROJECT_MARKER_INVALID",
-                "Cannot update the automatic-mode gate because project.json is unreadable",
-                details={"path": str(marker_path)},
-            ) from exc
-        marker["auto_gate"] = status
-        marker["updated_at"] = now
-        atomic_write_text(marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n")
+            marker_path = self.state_root / "project.json"
+            try:
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise WorkforceError(
+                    "PROJECT_MARKER_INVALID",
+                    "Cannot update the automatic-mode gate because project.json is unreadable",
+                    details={"path": str(marker_path)},
+                ) from exc
+            marker["auto_gate"] = status
+            marker["updated_at"] = now
+            atomic_write_text(
+                marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n"
+            )
         return {"status": status, "details": details}
 
     def close(self) -> None:
         if self.database is not None:
             self.database.close()
             self.database = None
+
+    @contextmanager
+    def _bypass_project_fence(self):
+        self._ownership_bypass_depth += 1
+        try:
+            yield
+        finally:
+            self._ownership_bypass_depth -= 1
+
+    def _assert_project_writable(self, connection: sqlite3.Connection) -> None:
+        if self._ownership_bypass_depth:
+            return
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_ownership'"
+        ).fetchone()
+        if table is None:
+            return
+        ownership = connection.execute(
+            "SELECT * FROM project_ownership WHERE singleton_id = 1"
+        ).fetchone()
+        if ownership is None:
+            return
+        if ownership["device_id"] != self.device_id:
+            raise WorkforceError(
+                "DEVICE_MISMATCH",
+                "This project belongs to another device; use device prepare on the source and device claim here",
+                details={
+                    "owner_device_id": ownership["device_id"],
+                    "current_device_id": self.device_id,
+                    "state": ownership["state"],
+                },
+            )
+        if ownership["state"] == "EXPORTED":
+            raise WorkforceError(
+                "PROJECT_MOVED",
+                "This source project was sealed for another device and is read-only",
+                details={"transfer_id": ownership["active_transfer_id"]},
+            )
+        if ownership["state"] != "ACTIVE":
+            raise WorkforceError(
+                "PROJECT_TRANSFER_IN_PROGRESS",
+                f"Project writes are frozen while device transfer state is {ownership['state']}",
+                retryable=ownership["state"] == "IMPORTING",
+                details={
+                    "state": ownership["state"],
+                    "transfer_id": ownership["active_transfer_id"],
+                },
+            )
+
+    def _bootstrap_project_ownership(self) -> None:
+        database = self._db()
+        marker_path = self.state_root / "project.json"
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            project_id = marker["project_id"]
+        except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise WorkforceError(
+                "PROJECT_MARKER_INVALID",
+                "The initialized project marker is unreadable",
+                details={"path": str(marker_path)},
+            ) from exc
+        if not isinstance(project_id, str) or re.fullmatch(r"project_[0-9a-f]{32}", project_id) is None:
+            raise WorkforceError("PROJECT_MARKER_INVALID", "The project ID is invalid")
+        existing = database.connection.execute(
+            "SELECT project_id FROM project_ownership WHERE singleton_id = 1"
+        ).fetchone()
+        if existing is not None:
+            if existing["project_id"] != project_id:
+                raise WorkforceError(
+                    "PROJECT_MARKER_INVALID", "The marker and database project IDs differ"
+                )
+            return
+        now = utc_now()
+        with database.immediate(bypass_guard=True) as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO project_ownership(
+                    singleton_id, project_id, state, device_id, ownership_epoch, updated_at
+                ) VALUES (1, ?, 'ACTIVE', ?, 1, ?)
+                """,
+                (project_id, self.device_id, now),
+            )
+
+    def project_ownership_status(self) -> dict[str, Any]:
+        row = self._db().connection.execute(
+            "SELECT * FROM project_ownership WHERE singleton_id = 1"
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("OWNERSHIP_NOT_FOUND", "Project ownership is not initialized")
+        result = dict(row)
+        result["current_device_id"] = self.device_id
+        result["device_matches"] = row["device_id"] == self.device_id
+        return result
+
+    def _relative_state_path(self, path: Path) -> str:
+        try:
+            relative = path.resolve(strict=False).relative_to(self.state_root.resolve())
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise WorkforceError(
+                "MANAGED_PATH_INVALID", "Managed file path escapes project state"
+            ) from exc
+        return relative.as_posix()
+
+    def _managed_path(self, raw_path: Any, *, label: str) -> Path:
+        if not isinstance(raw_path, str) or not raw_path or "\\" in raw_path or ":" in raw_path:
+            raise WorkforceError("MANAGED_PATH_INVALID", f"{label} path is not project-relative")
+        relative = PurePosixPath(raw_path)
+        if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+            raise WorkforceError("MANAGED_PATH_INVALID", f"{label} path is not canonical")
+        resolved = (self.state_root / Path(*relative.parts)).resolve(strict=False)
+        try:
+            resolved.relative_to(self.state_root.resolve())
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise WorkforceError("MANAGED_PATH_INVALID", f"{label} path escapes project state") from exc
+        return resolved
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _migrate_managed_paths(self) -> None:
+        """Canonicalize legacy absolute managed paths without trusting old drive prefixes."""
+
+        database = self._db()
+        with database.immediate(bypass_guard=True) as connection:
+            for row in connection.execute(
+                "SELECT role_id, version, body_json, content_hash, file_path FROM handbook_versions"
+            ).fetchall():
+                relative = f"handbooks/{row['role_id']}/v{row['version']}.json"
+                path = self._managed_path(relative, label="handbook")
+                if not path.is_file():
+                    raise WorkforceError(
+                        "MANAGED_FILE_MISSING", "A versioned handbook file is missing",
+                        details={"path": str(path)},
+                    )
+                try:
+                    body = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                    raise WorkforceError("MANAGED_FILE_INVALID", "A handbook file is invalid") from exc
+                if content_hash(body) != row["content_hash"] or content_hash(
+                    json.loads(row["body_json"])
+                ) != row["content_hash"]:
+                    raise WorkforceError("MANAGED_FILE_INVALID", "A handbook hash does not match")
+                if row["file_path"] != relative:
+                    connection.execute(
+                        "UPDATE handbook_versions SET file_path = ? WHERE role_id = ? AND version = ?",
+                        (relative, row["role_id"], row["version"]),
+                    )
+
+            handoff_rows = connection.execute(
+                """
+                SELECT handoff.rotation_id, handoff.version, handoff.status,
+                       handoff.content_hash, handoff.json_path, handoff.markdown_path,
+                       rotation.role_id, employee.generation_no
+                FROM handoffs AS handoff
+                JOIN rotations AS rotation ON rotation.rotation_id = handoff.rotation_id
+                JOIN employees AS employee ON employee.employee_id = rotation.from_employee_id
+                """
+            ).fetchall()
+            handoff_paths: dict[str, str] = {}
+            for row in handoff_rows:
+                json_relative = (
+                    f"handoffs/{row['role_id']}/generation-{row['generation_no']}.json"
+                )
+                markdown_relative = json_relative[:-5] + ".md"
+                json_path = self._managed_path(json_relative, label="handoff JSON")
+                markdown_path = self._managed_path(markdown_relative, label="handoff Markdown")
+                if row["status"] in {"SEALED", "COMMITTED"}:
+                    if not json_path.is_file() or not markdown_path.is_file():
+                        raise WorkforceError("MANAGED_FILE_MISSING", "A sealed handoff file is missing")
+                    if self._file_sha256(json_path) != row["content_hash"]:
+                        raise WorkforceError("MANAGED_FILE_INVALID", "A sealed handoff hash does not match")
+                if row["json_path"] != json_relative or row["markdown_path"] != markdown_relative:
+                    connection.execute(
+                        """
+                        UPDATE handoffs SET json_path = ?, markdown_path = ?
+                        WHERE rotation_id = ? AND version = ?
+                        """,
+                        (json_relative, markdown_relative, row["rotation_id"], row["version"]),
+                    )
+                handoff_paths[row["rotation_id"]] = json_relative
+
+            for row in connection.execute("SELECT * FROM archives").fetchall():
+                json_relative = f"archives/{row['employee_id']}/conversation.json"
+                markdown_relative = f"archives/{row['employee_id']}/conversation.md"
+                json_path = self._managed_path(json_relative, label="archive JSON")
+                markdown_path = self._managed_path(markdown_relative, label="archive Markdown")
+                try:
+                    manifest = json.loads(row["manifest_json"] or "{}")
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise WorkforceError("MANAGED_FILE_INVALID", "An archive manifest is invalid") from exc
+                if row["status"] in {"SEALED", "NATIVE_ARCHIVED"}:
+                    if not json_path.is_file() or not markdown_path.is_file():
+                        raise WorkforceError("MANAGED_FILE_MISSING", "A sealed archive file is missing")
+                    if self._file_sha256(json_path) != row["content_hash"]:
+                        raise WorkforceError("MANAGED_FILE_INVALID", "A sealed archive hash does not match")
+                    if self._file_sha256(markdown_path) != manifest.get("markdown_sha256"):
+                        raise WorkforceError("MANAGED_FILE_INVALID", "An archive Markdown hash does not match")
+                manifest["json_path"] = json_relative
+                manifest["markdown_path"] = markdown_relative
+                normalized_manifest = json_dumps(manifest)
+                if (
+                    row["json_path"] != json_relative
+                    or row["markdown_path"] != markdown_relative
+                    or row["manifest_json"] != normalized_manifest
+                ):
+                    connection.execute(
+                        """
+                        UPDATE archives SET json_path = ?, markdown_path = ?, manifest_json = ?
+                        WHERE archive_id = ?
+                        """,
+                        (json_relative, markdown_relative, normalized_manifest, row["archive_id"]),
+                    )
+
+            for row in connection.execute(
+                "SELECT action_id, aggregate_id, payload_json FROM outbox_actions WHERE action_type = 'SPAWN_SUCCESSOR'"
+            ).fetchall():
+                try:
+                    payload = json.loads(row["payload_json"])
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise WorkforceError("OUTBOX_INVALID", "A successor outbox payload is invalid") from exc
+                expected_path = handoff_paths.get(row["aggregate_id"])
+                if expected_path and payload.get("handoff_path") != expected_path:
+                    payload["handoff_path"] = expected_path
+                    connection.execute(
+                        "UPDATE outbox_actions SET payload_json = ? WHERE action_id = ?",
+                        (json_dumps(payload), row["action_id"]),
+                    )
+            connection.execute(
+                """
+                INSERT INTO project_settings(key, value_json, updated_at)
+                VALUES ('managed_paths_version', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                               updated_at = excluded.updated_at
+                """,
+                (json_dumps(7), utc_now()),
+            )
+
+    def _write_ownership_marker_locked(
+        self, connection: sqlite3.Connection, *, updated_at: str | None = None
+    ) -> None:
+        marker_path = self.state_root / "project.json"
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise WorkforceError("PROJECT_MARKER_INVALID", "project.json is unreadable") from exc
+        ownership = connection.execute(
+            "SELECT * FROM project_ownership WHERE singleton_id = 1"
+        ).fetchone()
+        gate = connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = 'auto_gate'"
+        ).fetchone()
+        if ownership is None or gate is None:
+            raise WorkforceError(
+                "OWNERSHIP_NOT_FOUND", "Project ownership marker cannot be updated"
+            )
+        marker.update(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "device_id": ownership["device_id"],
+                "ownership_epoch": ownership["ownership_epoch"],
+                "ownership_state": ownership["state"],
+                "active_transfer_id": ownership["active_transfer_id"],
+                "auto_gate": json.loads(gate["value_json"]),
+                "updated_at": updated_at or utc_now(),
+            }
+        )
+        atomic_write_text(
+            marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n"
+        )
+
+    def _write_ownership_marker(self, *, updated_at: str | None = None) -> None:
+        with self._db().immediate(bypass_guard=True) as connection:
+            self._write_ownership_marker_locked(connection, updated_at=updated_at)
+
+    def _transfer_managed_files(self) -> list[Path]:
+        files: list[Path] = []
+        roots = ["handbooks", "handoffs", "archives", "views"]
+        for name in ("project.json", "workforce.sqlite3"):
+            path = self.state_root / name
+            if not path.is_file() or path.is_symlink():
+                raise WorkforceError(
+                    "MANAGED_FILE_MISSING", f"Required transfer file is missing: {name}"
+                )
+            files.append(path)
+        for root_name in roots:
+            root = self.state_root / root_name
+            if not root.is_dir() or root.is_symlink():
+                raise WorkforceError(
+                    "MANAGED_FILE_MISSING", f"Managed transfer directory is missing: {root_name}"
+                )
+            for path in sorted(root.rglob("*")):
+                if path.is_symlink():
+                    raise WorkforceError(
+                        "MANAGED_PATH_INVALID",
+                        "Symlinks are not allowed in portable workforce state",
+                        details={"path": str(path)},
+                    )
+                if path.is_file():
+                    self._relative_state_path(path)
+                    files.append(path)
+        return sorted(files, key=lambda item: self._relative_state_path(item))
+
+    def _verify_device_transfer_seals(self, transfer_id: str) -> None:
+        rows = self._db().connection.execute(
+            """
+            SELECT rotation.rotation_id, rotation.from_employee_id,
+                   archive.status AS archive_status
+            FROM rotations AS rotation
+            LEFT JOIN archives AS archive
+              ON archive.employee_id = rotation.from_employee_id
+            WHERE rotation.transfer_id = ? AND rotation.cause = 'DEVICE_MOVE'
+            ORDER BY rotation.role_id
+            """,
+            (transfer_id,),
+        ).fetchall()
+        if not rows:
+            raise WorkforceError("DEVICE_TRANSFER_INVALID", "Device transfer has no roles")
+        for row in rows:
+            handoff = self.verify_handoff(row["rotation_id"])
+            if not handoff["valid"]:
+                raise WorkforceError(
+                    "HANDOFF_INVALID",
+                    "A transferred handoff is invalid",
+                    details=handoff,
+                )
+            if row["archive_status"] != "NATIVE_ARCHIVED":
+                raise WorkforceError(
+                    "ARCHIVE_INVALID",
+                    "A source task archive is not durably sealed",
+                    details={
+                        "employee_id": row["from_employee_id"],
+                        "status": row["archive_status"],
+                    },
+                )
+            archive = self.verify_archive(row["from_employee_id"])
+            if not archive["valid"]:
+                raise WorkforceError(
+                    "ARCHIVE_INVALID",
+                    "A source archive is invalid",
+                    details=archive,
+                )
+
+    def _build_transfer_manifest(
+        self, *, transfer_id: str, source_ownership_epoch: int
+    ) -> tuple[dict[str, Any], str, Path]:
+        self._verify_device_transfer_seals(transfer_id)
+        ownership = self.project_ownership_status()
+        manifest = {
+            "schema_version": 1,
+            "database_schema_version": SCHEMA_VERSION,
+            "project_id": ownership["project_id"],
+            "transfer_id": transfer_id,
+            "source_device_id": self.device_id,
+            "source_ownership_epoch": source_ownership_epoch,
+            "files": [
+                {
+                    "path": self._relative_state_path(path),
+                    "size": path.stat().st_size,
+                    "sha256": self._file_sha256(path),
+                }
+                for path in self._transfer_managed_files()
+            ],
+        }
+        manifest_path = self._managed_path(
+            f"transfers/{transfer_id}/manifest.json", label="device transfer manifest"
+        )
+        manifest_text = (
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        )
+        manifest_hash = content_hash(manifest_text)
+        atomic_write_text(manifest_path, manifest_text)
+        return manifest, manifest_hash, manifest_path
+
+    def _verify_transfer_manifest(
+        self, *, transfer: sqlite3.Row, manifest_hash: str
+    ) -> dict[str, Any]:
+        if re.fullmatch(r"[0-9a-f]{64}", manifest_hash) is None:
+            raise WorkforceError("MANIFEST_HASH_MISMATCH", "Manifest hash is invalid")
+        manifest_path = self._managed_path(
+            f"transfers/{transfer['transfer_id']}/manifest.json",
+            label="device transfer manifest",
+        )
+        try:
+            manifest_text = manifest_path.read_text(encoding="utf-8")
+            manifest = json.loads(manifest_text)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise WorkforceError("MANIFEST_INVALID", "Transfer manifest is unreadable") from exc
+        if content_hash(manifest_text) != manifest_hash:
+            raise WorkforceError("MANIFEST_HASH_MISMATCH", "Transfer manifest hash does not match")
+        ownership = self.project_ownership_status()
+        expected_header = {
+            "schema_version": 1,
+            "database_schema_version": SCHEMA_VERSION,
+            "project_id": ownership["project_id"],
+            "transfer_id": transfer["transfer_id"],
+            "source_device_id": transfer["source_device_id"],
+            "source_ownership_epoch": transfer["source_ownership_epoch"],
+        }
+        if any(manifest.get(key) != value for key, value in expected_header.items()):
+            raise WorkforceError("MANIFEST_INVALID", "Transfer manifest identity does not match")
+        declared = manifest.get("files")
+        if not isinstance(declared, list) or any(not isinstance(item, dict) for item in declared):
+            raise WorkforceError("MANIFEST_INVALID", "Transfer manifest file list is invalid")
+        actual_paths = {
+            self._relative_state_path(path): path for path in self._transfer_managed_files()
+        }
+        declared_paths = [item.get("path") for item in declared]
+        if len(set(declared_paths)) != len(declared_paths) or set(declared_paths) != set(
+            actual_paths
+        ):
+            raise WorkforceError("MANIFEST_FILE_MISMATCH", "Managed transfer file set changed")
+        for item in declared:
+            path = actual_paths[item["path"]]
+            if (
+                type(item.get("size")) is not int
+                or item["size"] != path.stat().st_size
+                or not isinstance(item.get("sha256"), str)
+                or item["sha256"] != self._file_sha256(path)
+            ):
+                raise WorkforceError(
+                    "MANIFEST_FILE_MISMATCH",
+                    "A managed transfer file changed",
+                    details={"path": item.get("path")},
+                )
+        self._verify_device_transfer_seals(transfer["transfer_id"])
+        return manifest
+
+    def _device_capability_path(self, transfer_id: str) -> Path:
+        if re.fullmatch(r"xfer_[0-9a-f]{32}", transfer_id) is None:
+            raise WorkforceError("DEVICE_TRANSFER_INVALID", "Device transfer ID is invalid")
+        ownership = self._db().connection.execute(
+            "SELECT project_id FROM project_ownership WHERE singleton_id = 1"
+        ).fetchone()
+        if ownership is None:
+            raise WorkforceError("OWNERSHIP_NOT_FOUND", "Project ownership is not initialized")
+        device_key = hashlib.sha256(self.device_id.encode("utf-8")).hexdigest()
+        return _validate_device_capability_path(
+            self.project_root,
+            self.device_state_root,
+            self.device_state_root
+            / "source-capabilities"
+            / device_key
+            / ownership["project_id"]
+            / f"{transfer_id}.json",
+        )
+
+    def _write_device_capability(
+        self,
+        *,
+        transfer_id: str,
+        transfer_token: str,
+        manifest_hash: str | None = None,
+    ) -> None:
+        capability_path = self._device_capability_path(transfer_id)
+        capability_path.parent.mkdir(parents=True, exist_ok=True)
+        capability_path = self._device_capability_path(transfer_id)
+        body = {"transfer_id": transfer_id, "transfer_token": transfer_token}
+        if manifest_hash is not None:
+            body["manifest_hash"] = manifest_hash
+        atomic_write_text(
+            capability_path,
+            json.dumps(
+                body,
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+        )
+        try:
+            capability_path.chmod(0o600)
+        except OSError:
+            pass
+
+    def _read_device_capability(self, transfer: sqlite3.Row) -> dict[str, str]:
+        try:
+            body = json.loads(
+                self._device_capability_path(transfer["transfer_id"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            token = body["transfer_token"]
+        except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise WorkforceError(
+                "DEVICE_CAPABILITY_MISSING",
+                "The source transfer capability is unavailable",
+            ) from exc
+        if not isinstance(token, str) or content_hash(token) != transfer["claim_token_hash"]:
+            raise WorkforceError("DEVICE_CAPABILITY_INVALID", "Transfer capability is invalid")
+        manifest_hash = body.get("manifest_hash")
+        if manifest_hash is not None and (
+            not isinstance(manifest_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", manifest_hash) is None
+        ):
+            raise WorkforceError("DEVICE_CAPABILITY_INVALID", "Transfer manifest capability is invalid")
+        result = {"transfer_token": token}
+        if manifest_hash is not None:
+            result["manifest_hash"] = manifest_hash
+        return result
+
+    @staticmethod
+    def _contains_absolute_path(value: str) -> bool:
+        return bool(
+            re.search(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]", value)
+            or re.search(r"(^|\s)\\\\[^\\\s]+\\", value)
+            or re.search(r"(^|[\s\"'(])/(?!/)", value)
+        )
+
+    def _task_portability_warnings(self) -> list[dict[str, str]]:
+        warnings: list[dict[str, str]] = []
+
+        def inspect(task_id: str, field: str, value: Any) -> None:
+            if len(warnings) >= 100:
+                return
+            if isinstance(value, str):
+                if self._contains_absolute_path(value):
+                    warnings.append(
+                        {
+                            "task_id": task_id,
+                            "field": field,
+                            "value_preview": value[:240],
+                            "message": "Absolute paths are not rewritten; migrate the referenced artifact or replace it with a project-relative path.",
+                        }
+                    )
+                return
+            if isinstance(value, list):
+                for item in value:
+                    inspect(task_id, field, item)
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    inspect(task_id, field, item)
+
+        rows = self._db().connection.execute(
+            """
+            SELECT task_id, checkpoint, artifacts_json, verification_json
+            FROM tasks WHERE status NOT IN ('DONE', 'CANCELLED')
+            ORDER BY task_id
+            """
+        ).fetchall()
+        for row in rows:
+            inspect(row["task_id"], "checkpoint", row["checkpoint"] or "")
+            for field in ("artifacts_json", "verification_json"):
+                try:
+                    value = json.loads(row[field] or "null")
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                inspect(row["task_id"], field, value)
+        return warnings
+
+    def _resume_exported_device_prepare(self, transfer: sqlite3.Row) -> dict[str, Any]:
+        """Return the one sealed export without mutating any project-managed file."""
+
+        capability = self._read_device_capability(transfer)
+        transfer_id = transfer["transfer_id"]
+        manifest_path = self._managed_path(
+            f"transfers/{transfer_id}/manifest.json", label="device transfer manifest"
+        )
+        stored_hash = capability.get("manifest_hash")
+        if manifest_path.is_file():
+            try:
+                manifest_text = manifest_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise WorkforceError("MANIFEST_INVALID", "Transfer manifest is unreadable") from exc
+            manifest_hash = content_hash(manifest_text)
+            if stored_hash is not None and stored_hash != manifest_hash:
+                raise WorkforceError(
+                    "MANIFEST_HASH_MISMATCH", "The sealed source manifest changed"
+                )
+            self._verify_transfer_manifest(transfer=transfer, manifest_hash=manifest_hash)
+            if stored_hash is None:
+                self._write_device_capability(
+                    transfer_id=transfer_id,
+                    transfer_token=capability["transfer_token"],
+                    manifest_hash=manifest_hash,
+                )
+        elif stored_hash is not None:
+            raise WorkforceError(
+                "MANIFEST_INVALID", "The sealed source manifest is missing"
+            )
+        else:
+            # The export transaction committed but the command crashed before it
+            # produced copy_ready. Finish that first seal exactly once.
+            self._write_ownership_marker(updated_at=transfer["exported_at"])
+            checkpoint = self._db().connection.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)"
+            ).fetchone()
+            if checkpoint is None or checkpoint[0] != 0:
+                raise WorkforceError(
+                    "DEVICE_EXPORT_BUSY",
+                    "SQLite WAL could not be sealed; close other project processes and rerun device prepare",
+                    retryable=True,
+                    details={"checkpoint": list(checkpoint) if checkpoint else None},
+                )
+            _, manifest_hash, manifest_path = self._build_transfer_manifest(
+                transfer_id=transfer_id,
+                source_ownership_epoch=transfer["source_ownership_epoch"],
+            )
+            self._write_device_capability(
+                transfer_id=transfer_id,
+                transfer_token=capability["transfer_token"],
+                manifest_hash=manifest_hash,
+            )
+
+        rotations = self._db().connection.execute(
+            """
+            SELECT role_id, rotation_id FROM rotations
+            WHERE transfer_id = ? AND cause = 'DEVICE_MOVE'
+            ORDER BY role_id
+            """,
+            (transfer_id,),
+        ).fetchall()
+        if not rotations:
+            raise WorkforceError("DEVICE_TRANSFER_INVALID", "Device transfer has no roles")
+        return {
+            "transfer_id": transfer_id,
+            "transfer_token": capability["transfer_token"],
+            "manifest_hash": manifest_hash,
+            "manifest_path": self._relative_state_path(manifest_path),
+            "copy_ready": True,
+            "roles": [dict(row) for row in rotations],
+            "portability_warnings": self._task_portability_warnings(),
+        }
+
+    def _finish_device_prepare(
+        self, *, transfer: sqlite3.Row, transfer_token: str, platform: Any
+    ) -> dict[str, Any]:
+        database = self._db()
+        transfer_id = transfer["transfer_id"]
+        rotations = [
+            dict(row)
+            for row in database.connection.execute(
+                """
+                SELECT rotation.role_id, rotation.rotation_id, rotation.status,
+                       rotation.from_employee_id, session.session_id
+                FROM rotations AS rotation
+                JOIN employee_sessions AS session
+                  ON session.employee_id = rotation.from_employee_id
+                WHERE rotation.transfer_id = ? AND rotation.cause = 'DEVICE_MOVE'
+                ORDER BY rotation.role_id
+                """,
+                (transfer_id,),
+            ).fetchall()
+        ]
+        if not rotations:
+            raise WorkforceError("DEVICE_TRANSFER_INVALID", "Device transfer has no roles")
+        with self._bypass_project_fence():
+            for rotation in rotations:
+                current = self.rotation_bundle(rotation["rotation_id"])
+                if current["status"] == "PREPARING":
+                    self.prepare_handoff(
+                        session_id=rotation["session_id"],
+                        rotation_id=rotation["rotation_id"],
+                        notes={
+                            "decisions": ["Move this permanent role to a new device"],
+                            "assumptions": ["The source is sealed before the project is copied"],
+                            "risks": [
+                                "This is offline transfer, not concurrent multi-device sync"
+                            ],
+                        },
+                    )
+                elif current["status"] not in {"HANDOFF_READY", "SUCCESSOR_STARTED"}:
+                    raise WorkforceError(
+                        "DEVICE_TRANSFER_INVALID",
+                        f"Transferred role is in unexpected state {current['status']}",
+                    )
+                self._archive_device_source_employee(
+                    transfer_id=transfer_id,
+                    rotation_id=rotation["rotation_id"],
+                    employee_id=rotation["from_employee_id"],
+                    session_id=rotation["session_id"],
+                    platform=platform,
+                )
+            now = utc_now()
+            with database.immediate(bypass_guard=True) as connection:
+                current_transfer = connection.execute(
+                    "SELECT * FROM device_transfers WHERE transfer_id = ?",
+                    (transfer_id,),
+                ).fetchone()
+                if current_transfer is None:
+                    raise WorkforceError(
+                        "DEVICE_TRANSFER_NOT_FOUND", f"Unknown transfer: {transfer_id}"
+                    )
+                if current_transfer["status"] == "EXPORTED":
+                    raise WorkforceError(
+                        "DEVICE_EXPORT_FINALIZED",
+                        "Another device prepare call finalized this export; rerun to read the sealed receipt",
+                        retryable=True,
+                    )
+                if current_transfer["status"] != "PREPARING":
+                    raise WorkforceError(
+                        "DEVICE_TRANSFER_INVALID",
+                        f"Device transfer is in unexpected state {current_transfer['status']}",
+                    )
+                for rotation in rotations:
+                    action = connection.execute(
+                        """
+                        SELECT action_id, payload_json, status FROM outbox_actions
+                        WHERE action_type = 'SPAWN_SUCCESSOR' AND aggregate_id = ?
+                        """,
+                        (rotation["rotation_id"],),
+                    ).fetchone()
+                    if action is None:
+                        raise WorkforceError("OUTBOX_MISSING", "Device successor job is missing")
+                    payload = json.loads(action["payload_json"])
+                    payload["device_transfer_id"] = transfer_id
+                    connection.execute(
+                        """
+                        UPDATE outbox_actions SET payload_json = ?, available_at = ?, updated_at = ?
+                        WHERE action_id = ? AND status = 'PENDING'
+                        """,
+                        (json_dumps(payload), CONTINUATION_HOLD_AT, now, action["action_id"]),
+                    )
+                connection.execute(
+                    """
+                    UPDATE message_deliveries
+                    SET status = 'QUEUED', leased_employee_id = NULL, attempt_token = NULL,
+                        lease_until = NULL, delivered_at = NULL, updated_at = ?
+                    WHERE status = 'DELIVERED'
+                    """,
+                    (now,),
+                )
+                connection.execute(
+                    "UPDATE messages SET status = 'QUEUED', updated_at = ? WHERE status = 'DELIVERED'",
+                    (now,),
+                )
+                connection.execute("DELETE FROM coordinator_leases")
+                connection.execute(
+                    """
+                    UPDATE device_transfers SET status = 'EXPORTED', exported_at = COALESCE(exported_at, ?),
+                                                updated_at = ?
+                    WHERE transfer_id = ? AND status = 'PREPARING'
+                    """,
+                    (now, now, transfer_id),
+                )
+                connection.execute(
+                    """
+                    UPDATE project_ownership SET state = 'EXPORTED', updated_at = ?
+                    WHERE singleton_id = 1 AND state = 'MOVING'
+                      AND active_transfer_id = ? AND device_id = ?
+                    """,
+                    (now, transfer_id, self.device_id),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO project_settings(key, value_json, updated_at)
+                    VALUES ('auto_gate', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                                   updated_at = excluded.updated_at
+                    """,
+                    (json_dumps("UNVERIFIED"), now),
+                )
+
+        sealed_transfer = database.connection.execute(
+            "SELECT * FROM device_transfers WHERE transfer_id = ?", (transfer_id,)
+        ).fetchone()
+        self._write_ownership_marker(updated_at=sealed_transfer["exported_at"])
+        checkpoint = database.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if checkpoint is None or checkpoint[0] != 0:
+            raise WorkforceError(
+                "DEVICE_EXPORT_BUSY",
+                "SQLite WAL could not be sealed; close other project processes and rerun device prepare",
+                retryable=True,
+                details={"checkpoint": list(checkpoint) if checkpoint else None},
+            )
+        _, manifest_hash, manifest_path = self._build_transfer_manifest(
+            transfer_id=transfer_id,
+            source_ownership_epoch=transfer["source_ownership_epoch"],
+        )
+        self._write_device_capability(
+            transfer_id=transfer_id,
+            transfer_token=transfer_token,
+            manifest_hash=manifest_hash,
+        )
+        return {
+            "transfer_id": transfer_id,
+            "transfer_token": transfer_token,
+            "manifest_hash": manifest_hash,
+            "manifest_path": self._relative_state_path(manifest_path),
+            "copy_ready": True,
+            "roles": [
+                {"role_id": row["role_id"], "rotation_id": row["rotation_id"]}
+                for row in rotations
+            ],
+            "portability_warnings": self._task_portability_warnings(),
+        }
+
+    def _archive_device_source_employee(
+        self,
+        *,
+        transfer_id: str,
+        rotation_id: str,
+        employee_id: str,
+        session_id: str,
+        platform: Any,
+    ) -> None:
+        database = self._db()
+        archive = database.connection.execute(
+            "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+        ).fetchone()
+        if archive is None or archive["status"] not in {"SEALED", "NATIVE_ARCHIVED"}:
+            try:
+                thread = platform.read_thread(thread_id=session_id, include_turns=True)
+            except Exception as exc:
+                raise WorkforceError(
+                    "DEVICE_SOURCE_ARCHIVE_READ_FAILED",
+                    "Could not read a source task before device export",
+                    retryable=True,
+                    details={
+                        "rotation_id": rotation_id,
+                        "employee_id": employee_id,
+                        "thread_id": session_id,
+                        "cause": str(exc),
+                    },
+                ) from exc
+            self.seal_employee_archive(
+                employee_id=employee_id,
+                native_thread_id=session_id,
+                thread=thread,
+            )
+            archive = database.connection.execute(
+                "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+            ).fetchone()
+        if archive is not None and archive["status"] == "NATIVE_ARCHIVED":
+            verification = self.verify_archive(employee_id)
+            if not verification["valid"]:
+                raise WorkforceError(
+                    "ARCHIVE_INVALID",
+                    "A source archive is invalid and the project cannot be exported",
+                    details=verification,
+                )
+            return
+        try:
+            platform.archive_thread(thread_id=session_id)
+        except Exception as exc:
+            checker = getattr(platform, "is_thread_archived", None)
+            try:
+                archive_committed = bool(
+                    callable(checker) and checker(thread_id=session_id)
+                )
+            except Exception:
+                archive_committed = False
+            if not archive_committed:
+                raise WorkforceError(
+                    "DEVICE_SOURCE_NATIVE_ARCHIVE_FAILED",
+                    "Could not archive a source task before device export",
+                    retryable=True,
+                    details={
+                        "rotation_id": rotation_id,
+                        "employee_id": employee_id,
+                        "thread_id": session_id,
+                        "cause": str(exc),
+                    },
+                ) from exc
+        now = utc_now()
+        with database.immediate(bypass_guard=True) as connection:
+            transfer = connection.execute(
+                "SELECT * FROM device_transfers WHERE transfer_id = ?", (transfer_id,)
+            ).fetchone()
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
+            ).fetchone()
+            archive = connection.execute(
+                "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+            ).fetchone()
+            if not (
+                transfer is not None
+                and transfer["source_device_id"] == self.device_id
+                and transfer["status"] == "PREPARING"
+                and rotation is not None
+                and rotation["transfer_id"] == transfer_id
+                and rotation["cause"] == "DEVICE_MOVE"
+                and rotation["from_employee_id"] == employee_id
+                and rotation["status"] in {"HANDOFF_READY", "SUCCESSOR_STARTED"}
+                and archive is not None
+                and archive["native_thread_id"] == session_id
+                and archive["status"] == "SEALED"
+            ):
+                raise WorkforceError(
+                    "DEVICE_SOURCE_ARCHIVE_STALE",
+                    "Source archive state changed before device export",
+                )
+            connection.execute(
+                "UPDATE archives SET status = 'NATIVE_ARCHIVED', updated_at = ? WHERE archive_id = ? AND status = 'SEALED'",
+                (now, archive["archive_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "DEVICE_SOURCE_ARCHIVE_STALE",
+                    "Source archive state changed before device export",
+                )
+        verification = self.verify_archive(employee_id)
+        if not verification["valid"]:
+            raise WorkforceError(
+                "ARCHIVE_INVALID",
+                "A source archive is invalid and the project cannot be exported",
+                details=verification,
+            )
+
+    def device_prepare(self, *, session_id: str, platform: Any | None = None) -> dict[str, Any]:
+        """Fence this source project and seal one device-move handoff per active role."""
+
+        database = self._db()
+        ownership_status = self.project_ownership_status()
+        if (
+            ownership_status["device_matches"]
+            and ownership_status["state"] in {"MOVING", "EXPORTED"}
+            and ownership_status["active_transfer_id"]
+        ):
+            transfer = database.connection.execute(
+                "SELECT * FROM device_transfers WHERE transfer_id = ?",
+                (ownership_status["active_transfer_id"],),
+            ).fetchone()
+            requester = database.connection.execute(
+                "SELECT employee_id FROM employee_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if transfer is None or requester is not None:
+                raise WorkforceError(
+                    "UNAUTHORIZED_DEVICE_TRANSFER",
+                    "Resume device export from an unbound migration controller task",
+                )
+            if ownership_status["state"] == "EXPORTED":
+                return self._resume_exported_device_prepare(transfer)
+            if platform is None or not all(
+                callable(getattr(platform, method, None))
+                for method in ("read_thread", "archive_thread")
+            ):
+                raise WorkforceError(
+                    "DEVICE_ARCHIVE_PLATFORM_REQUIRED",
+                    "Device export requires source task read/archive access",
+                    retryable=True,
+                )
+            capability = self._read_device_capability(transfer)
+            return self._finish_device_prepare(
+                transfer=transfer,
+                transfer_token=capability["transfer_token"],
+                platform=platform,
+            )
+        if platform is None or not all(
+            callable(getattr(platform, method, None))
+            for method in ("read_thread", "archive_thread")
+        ):
+            raise WorkforceError(
+                "DEVICE_ARCHIVE_PLATFORM_REQUIRED",
+                "Device export requires source task read/archive access",
+                retryable=True,
+            )
+        if database.connection.execute(
+            "SELECT 1 FROM employee_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone() is not None:
+            raise WorkforceError(
+                "DEVICE_PREPARE_REQUIRES_CONTROLLER",
+                "Run device prepare from a fresh task that is not registered as a workforce employee",
+            )
+        if database.connection.execute("SELECT COUNT(*) FROM roles").fetchone()[0] == 0:
+            raise WorkforceError(
+                "DEVICE_ROLES_NOT_READY",
+                "Register at least one permanent role before moving devices",
+            )
+        now = utc_now()
+        transfer_id = new_id("xfer")
+        transfer_token = new_id("transfer")
+        self._write_device_capability(
+            transfer_id=transfer_id, transfer_token=transfer_token
+        )
+        rotations: list[dict[str, str]] = []
+        with database.immediate() as connection:
+            bound_controller = connection.execute(
+                "SELECT employee_id FROM employee_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if bound_controller is not None:
+                raise WorkforceError(
+                    "DEVICE_PREPARE_REQUIRES_CONTROLLER",
+                    "Run device prepare from a fresh task that is not registered as a workforce employee",
+                )
+            ownership = connection.execute(
+                "SELECT * FROM project_ownership WHERE singleton_id = 1"
+            ).fetchone()
+            if ownership["active_transfer_id"] is not None:
+                raise WorkforceError(
+                    "DEVICE_TRANSFER_EXISTS",
+                    "A device transfer is already active",
+                    details={"transfer_id": ownership["active_transfer_id"]},
+                )
+            active_subagents = connection.execute(
+                "SELECT COUNT(*) FROM subagent_runs WHERE status IN ('AUTHORIZED', 'ACTIVE')"
+            ).fetchone()[0]
+            if active_subagents:
+                raise WorkforceError(
+                    "ACTIVE_SUBAGENTS",
+                    "Finish all temporary subagents before moving devices",
+                    retryable=True,
+                    details={"count": active_subagents},
+                )
+            unfinished_rotations = connection.execute(
+                "SELECT rotation_id, status FROM rotations WHERE status NOT IN ('ARCHIVED', 'FAILED')"
+            ).fetchall()
+            if unfinished_rotations:
+                raise WorkforceError(
+                    "ROTATION_IN_PROGRESS",
+                    "Finish and archive existing rotations before moving devices",
+                    retryable=True,
+                    details={"rotations": [dict(row) for row in unfinished_rotations]},
+                )
+            leased = connection.execute(
+                "SELECT COUNT(*) FROM outbox_actions WHERE status = 'LEASED'"
+            ).fetchone()[0]
+            machine_actions = connection.execute(
+                """
+                SELECT action_id, action_type FROM outbox_actions
+                WHERE status IN ('PENDING', 'LEASED') AND action_type != 'WAKE_MESSAGE'
+                """
+            ).fetchall()
+            active_workers = connection.execute(
+                "SELECT COUNT(*) FROM coordinator_leases WHERE expires_at > ?",
+                (now,),
+            ).fetchone()[0]
+            if leased or machine_actions or active_workers:
+                raise WorkforceError(
+                    "DEVICE_TRANSFER_BUSY",
+                    "Reconcile machine-bound work before moving devices",
+                    retryable=True,
+                    details={
+                        "leased_actions": leased,
+                        "machine_actions": [dict(row) for row in machine_actions],
+                        "active_workers": active_workers,
+                    },
+                )
+            missing = connection.execute(
+                """
+                SELECT task_id, owner_role_id, version FROM tasks
+                WHERE status NOT IN ('DONE', 'CANCELLED')
+                  AND (checkpoint IS NULL OR TRIM(checkpoint) = '')
+                ORDER BY owner_role_id, task_id
+                """
+            ).fetchall()
+            if missing:
+                raise WorkforceError(
+                    "DEVICE_CHECKPOINTS_REQUIRED",
+                    "Every unfinished task needs a durable checkpoint before device export",
+                    retryable=True,
+                    details={"tasks": [dict(row) for row in missing]},
+                )
+            role_rows = connection.execute(
+                """
+                SELECT role.*, employee.generation_no, employee.routing_epoch AS employee_epoch,
+                       employee.status AS employee_status, employee.kind,
+                       session.session_id, session.status AS session_status
+                FROM roles AS role
+                JOIN employees AS employee ON employee.employee_id = role.active_employee_id
+                JOIN employee_sessions AS session ON session.employee_id = employee.employee_id
+                WHERE session.status = 'ACTIVE'
+                ORDER BY role.role_id
+                """
+            ).fetchall()
+            total_roles = connection.execute("SELECT COUNT(*) FROM roles").fetchone()[0]
+            if len(role_rows) != total_roles or any(
+                not (
+                    row["status"] == "ACTIVE"
+                    and row["employee_status"] == "ACTIVE"
+                    and row["kind"] == "ROOT"
+                    and row["employee_epoch"] == row["routing_epoch"]
+                )
+                for row in role_rows
+            ):
+                raise WorkforceError(
+                    "DEVICE_ROLES_NOT_READY",
+                    "Every permanent role must have one active root session before export",
+                    retryable=True,
+                )
+            connection.execute(
+                """
+                INSERT INTO device_transfers(
+                    transfer_id, source_device_id, source_ownership_epoch, status,
+                    claim_token_hash, requested_by_employee_id, created_at, updated_at
+                ) VALUES (?, ?, ?, 'PREPARING', ?, ?, ?, ?)
+                """,
+                (
+                    transfer_id,
+                    self.device_id,
+                    ownership["ownership_epoch"],
+                    content_hash(transfer_token),
+                    None,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE project_ownership
+                SET state = 'MOVING', active_transfer_id = ?, updated_at = ?
+                WHERE singleton_id = 1 AND state = 'ACTIVE' AND device_id = ?
+                  AND ownership_epoch = ? AND active_transfer_id IS NULL
+                """,
+                (transfer_id, now, self.device_id, ownership["ownership_epoch"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("DEVICE_TRANSFER_CONFLICT", "Project ownership changed")
+
+            for role in role_rows:
+                rotation_id = new_id("rot")
+                claim_token = new_id("claim")
+                connection.execute(
+                    """
+                    UPDATE roles SET status = 'ROTATING', updated_at = ?
+                    WHERE role_id = ? AND status = 'ACTIVE' AND active_employee_id = ?
+                      AND routing_epoch = ?
+                    """,
+                    (
+                        now,
+                        role["role_id"],
+                        role["active_employee_id"],
+                        role["routing_epoch"],
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("DEVICE_TRANSFER_CONFLICT", "A role changed during export")
+                connection.execute(
+                    """
+                    UPDATE employees SET status = 'DRAINING', updated_at = ?
+                    WHERE employee_id = ? AND status = 'ACTIVE' AND routing_epoch = ?
+                    """,
+                    (now, role["active_employee_id"], role["routing_epoch"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("DEVICE_TRANSFER_CONFLICT", "An employee changed during export")
+                connection.execute(
+                    """
+                    INSERT INTO rotations(
+                        rotation_id, role_id, from_employee_id, successor_generation_no,
+                        status, claim_token_hash, expected_routing_epoch, cause, transfer_id,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'PREPARING', ?, ?, 'DEVICE_MOVE', ?, ?, ?)
+                    """,
+                    (
+                        rotation_id,
+                        role["role_id"],
+                        role["active_employee_id"],
+                        role["generation_no"] + 1,
+                        content_hash(claim_token),
+                        role["routing_epoch"],
+                        transfer_id,
+                        now,
+                        now,
+                    ),
+                )
+                task_rows = connection.execute(
+                    """
+                    SELECT * FROM tasks WHERE owner_role_id = ? AND current_employee_id = ?
+                      AND status NOT IN ('DONE', 'CANCELLED') ORDER BY task_id
+                    """,
+                    (role["role_id"], role["active_employee_id"]),
+                ).fetchall()
+                for task in task_rows:
+                    connection.execute(
+                        """
+                        INSERT INTO rotation_task_baselines(
+                            rotation_id, task_id, task_version, created_at
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (rotation_id, task["task_id"], task["version"], now),
+                    )
+                    next_version = task["version"] + 1
+                    connection.execute(
+                        "UPDATE tasks SET version = ?, updated_at = ? WHERE task_id = ? AND version = ?",
+                        (next_version, now, task["task_id"], task["version"]),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO task_events(
+                            event_id, task_id, version, command_id, actor_employee_id,
+                            event_type, payload_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, 'DEVICE_TRANSFER_CHECKPOINT', ?, ?)
+                        """,
+                        (
+                            new_id("event"),
+                            task["task_id"],
+                            next_version,
+                            f"device:{transfer_id}:{task['task_id']}",
+                            role["active_employee_id"],
+                            json_dumps({"transfer_id": transfer_id}),
+                            now,
+                        ),
+                    )
+                if task_rows:
+                    connection.execute(
+                        "UPDATE roles SET work_revision = work_revision + ?, updated_at = ? WHERE role_id = ?",
+                        (len(task_rows), now, role["role_id"]),
+                    )
+                continuation_payload = {
+                    "rotation_id": rotation_id,
+                    "role_id": role["role_id"],
+                    "from_employee_id": role["active_employee_id"],
+                    "claim_token": claim_token,
+                    "device_transfer_id": transfer_id,
+                    "continuation_authorized_at": now,
+                    "continuation_source": "device_prepare",
+                    "continuation_released_at": now,
+                }
+                connection.execute(
+                    """
+                    INSERT INTO outbox_actions(
+                        action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                        status, available_at, created_at, updated_at
+                    ) VALUES (?, 'PREPARE_HANDOFF', ?, ?, ?, 'PENDING', ?, ?, ?)
+                    """,
+                    (
+                        new_id("action"),
+                        rotation_id,
+                        f"prepare:{rotation_id}",
+                        json_dumps(continuation_payload),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                rotations.append(
+                    {
+                        "role_id": role["role_id"],
+                        "rotation_id": rotation_id,
+                        "session_id": role["session_id"],
+                    }
+                )
+
+        transfer = database.connection.execute(
+            "SELECT * FROM device_transfers WHERE transfer_id = ?", (transfer_id,)
+        ).fetchone()
+        return self._finish_device_prepare(
+            transfer=transfer, transfer_token=transfer_token, platform=platform
+        )
+
+    def _finish_device_import(self, transfer_id: str) -> str:
+        database = self._db()
+        now = utc_now()
+        with database.immediate(bypass_guard=True) as connection:
+            remaining = connection.execute(
+                """
+                SELECT COUNT(*) FROM rotations
+                WHERE transfer_id = ? AND status != 'ARCHIVED'
+                """,
+                (transfer_id,),
+            ).fetchone()[0]
+            ownership = connection.execute(
+                "SELECT * FROM project_ownership WHERE singleton_id = 1"
+            ).fetchone()
+            if remaining == 0 and ownership["state"] == "IMPORTING":
+                connection.execute(
+                    """
+                    UPDATE project_ownership
+                    SET state = 'ACTIVE', active_transfer_id = NULL, updated_at = ?
+                    WHERE singleton_id = 1 AND state = 'IMPORTING' AND device_id = ?
+                      AND active_transfer_id = ?
+                    """,
+                    (now, self.device_id, transfer_id),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("DEVICE_TRANSFER_CONFLICT", "Import ownership changed")
+                connection.execute(
+                    """
+                    UPDATE device_transfers
+                    SET status = 'COMMITTED', committed_at = COALESCE(committed_at, ?), updated_at = ?
+                    WHERE transfer_id = ? AND status = 'IMPORTING' AND target_device_id = ?
+                    """,
+                    (now, now, transfer_id, self.device_id),
+                )
+                return "ACTIVE"
+            return ownership["state"]
+
+    def device_claim(
+        self,
+        *,
+        session_id: str,
+        transfer_id: str,
+        transfer_token: str,
+        manifest_hash: str,
+        role: str,
+    ) -> dict[str, Any]:
+        """Claim or idempotently resume one transferred role on the target device."""
+
+        database = self._db()
+        connection = database.connection
+        transfer = connection.execute(
+            "SELECT * FROM device_transfers WHERE transfer_id = ?", (transfer_id,)
+        ).fetchone()
+        if transfer is None:
+            raise WorkforceError("DEVICE_TRANSFER_NOT_FOUND", f"Unknown transfer: {transfer_id}")
+        if content_hash(transfer_token) != transfer["claim_token_hash"]:
+            raise WorkforceError("INVALID_TRANSFER_TOKEN", "Device transfer token is invalid")
+        role_row = self._role_by_address(connection, role)
+        rotation = connection.execute(
+            """
+            SELECT * FROM rotations
+            WHERE transfer_id = ? AND role_id = ? AND cause = 'DEVICE_MOVE'
+            """,
+            (transfer_id, role_row["role_id"]),
+        ).fetchone()
+        if rotation is None:
+            raise WorkforceError("ROTATION_NOT_FOUND", "Transferred role handoff is missing")
+        existing_session = connection.execute(
+            """
+            SELECT e.*, s.status AS session_status, s.session_capability_hash
+            FROM employee_sessions AS s JOIN employees AS e ON e.employee_id = s.employee_id
+            WHERE s.session_id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        if existing_session is not None and not (
+            existing_session["employee_id"] == rotation["successor_employee_id"]
+            and existing_session["role_id"] == rotation["role_id"]
+            and existing_session["generation_no"] == rotation["successor_generation_no"]
+            and existing_session["kind"] == "ROOT"
+            and existing_session["routing_epoch"] == rotation["expected_routing_epoch"] + 1
+        ):
+            raise WorkforceError(
+                "DEVICE_CLAIM_REQUIRES_FRESH_SESSION",
+                "Each transferred role must start from a fresh root task",
+            )
+
+        ownership = connection.execute(
+            "SELECT * FROM project_ownership WHERE singleton_id = 1"
+        ).fetchone()
+        if ownership["state"] == "EXPORTED":
+            if ownership["device_id"] == self.device_id:
+                raise WorkforceError(
+                    "SAME_DEVICE_TRANSFER", "Claim the copied project from a different device"
+                )
+            self._verify_transfer_manifest(transfer=transfer, manifest_hash=manifest_hash)
+            now = utc_now()
+            with database.immediate(bypass_guard=True) as tx:
+                tx.execute(
+                    """
+                    UPDATE project_ownership
+                    SET state = 'IMPORTING', device_id = ?, ownership_epoch = ownership_epoch + 1,
+                        updated_at = ?
+                    WHERE singleton_id = 1 AND state = 'EXPORTED' AND device_id = ?
+                      AND active_transfer_id = ? AND ownership_epoch = ?
+                    """,
+                    (
+                        self.device_id,
+                        now,
+                        ownership["device_id"],
+                        transfer_id,
+                        ownership["ownership_epoch"],
+                    ),
+                )
+                won_ownership = tx.execute("SELECT changes()").fetchone()[0] == 1
+                if won_ownership:
+                    tx.execute(
+                        """
+                        UPDATE device_transfers
+                        SET status = 'IMPORTING', target_device_id = ?, claimed_manifest_hash = ?,
+                            claimed_at = COALESCE(claimed_at, ?), updated_at = ?
+                        WHERE transfer_id = ? AND status = 'EXPORTED'
+                        """,
+                        (self.device_id, manifest_hash, now, now, transfer_id),
+                    )
+                    tx.execute(
+                        "UPDATE employee_sessions SET status = 'CLOSED', updated_at = ? WHERE status IN ('ACTIVE', 'STARTING')",
+                        (now,),
+                    )
+                    tx.execute(
+                        """
+                        UPDATE outbox_actions
+                        SET status = 'PENDING', lease_token = NULL, lease_until = NULL, updated_at = ?
+                        WHERE status = 'LEASED'
+                        """,
+                        (now,),
+                    )
+                    tx.execute(
+                        """
+                        UPDATE message_deliveries
+                        SET status = 'QUEUED', leased_employee_id = NULL, attempt_token = NULL,
+                            lease_until = NULL, delivered_at = NULL, updated_at = ?
+                        WHERE status = 'DELIVERED'
+                        """,
+                        (now,),
+                    )
+                    tx.execute("DELETE FROM coordinator_leases")
+                    tx.execute(
+                        """
+                        INSERT INTO project_settings(key, value_json, updated_at)
+                        VALUES ('auto_gate', ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                                       updated_at = excluded.updated_at
+                        """,
+                        (json_dumps("UNVERIFIED"), now),
+                    )
+                else:
+                    current_ownership = tx.execute(
+                        "SELECT * FROM project_ownership WHERE singleton_id = 1"
+                    ).fetchone()
+                    current_transfer = tx.execute(
+                        "SELECT * FROM device_transfers WHERE transfer_id = ?",
+                        (transfer_id,),
+                    ).fetchone()
+                    if not (
+                        current_ownership["state"] == "IMPORTING"
+                        and current_ownership["device_id"] == self.device_id
+                        and current_ownership["active_transfer_id"] == transfer_id
+                        and current_transfer["status"] == "IMPORTING"
+                        and current_transfer["target_device_id"] == self.device_id
+                        and current_transfer["claimed_manifest_hash"] == manifest_hash
+                    ):
+                        raise WorkforceError(
+                            "DEVICE_TRANSFER_CONFLICT", "Another target claimed first"
+                        )
+                self._write_ownership_marker_locked(tx)
+        elif ownership["state"] == "IMPORTING":
+            if not (
+                ownership["device_id"] == self.device_id
+                and transfer["status"] == "IMPORTING"
+                and transfer["target_device_id"] == self.device_id
+                and transfer["claimed_manifest_hash"] == manifest_hash
+            ):
+                raise WorkforceError("DEVICE_TRANSFER_STATE", "Project is owned by another target")
+        elif not (
+            ownership["state"] == "ACTIVE"
+            and transfer["status"] == "COMMITTED"
+            and ownership["device_id"] == self.device_id
+            and existing_session is not None
+            and rotation["status"] in {"ARCHIVE_PENDING", "ARCHIVED"}
+        ):
+            raise WorkforceError("DEVICE_TRANSFER_STATE", "Project is not claimable on this device")
+
+        bundle = self.rotation_bundle(rotation["rotation_id"])
+        device_session_capability = "session_" + hmac.new(
+            transfer_token.encode("utf-8"),
+            json_dumps(
+                {
+                    "purpose": "device-role-session",
+                    "transfer_id": transfer_id,
+                    "manifest_hash": manifest_hash,
+                    "target_device_id": self.device_id,
+                    "rotation_id": rotation["rotation_id"],
+                    "session_id": session_id,
+                }
+            ).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        with self._bypass_project_fence():
+            if bundle["status"] in {"HANDOFF_READY", "SUCCESSOR_STARTED", "ACKED"}:
+                prepare_action = connection.execute(
+                    """
+                    SELECT payload_json FROM outbox_actions
+                    WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                    """,
+                    (rotation["rotation_id"],),
+                ).fetchone()
+                if prepare_action is None:
+                    raise WorkforceError("OUTBOX_MISSING", "Transferred role token is missing")
+                try:
+                    role_claim_token = json.loads(prepare_action["payload_json"])["claim_token"]
+                except (TypeError, KeyError, json.JSONDecodeError) as exc:
+                    raise WorkforceError("OUTBOX_INVALID", "Transferred role token is invalid") from exc
+                if bundle["acceptance"] is None:
+                    raise WorkforceError("HANDOFF_NOT_SEALED", "Transferred handoff is not sealed")
+                if bundle["status"] == "HANDOFF_READY":
+                    if existing_session is not None:
+                        raise WorkforceError(
+                            "DEVICE_TRANSFER_CONFLICT",
+                            "A candidate exists before trusted target binding",
+                        )
+                    self.create_successor_candidate(
+                        rotation_id=rotation["rotation_id"], session_id=session_id
+                    )
+                elif existing_session is None:
+                    raise WorkforceError(
+                        "DEVICE_ROLE_ALREADY_CLAIMED",
+                        "Another target task owns this role claim",
+                    )
+                if bundle["status"] in {"HANDOFF_READY", "SUCCESSOR_STARTED"}:
+                    with database.immediate(bypass_guard=True) as tx:
+                        tx.execute(
+                            """
+                            UPDATE employee_sessions
+                            SET session_capability_hash = ?, updated_at = ?
+                            WHERE session_id = ? AND status = 'STARTING'
+                              AND employee_id IN (
+                                  SELECT employee_id FROM employees
+                                  WHERE role_id = ? AND generation_no = ?
+                                    AND kind = 'ROOT' AND status = 'PROVISIONING'
+                              )
+                            """,
+                            (
+                                content_hash(device_session_capability),
+                                utc_now(),
+                                session_id,
+                                rotation["role_id"],
+                                rotation["successor_generation_no"],
+                            ),
+                        )
+                        if tx.execute("SELECT changes()").fetchone()[0] != 1:
+                            raise WorkforceError(
+                                "DEVICE_TRANSFER_CONFLICT",
+                                "The target candidate changed before capability binding",
+                            )
+                elif not hmac.compare_digest(
+                    existing_session["session_capability_hash"] or "",
+                    content_hash(device_session_capability),
+                ):
+                    raise WorkforceError(
+                        "DEVICE_TRANSFER_CONFLICT",
+                        "The acknowledged target capability does not match this device claim",
+                    )
+                claimed = self.claim_handoff(
+                    session_id=session_id,
+                    rotation_id=rotation["rotation_id"],
+                    claim_token=role_claim_token,
+                    session_capability=device_session_capability,
+                    acceptance=bundle["acceptance"],
+                )
+            elif bundle["status"] in {"ARCHIVE_PENDING", "ARCHIVED"} and existing_session is not None:
+                claimed = {
+                    "employee_id": existing_session["employee_id"],
+                    "status": bundle["status"],
+                }
+            else:
+                raise WorkforceError(
+                    "DEVICE_ROLE_ALREADY_CLAIMED", "Another target task owns this role claim"
+                )
+
+            if bundle["status"] in {"HANDOFF_READY", "SUCCESSOR_STARTED", "ACKED"}:
+                committed = self.commit_handoff(
+                    rotation["rotation_id"],
+                    session_id=session_id,
+                    session_capability=device_session_capability,
+                )
+            else:
+                committed = self.role_status(rotation["role_id"])
+            project_state = self._finish_device_import(transfer_id)
+
+        self._write_ownership_marker()
+        with self._bypass_project_fence():
+            self.render_views()
+        session_capability = device_session_capability
+        onboarding_bundle = self.rotation_bundle(rotation["rotation_id"])
+        handbook = connection.execute(
+            """
+            SELECT file_path, content_hash FROM handbook_versions
+            WHERE role_id = ? AND version = ?
+            """,
+            (rotation["role_id"], rotation["handbook_version"]),
+        ).fetchone()
+        if onboarding_bundle["handoff"] is None or handbook is None:
+            raise WorkforceError(
+                "DEVICE_TRANSFER_INVALID", "Transferred onboarding files are missing"
+            )
+        return {
+            "transfer_id": transfer_id,
+            "role_id": committed["role_id"],
+            "employee_id": claimed["employee_id"],
+            "routing_epoch": committed["routing_epoch"],
+            "project_state": project_state,
+            "auto_gate": "UNVERIFIED",
+            "session_capability": session_capability,
+            "onboarding": {
+                "handoff_path": onboarding_bundle["handoff"]["json_path"],
+                "handoff_markdown_path": onboarding_bundle["handoff"]["markdown_path"],
+                "handoff_hash": onboarding_bundle["handoff"]["content_hash"],
+                "handbook_path": str(
+                    self._managed_path(handbook["file_path"], label="handbook")
+                ),
+                "handbook_hash": handbook["content_hash"],
+                "acceptance": onboarding_bundle["acceptance"],
+            },
+        }
 
     def _db(self) -> Database:
         if self.database is None:
@@ -279,13 +2269,14 @@ class Workforce:
 
         role_id = new_id("role")
         employee_id = new_id("emp")
+        session_capability = new_id("session")
         now = utc_now()
         handbook_body = json_dumps(handbook)
         if len(handbook_body.encode("utf-8")) > MAX_HANDBOOK_BYTES:
             raise WorkforceError("INPUT_TOO_LARGE", "handbook exceeds 1 MiB")
         handbook_digest = content_hash(handbook_body)
-        handbook_path = self.state_root / "handbooks" / role_id / "v1.json"
-        atomic_write_text(handbook_path, json.dumps(handbook, ensure_ascii=False, indent=2) + "\n")
+        handbook_relative = f"handbooks/{role_id}/v1.json"
+        handbook_path = self._managed_path(handbook_relative, label="handbook")
 
         try:
             with database.immediate() as connection:
@@ -305,7 +2296,7 @@ class Workforce:
                         role_id, version, body_json, content_hash, file_path, created_at
                     ) VALUES (?, 1, ?, ?, ?, ?)
                     """,
-                    (role_id, handbook_body, handbook_digest, str(handbook_path), now),
+                    (role_id, handbook_body, handbook_digest, handbook_relative, now),
                 )
                 connection.execute(
                     """
@@ -319,14 +2310,25 @@ class Workforce:
                 connection.execute(
                     """
                     INSERT INTO employee_sessions(
-                        session_id, employee_id, endpoint_kind, status, created_at, updated_at
-                    ) VALUES (?, ?, 'ROOT', 'ACTIVE', ?, ?)
+                        session_id, employee_id, endpoint_kind, status,
+                        session_capability_hash, created_at, updated_at
+                    ) VALUES (?, ?, 'ROOT', 'ACTIVE', ?, ?, ?)
                     """,
-                    (session_id, employee_id, now, now),
+                    (
+                        session_id,
+                        employee_id,
+                        content_hash(session_capability),
+                        now,
+                        now,
+                    ),
                 )
                 connection.execute(
                     "UPDATE roles SET active_employee_id = ? WHERE role_id = ?",
                     (employee_id, role_id),
+                )
+                atomic_write_text(
+                    handbook_path,
+                    json.dumps(handbook, ensure_ascii=False, indent=2) + "\n",
                 )
         except sqlite3.IntegrityError as exc:
             raise WorkforceError("ROLE_EXISTS", f"Role alias or session already exists: {alias}") from exc
@@ -340,6 +2342,41 @@ class Workforce:
             "routing_epoch": 1,
             "status": "ACTIVE",
             "handbook_hash": handbook_digest,
+            "session_capability": session_capability,
+        }
+
+    def authenticate_session(self, session_id: str, session_capability: str) -> dict[str, Any]:
+        if not isinstance(session_capability, str) or not session_capability:
+            raise WorkforceError(
+                "SESSION_CAPABILITY_REQUIRED",
+                "The current employee session capability is required",
+            )
+        row = self._db().connection.execute(
+            """
+            SELECT session.employee_id, session.session_capability_hash,
+                   employee.role_id, employee.status AS employee_status,
+                   session.status AS session_status
+            FROM employee_sessions AS session
+            JOIN employees AS employee ON employee.employee_id = session.employee_id
+            WHERE session.session_id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        supplied_hash = content_hash(session_capability)
+        if (
+            row is None
+            or not isinstance(row["session_capability_hash"], str)
+            or not hmac.compare_digest(row["session_capability_hash"], supplied_hash)
+        ):
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The session identity and capability do not match",
+            )
+        return {
+            "employee_id": row["employee_id"],
+            "role_id": row["role_id"],
+            "employee_status": row["employee_status"],
+            "session_status": row["session_status"],
         }
 
     def role_status(self, address: str) -> dict[str, Any]:
@@ -755,7 +2792,6 @@ class Workforce:
             )
         database = self._db()
         now = utc_now()
-        claim_token: str | None = None
         with database.immediate() as connection:
             employee = self._employee_for_session(connection, session_id, require_active=False)
             if employee["kind"] != "ROOT":
@@ -781,23 +2817,12 @@ class Workforce:
                 (employee["employee_id"],),
             ).fetchone()
             if existing is not None:
-                if rotation is not None:
-                    action = connection.execute(
-                        """
-                        SELECT payload_json FROM outbox_actions
-                        WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
-                        """,
-                        (rotation["rotation_id"],),
-                    ).fetchone()
-                    if action:
-                        claim_token = json.loads(action["payload_json"]).get("claim_token")
                 return {
                     "counted": False,
                     "duplicate": True,
                     "compaction_count": employee["compaction_count"],
                     "rotation_triggered": rotation is not None,
                     "rotation_id": rotation["rotation_id"] if rotation else None,
-                    "claim_token": claim_token,
                 }
             if not (
                 employee["status"] == "ACTIVE"
@@ -884,6 +2909,23 @@ class Workforce:
                 )
                 connection.execute(
                     """
+                    INSERT INTO rotation_task_baselines(
+                        rotation_id, task_id, task_version, created_at
+                    )
+                    SELECT ?, task_id, version, ?
+                    FROM tasks
+                    WHERE owner_role_id = ? AND current_employee_id = ?
+                      AND status NOT IN ('DONE', 'CANCELLED')
+                    """,
+                    (
+                        rotation_id,
+                        now,
+                        employee["role_id"],
+                        employee["employee_id"],
+                    ),
+                )
+                connection.execute(
+                    """
                     INSERT INTO outbox_actions(
                         action_id, action_type, aggregate_id, idempotency_key, payload_json,
                         status, available_at, created_at, updated_at
@@ -913,7 +2955,98 @@ class Workforce:
                 "compaction_count": count,
                 "rotation_triggered": triggered,
                 "rotation_id": rotation_id,
-                "claim_token": claim_token,
+            }
+
+    def request_rotation_continuation(
+        self,
+        *,
+        session_id: str,
+        rotation_id: str | None = None,
+        source: str = "stop_hook",
+    ) -> dict[str, Any]:
+        """Persist that the retiring root received its one checkpoint continuation."""
+
+        if source not in {"stop_hook", "manual_prepare"}:
+            raise WorkforceError("INVALID_CONTINUATION_SOURCE", "Unsupported continuation source")
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            employee = self._employee_for_session(
+                connection, session_id, require_active=False
+            )
+            if not (
+                employee["kind"] == "ROOT"
+                and employee["status"] == "DRAINING"
+                and employee["role_status"] == "ROTATING"
+                and employee["active_employee_id"] == employee["employee_id"]
+                and employee["role_routing_epoch"] == employee["routing_epoch"]
+            ):
+                raise WorkforceError(
+                    "INVALID_ROTATION_STATE",
+                    "Only the current draining root can request its checkpoint continuation",
+                )
+            parameters: list[Any] = [employee["employee_id"]]
+            predicate = "from_employee_id = ? AND status = 'PREPARING'"
+            if rotation_id is not None:
+                predicate += " AND rotation_id = ?"
+                parameters.append(rotation_id)
+            rotation = connection.execute(
+                f"SELECT * FROM rotations WHERE {predicate} ORDER BY created_at DESC LIMIT 1",
+                parameters,
+            ).fetchone()
+            if rotation is None:
+                raise WorkforceError(
+                    "INVALID_ROTATION_STATE", "No preparing rotation is awaiting continuation"
+                )
+            action = connection.execute(
+                """
+                SELECT * FROM outbox_actions
+                WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                """,
+                (rotation["rotation_id"],),
+            ).fetchone()
+            if action is None:
+                raise WorkforceError("OUTBOX_MISSING", "The continuation gate is missing")
+            try:
+                payload = json.loads(action["payload_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise WorkforceError("OUTBOX_INVALID", "The continuation gate is invalid") from exc
+            if not isinstance(payload, dict):
+                raise WorkforceError("OUTBOX_INVALID", "The continuation gate is invalid")
+            newly_authorized = "continuation_authorized_at" not in payload
+            if newly_authorized:
+                payload["continuation_authorized_at"] = now
+                payload["continuation_source"] = source
+                connection.execute(
+                    """
+                    UPDATE outbox_actions SET payload_json = ?, updated_at = ?
+                    WHERE action_id = ? AND action_type = 'PREPARE_HANDOFF'
+                      AND aggregate_id = ? AND status IN ('PENDING', 'LEASED')
+                    """,
+                    (json_dumps(payload), now, action["action_id"], rotation["rotation_id"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError(
+                        "CONTINUATION_CONFLICT", "The continuation gate changed concurrently"
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO audit_events(
+                        audit_id, event_type, role_id, employee_id, details_json, created_at
+                    ) VALUES (?, 'RETIREMENT_CONTINUATION_AUTHORIZED', ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("audit"),
+                        employee["role_id"],
+                        employee["employee_id"],
+                        json_dumps({"rotation_id": rotation["rotation_id"], "source": source}),
+                        now,
+                    ),
+                )
+            return {
+                "rotation_id": rotation["rotation_id"],
+                "newly_authorized": newly_authorized,
+                "authorized_at": payload["continuation_authorized_at"],
             }
 
     def release_rotation_continuation(self, *, session_id: str) -> dict[str, Any]:
@@ -923,7 +3056,9 @@ class Workforce:
         now = utc_now()
         with database.immediate() as connection:
             employee = self._employee_for_session(
-                connection, session_id, require_active=False
+                connection,
+                session_id,
+                require_active=False,
             )
             if employee["kind"] != "ROOT" or employee["status"] != "DRAINING":
                 return {"released": False, "rotation_id": None}
@@ -943,13 +3078,40 @@ class Workforce:
             ).fetchone()
             if rotation is None:
                 return {"released": False, "rotation_id": None}
+            action = connection.execute(
+                """
+                SELECT * FROM outbox_actions
+                WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                """,
+                (rotation["rotation_id"],),
+            ).fetchone()
+            if action is None:
+                raise WorkforceError("OUTBOX_MISSING", "The continuation gate is missing")
+            try:
+                payload = json.loads(action["payload_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise WorkforceError("OUTBOX_INVALID", "The continuation gate is invalid") from exc
+            if not isinstance(payload, dict) or "continuation_authorized_at" not in payload:
+                raise WorkforceError(
+                    "CONTINUATION_NOT_AUTHORIZED",
+                    "The checkpoint continuation was never requested",
+                )
+            payload["continuation_released_at"] = now
             connection.execute(
                 """
-                UPDATE outbox_actions SET available_at = ?, updated_at = ?
-                WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
-                  AND status = 'PENDING' AND available_at > ?
+                UPDATE outbox_actions
+                SET payload_json = ?, available_at = ?, updated_at = ?
+                WHERE action_id = ? AND action_type = 'PREPARE_HANDOFF'
+                  AND aggregate_id = ? AND status = 'PENDING' AND available_at > ?
                 """,
-                (now, now, rotation["rotation_id"], now),
+                (
+                    json_dumps(payload),
+                    now,
+                    now,
+                    action["action_id"],
+                    rotation["rotation_id"],
+                    now,
+                ),
             )
             return {
                 "released": connection.execute("SELECT changes()").fetchone()[0] == 1,
@@ -981,7 +3143,11 @@ class Workforce:
         ignored = 0
         baselined = 0
         with database.immediate() as connection:
-            employee = self._employee_for_session(connection, session_id, require_active=False)
+            employee = self._employee_for_session(
+                connection,
+                session_id,
+                require_active=False,
+            )
             if employee["kind"] != "ROOT":
                 return {
                     "employee_id": employee["employee_id"],
@@ -1095,7 +3261,9 @@ class Workforce:
             if result.get("counted"):
                 inserted += 1
         employee = self._employee_for_session(
-            database.connection, session_id, require_active=False
+            database.connection,
+            session_id,
+            require_active=False,
         )
         return {
             "employee_id": employee["employee_id"],
@@ -1332,6 +3500,7 @@ class Workforce:
         owner: str | None = None,
         status: str | None = None,
         limit: int = 100,
+        after_task_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if status is not None and status not in TASK_STATUSES:
             raise WorkforceError("INVALID_TASK_STATUS", f"Unsupported task status: {status}")
@@ -1347,6 +3516,19 @@ class Workforce:
         if status is not None:
             clauses.append("status = ?")
             parameters.append(status)
+        if after_task_id is not None:
+            if re.fullmatch(r"task_[0-9a-f]{32}", after_task_id) is None:
+                raise WorkforceError("INVALID_TASK", "after_task_id must be canonical")
+            cursor = connection.execute(
+                "SELECT task_id, created_at FROM tasks WHERE task_id = ?",
+                (after_task_id,),
+            ).fetchone()
+            if cursor is None:
+                raise WorkforceError("TASK_NOT_FOUND", f"Unknown task: {after_task_id}")
+            clauses.append("(created_at > ? OR (created_at = ? AND task_id > ?))")
+            parameters.extend(
+                [cursor["created_at"], cursor["created_at"], cursor["task_id"]]
+            )
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         parameters.append(limit)
         rows = connection.execute(
@@ -1538,17 +3720,136 @@ class Workforce:
             "verification": json.loads(row["verification_json"]),
         }
 
+    @staticmethod
+    def _normalize_handoff_notes(
+        notes: dict[str, Any] | None,
+        *,
+        tasks: list[dict[str, Any]],
+    ) -> dict[str, list[Any]]:
+        if notes is None:
+            notes = {}
+        if not isinstance(notes, dict):
+            raise WorkforceError("INVALID_HANDOFF_NOTES", "handoff notes must be an object")
+        fields = {"decisions", "assumptions", "blockers", "risks", "next_actions"}
+        unexpected = sorted(set(notes) - fields)
+        if unexpected:
+            raise WorkforceError(
+                "INVALID_HANDOFF_NOTES",
+                "handoff notes contain unsupported fields",
+                details={"unexpected": unexpected},
+            )
+        defaults: dict[str, list[Any]] = {
+            "decisions": [],
+            "assumptions": [],
+            "blockers": [
+                {"task_id": item["task_id"], "checkpoint": item["checkpoint"]}
+                for item in tasks
+                if item["status"] == "BLOCKED"
+            ],
+            "risks": [],
+            "next_actions": [
+                {"task_id": item["task_id"], "checkpoint": item["checkpoint"]}
+                for item in tasks
+            ],
+        }
+        normalized: dict[str, list[Any]] = {}
+        for field in sorted(fields):
+            value = notes.get(field, defaults[field])
+            if not isinstance(value, list) or len(value) > 500:
+                raise WorkforceError(
+                    "INVALID_HANDOFF_NOTES",
+                    f"{field} must be an array with at most 500 entries",
+                    details={"field": field},
+                )
+            clean: list[Any] = []
+            for item in value:
+                if isinstance(item, str):
+                    item = item.strip()
+                    if not item or len(item) > 20_000:
+                        raise WorkforceError(
+                            "INVALID_HANDOFF_NOTES",
+                            f"{field} string entries must contain 1-20000 characters",
+                            details={"field": field},
+                        )
+                elif isinstance(item, dict):
+                    if not all(isinstance(key, str) and key for key in item):
+                        raise WorkforceError(
+                            "INVALID_HANDOFF_NOTES",
+                            f"{field} object keys must be non-empty strings",
+                            details={"field": field},
+                        )
+                    try:
+                        encoded_item = json.dumps(
+                            item,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            allow_nan=False,
+                        )
+                    except (TypeError, ValueError, RecursionError) as exc:
+                        raise WorkforceError(
+                            "INVALID_HANDOFF_NOTES",
+                            f"{field} entries must be finite JSON objects",
+                            details={"field": field},
+                        ) from exc
+                    if len(encoded_item.encode("utf-8")) > 100_000:
+                        raise WorkforceError(
+                            "INPUT_TOO_LARGE",
+                            f"{field} contains an entry larger than 100000 bytes",
+                        )
+                else:
+                    raise WorkforceError(
+                        "INVALID_HANDOFF_NOTES",
+                        f"{field} entries must be strings or JSON objects",
+                        details={"field": field},
+                    )
+                clean.append(item)
+            normalized[field] = clean
+        if len(json_dumps(normalized).encode("utf-8")) > MAX_STATE_JSON_BYTES:
+            raise WorkforceError("INPUT_TOO_LARGE", "handoff notes exceed 1 MiB")
+        return normalized
+
     def prepare_handoff(
         self,
         *,
         session_id: str,
         rotation_id: str,
+        notes: dict[str, Any] | None = None,
         outbox_lease: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         database = self._db()
+        preexisting = database.connection.execute(
+            "SELECT 1 FROM handoffs WHERE rotation_id = ? LIMIT 1", (rotation_id,)
+        ).fetchone()
+        if preexisting is None and outbox_lease is None:
+            try:
+                continuation = self.request_rotation_continuation(
+                    session_id=session_id,
+                    rotation_id=rotation_id,
+                    source="manual_prepare",
+                )
+            except WorkforceError as exc:
+                concurrent_handoff = database.connection.execute(
+                    "SELECT 1 FROM handoffs WHERE rotation_id = ? LIMIT 1", (rotation_id,)
+                ).fetchone()
+                if exc.code != "INVALID_ROTATION_STATE" or concurrent_handoff is None:
+                    raise
+            else:
+                if continuation["newly_authorized"]:
+                    raise WorkforceError(
+                        "CONTINUATION_REQUIRED",
+                        "The checkpoint continuation is now authorized; checkpoint every unfinished task and retry handoff prepare",
+                        retryable=True,
+                        details={"rotation_id": rotation_id},
+                    )
         now = utc_now()
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="PREPARE_HANDOFF",
+                expected_aggregate_id=rotation_id,
+                expected_payload={"rotation_id": rotation_id},
+            )
             employee = self._employee_for_session(connection, session_id, require_active=False)
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?",
@@ -1563,8 +3864,42 @@ class Workforce:
                 (rotation_id,),
             ).fetchone()
             if existing is not None:
-                pass
+                if notes is not None:
+                    existing_snapshot = json.loads(existing["snapshot_json"])
+                    normalized_notes = self._normalize_handoff_notes(
+                        notes, tasks=existing_snapshot["tasks"]
+                    )
+                    if any(
+                        existing_snapshot.get(field) != value
+                        for field, value in normalized_notes.items()
+                    ):
+                        raise WorkforceError(
+                            "HANDOFF_NOTES_CONFLICT",
+                            "The handoff was already frozen with different structured notes",
+                        )
             else:
+                continuation_action = connection.execute(
+                    """
+                    SELECT payload_json FROM outbox_actions
+                    WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                    """,
+                    (rotation_id,),
+                ).fetchone()
+                try:
+                    continuation_payload = json.loads(
+                        continuation_action["payload_json"] if continuation_action else "{}"
+                    )
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise WorkforceError(
+                        "OUTBOX_INVALID", "The continuation gate is invalid"
+                    ) from exc
+                if not isinstance(continuation_payload, dict) or not continuation_payload.get(
+                    "continuation_authorized_at"
+                ):
+                    raise WorkforceError(
+                        "CONTINUATION_NOT_AUTHORIZED",
+                        "The retiring root has not received its checkpoint continuation",
+                    )
                 if not (
                     employee["status"] == "DRAINING"
                     and employee["role_status"] == "ROTATING"
@@ -1589,7 +3924,38 @@ class Workforce:
                     """,
                     (role["role_id"], employee["employee_id"]),
                 ).fetchall()
+                stale_task_versions = [
+                    row["task_id"]
+                    for row in connection.execute(
+                        """
+                        SELECT baseline.task_id
+                        FROM rotation_task_baselines AS baseline
+                        JOIN tasks AS task ON task.task_id = baseline.task_id
+                        WHERE baseline.rotation_id = ?
+                          AND task.version <= baseline.task_version
+                        ORDER BY baseline.task_id
+                        """,
+                        (rotation_id,),
+                    ).fetchall()
+                ]
+                missing_checkpoints = sorted(
+                    set(stale_task_versions)
+                    | {
+                    row["task_id"]
+                    for row in task_rows
+                    if not isinstance(row["checkpoint"], str)
+                    or not row["checkpoint"].strip()
+                    }
+                )
+                if missing_checkpoints:
+                    raise WorkforceError(
+                        "HANDOFF_CHECKPOINTS_REQUIRED",
+                        "Every unfinished task needs a checkpoint update after rotation started",
+                        retryable=True,
+                        details={"task_ids": missing_checkpoints},
+                    )
                 tasks = [self._task_snapshot(row) for row in task_rows]
+                normalized_notes = self._normalize_handoff_notes(notes, tasks=tasks)
                 task_set = [{"task_id": item["task_id"], "version": item["version"]} for item in tasks]
                 task_set_hash = content_hash(task_set)
                 pending_messages = [
@@ -1610,7 +3976,11 @@ class Workforce:
                     ).fetchall()
                 ]
                 handoff_version = 1
-                json_path = self.state_root / "handoffs" / role["role_id"] / f"generation-{employee['generation_no']}.json"
+                json_relative = (
+                    f"handoffs/{role['role_id']}/generation-{employee['generation_no']}.json"
+                )
+                markdown_relative = json_relative[:-5] + ".md"
+                json_path = self._managed_path(json_relative, label="handoff JSON")
                 markdown_path = json_path.with_suffix(".md")
                 snapshot = {
                     "schema_version": 1,
@@ -1635,14 +4005,7 @@ class Workforce:
                     },
                     "tasks": tasks,
                     "pending_messages": pending_messages,
-                    "decisions": [],
-                    "assumptions": [],
-                    "blockers": [],
-                    "risks": [],
-                    "next_actions": [
-                        {"task_id": item["task_id"], "checkpoint": item["checkpoint"]}
-                        for item in tasks
-                    ],
+                    **normalized_notes,
                     "archive_cursor": {"employee_id": employee["employee_id"], "session_id": session_id},
                 }
                 connection.execute(
@@ -1656,8 +4019,8 @@ class Workforce:
                         rotation_id,
                         handoff_version,
                         json_dumps(snapshot),
-                        str(json_path),
-                        str(markdown_path),
+                        json_relative,
+                        markdown_relative,
                         now,
                     ),
                 )
@@ -1704,7 +4067,48 @@ class Workforce:
                 )
                 if connection.execute("SELECT changes()").fetchone()[0] != 1:
                     raise WorkforceError("INVALID_ROTATION_STATE", "Rotation changed while freezing")
-        return self._seal_handoff(rotation_id, outbox_lease=outbox_lease)
+        sealed = self._seal_handoff(rotation_id, outbox_lease=outbox_lease)
+        with database.immediate() as connection:
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
+            ).fetchone()
+            prepare_action = connection.execute(
+                """
+                SELECT payload_json FROM outbox_actions
+                WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                """,
+                (rotation_id,),
+            ).fetchone()
+            if prepare_action is None:
+                raise WorkforceError("OUTBOX_MISSING", "Rotation claim token is unavailable")
+            try:
+                claim_token = json.loads(prepare_action["payload_json"])["claim_token"]
+            except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise WorkforceError("OUTBOX_INVALID", "Rotation claim token is invalid") from exc
+            if not isinstance(claim_token, str) or content_hash(claim_token) != rotation[
+                "claim_token_hash"
+            ]:
+                raise WorkforceError("OUTBOX_INVALID", "Rotation claim token hash does not match")
+        acceptance = {
+            key: sealed[key]
+            for key in (
+                "handoff_version",
+                "handoff_hash",
+                "handbook_version",
+                "handbook_hash",
+                "work_revision",
+                "task_set_hash",
+            )
+        }
+        sealed["fallback_onboarding"] = {
+            "rotation_id": rotation_id,
+            "role_id": employee["role_id"],
+            "handoff_path": sealed["json_path"],
+            "handoff_hash": sealed["handoff_hash"],
+            "acceptance": acceptance,
+            "requires_trusted_prebinding": True,
+        }
+        return sealed
 
     @staticmethod
     def _render_handoff_markdown(snapshot: dict[str, Any]) -> str:
@@ -1740,6 +4144,25 @@ class Workforce:
             lines.append("No pending messages.")
         for message in snapshot["pending_messages"]:
             lines.append(f"- `{message['message_id']}` from `{message['sender_role_id']}`: {message['body']}")
+        for field, title in (
+            ("decisions", "Decisions"),
+            ("assumptions", "Assumptions"),
+            ("blockers", "Blockers"),
+            ("risks", "Risks"),
+            ("next_actions", "Next actions"),
+        ):
+            lines.extend(["", f"## {title}", ""])
+            entries = snapshot.get(field) or []
+            if not entries:
+                lines.append("None recorded.")
+                continue
+            for entry in entries:
+                rendered = (
+                    entry
+                    if isinstance(entry, str)
+                    else json.dumps(entry, ensure_ascii=False, sort_keys=True)
+                )
+                lines.append(f"- {rendered}")
         return "\n".join(lines) + "\n"
 
     def _seal_handoff(
@@ -1751,7 +4174,13 @@ class Workforce:
     ) -> dict[str, Any]:
         database = self._db()
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="PREPARE_HANDOFF",
+                expected_aggregate_id=rotation_id,
+                expected_payload={"rotation_id": rotation_id},
+            )
             row = connection.execute(
                 "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
                 (rotation_id,),
@@ -1766,8 +4195,10 @@ class Workforce:
                 json_text = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
                 markdown_text = self._render_handoff_markdown(snapshot)
                 digest = content_hash(json_text)
-                json_path = Path(row["json_path"])
-                markdown_path = Path(row["markdown_path"])
+                json_path = self._managed_path(row["json_path"], label="handoff JSON")
+                markdown_path = self._managed_path(
+                    row["markdown_path"], label="handoff Markdown"
+                )
                 # Keep the SQLite writer lock until both atomic replacements and the
                 # SEALED transition complete. This serializes competing Windows
                 # processes while preserving STAGING recovery after a crash.
@@ -1841,7 +4272,7 @@ class Workforce:
                                 "rotation_id": rotation_id,
                                 "role_id": snapshot["role"]["role_id"],
                                 "claim_token": claim_token,
-                                "handoff_path": str(json_path),
+                                "handoff_path": row["json_path"],
                                 "handoff_hash": digest,
                             }
                         ),
@@ -1866,8 +4297,10 @@ class Workforce:
             "handbook_hash": rotation["handbook_hash"],
             "work_revision": rotation["work_revision"],
             "task_set_hash": rotation["task_set_hash"],
-            "json_path": sealed["json_path"],
-            "markdown_path": sealed["markdown_path"],
+            "json_path": str(self._managed_path(sealed["json_path"], label="handoff JSON")),
+            "markdown_path": str(
+                self._managed_path(sealed["markdown_path"], label="handoff Markdown")
+            ),
         }
 
     def _state_file_path(
@@ -1881,9 +4314,8 @@ class Workforce:
             problems.append(f"{label} path is missing")
             return None
         try:
-            resolved = Path(raw_path).resolve(strict=False)
-            resolved.relative_to(self.state_root.resolve())
-        except (OSError, RuntimeError, ValueError):
+            resolved = self._managed_path(raw_path, label=label)
+        except WorkforceError:
             problems.append(f"{label} path points outside project state")
             return None
         return resolved
@@ -1949,8 +4381,15 @@ class Workforce:
         database = self._db()
         now = utc_now()
         employee_id = new_id("emp")
+        session_capability = new_id("session")
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="SPAWN_SUCCESSOR",
+                expected_aggregate_id=rotation_id,
+                expected_payload={"rotation_id": rotation_id},
+            )
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?",
                 (rotation_id,),
@@ -1987,10 +4426,17 @@ class Workforce:
                 """
                 INSERT INTO employee_sessions(
                     session_id, employee_id, endpoint_kind, status, claim_token_hash,
-                    created_at, updated_at
-                ) VALUES (?, ?, 'ROOT', 'STARTING', ?, ?, ?)
+                    session_capability_hash, created_at, updated_at
+                ) VALUES (?, ?, 'ROOT', 'STARTING', ?, ?, ?, ?)
                 """,
-                (session_id, employee_id, rotation["claim_token_hash"], now, now),
+                (
+                    session_id,
+                    employee_id,
+                    rotation["claim_token_hash"],
+                    content_hash(session_capability),
+                    now,
+                    now,
+                ),
             )
             if rotation["status"] == "HANDOFF_READY":
                 connection.execute(
@@ -2003,7 +4449,72 @@ class Workforce:
             "generation_no": rotation["successor_generation_no"],
             "attempt_no": attempt_no,
             "status": "PROVISIONING",
+            "session_capability": session_capability,
         }
+
+    def issue_provisioning_capability(
+        self,
+        *,
+        rotation_id: str,
+        session_id: str,
+        outbox_lease: dict[str, str] | None = None,
+    ) -> str:
+        """Issue a recoverable pre-claim capability for one trusted candidate."""
+
+        if outbox_lease is None:
+            raise WorkforceError(
+                "UNAUTHORIZED_CAPABILITY_ISSUANCE",
+                "Only the leased lifecycle coordinator may reissue a successor capability",
+            )
+        database = self._db()
+        now = utc_now()
+        session_capability = new_id("session")
+        with database.immediate() as connection:
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="SPAWN_SUCCESSOR",
+                expected_aggregate_id=rotation_id,
+                expected_payload={"rotation_id": rotation_id},
+            )
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
+            ).fetchone()
+            if rotation is None:
+                raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            if rotation["status"] not in {"HANDOFF_READY", "SUCCESSOR_STARTED"}:
+                raise WorkforceError(
+                    "INVALID_ROTATION_STATE",
+                    "A successor capability cannot be issued after acknowledgement",
+                )
+            connection.execute(
+                """
+                UPDATE employee_sessions
+                SET session_capability_hash = ?, updated_at = ?
+                WHERE session_id = ? AND status = 'STARTING'
+                  AND employee_id IN (
+                      SELECT employee_id FROM employees
+                      WHERE role_id = ? AND generation_no = ? AND kind = 'ROOT'
+                        AND status = 'PROVISIONING'
+                        AND routing_epoch = ?
+                  )
+                """,
+                (
+                    content_hash(session_capability),
+                    now,
+                    session_id,
+                    rotation["role_id"],
+                    rotation["successor_generation_no"],
+                    rotation["expected_routing_epoch"] + 1,
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "SUCCESSOR_NOT_PREBOUND",
+                    "The current task is not this rotation's provisioning successor",
+                    retryable=True,
+                )
+        return session_capability
 
     def successor_candidates(self, rotation_id: str) -> list[dict[str, Any]]:
         rotation = self._db().connection.execute(
@@ -2071,7 +4582,13 @@ class Workforce:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="SPAWN_SUCCESSOR",
+                expected_aggregate_id=rotation_id,
+                expected_payload={"rotation_id": rotation_id},
+            )
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
             ).fetchone()
@@ -2177,7 +4694,17 @@ class Workforce:
             }
         result = dict(rotation)
         result["acceptance"] = acceptance
-        result["handoff"] = dict(handoff) if handoff is not None else None
+        if handoff is not None:
+            result_handoff = dict(handoff)
+            result_handoff["json_path"] = str(
+                self._managed_path(handoff["json_path"], label="handoff JSON")
+            )
+            result_handoff["markdown_path"] = str(
+                self._managed_path(handoff["markdown_path"], label="handoff Markdown")
+            )
+            result["handoff"] = result_handoff
+        else:
+            result["handoff"] = None
         result["from_session_id"] = old_session["session_id"] if old_session else None
         result["successor_session_id"] = (
             successor_session["session_id"] if successor_session else None
@@ -2224,14 +4751,75 @@ class Workforce:
             )
         return dict(row)
 
+    @staticmethod
+    def _validate_successor_acceptance(
+        acceptance: dict[str, Any], expected: dict[str, Any]
+    ) -> None:
+        integer_fields = {"handoff_version", "handbook_version", "work_revision"}
+        string_fields = {"handoff_hash", "handbook_hash", "task_set_hash"}
+        if set(acceptance) != integer_fields | string_fields or any(
+            type(acceptance.get(field)) is not int for field in integer_fields
+        ) or any(
+            type(acceptance.get(field)) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", acceptance[field]) is None
+            for field in string_fields
+        ) or acceptance["handoff_version"] < 1 or acceptance["handbook_version"] < 1 or acceptance[
+            "work_revision"
+        ] < 0:
+            raise WorkforceError(
+                "HANDOFF_MISMATCH",
+                "Successor acceptance must contain the exact six typed handoff fields",
+                details={"expected": expected, "actual": acceptance},
+            )
+        if acceptance != expected:
+            raise WorkforceError(
+                "HANDOFF_MISMATCH",
+                "Successor acceptance does not match the sealed handoff",
+                details={"expected": expected, "actual": acceptance},
+            )
+
+    @staticmethod
+    def _validate_successor_lineage(candidate: sqlite3.Row, rotation: sqlite3.Row) -> None:
+        if not (
+            candidate["status"] == "PROVISIONING"
+            and candidate["role_id"] == rotation["role_id"]
+            and candidate["kind"] == "ROOT"
+            and candidate["generation_no"] == rotation["successor_generation_no"]
+            and candidate["routing_epoch"] == rotation["expected_routing_epoch"] + 1
+            and candidate["session_status"] == "STARTING"
+            and candidate["endpoint_kind"] == "ROOT"
+            and candidate["session_claim_token_hash"] == rotation["claim_token_hash"]
+        ):
+            raise WorkforceError(
+                "INVALID_SUCCESSOR",
+                "This session is not the exact successor candidate for the rotation",
+            )
+
     def claim_handoff(
         self,
         *,
         session_id: str,
         rotation_id: str,
         claim_token: str,
+        session_capability: str,
         acceptance: dict[str, Any],
     ) -> dict[str, Any]:
+        session_id = session_id.strip() if isinstance(session_id, str) else ""
+        if not session_id or len(session_id) > 512 or re.search(r"[\x00-\x1f]", session_id):
+            raise WorkforceError("INVALID_SESSION", "session_id must be 1-512 printable characters")
+        if not isinstance(claim_token, str) or not claim_token.strip() or len(claim_token) > 512:
+            raise WorkforceError("INVALID_CLAIM_TOKEN", "The handoff claim token is invalid")
+        if (
+            not isinstance(session_capability, str)
+            or not session_capability.strip()
+            or len(session_capability) > 512
+        ):
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The pre-bound successor session capability is required",
+            )
+        if not isinstance(acceptance, dict):
+            raise WorkforceError("HANDOFF_MISMATCH", "Successor acceptance must be an object")
         verification = self.verify_handoff(rotation_id)
         if not verification["valid"]:
             raise WorkforceError(
@@ -2242,26 +4830,27 @@ class Workforce:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
-            candidate = self._employee_for_session(connection, session_id, require_active=False)
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?",
                 (rotation_id,),
             ).fetchone()
             if rotation is None:
                 raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
-            if rotation["status"] == "ACKED":
-                if rotation["successor_employee_id"] == candidate["employee_id"]:
-                    return {
-                        "rotation_id": rotation_id,
-                        "employee_id": candidate["employee_id"],
-                        "status": "ACKED",
-                    }
-                raise WorkforceError("HANDOFF_ALREADY_CLAIMED", "Another successor already claimed this handoff")
-            if rotation["status"] != "SUCCESSOR_STARTED":
+            candidate = connection.execute(
+                """
+                SELECT e.*, s.session_id, s.status AS session_status,
+                       s.endpoint_kind, s.claim_token_hash AS session_claim_token_hash,
+                       s.session_capability_hash
+                FROM employee_sessions s JOIN employees e ON e.employee_id = s.employee_id
+                WHERE s.session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if rotation["status"] not in {"HANDOFF_READY", "SUCCESSOR_STARTED", "ACKED"}:
                 raise WorkforceError("INVALID_ROTATION_STATE", "The rotation is not accepting claims")
-            if candidate["status"] != "PROVISIONING" or candidate["role_id"] != rotation["role_id"]:
-                raise WorkforceError("INVALID_SUCCESSOR", "This session is not a successor candidate")
-            if content_hash(claim_token) != rotation["claim_token_hash"]:
+            if not hmac.compare_digest(
+                content_hash(claim_token), rotation["claim_token_hash"]
+            ):
                 raise WorkforceError("INVALID_CLAIM_TOKEN", "The handoff claim token is invalid")
             handoff = connection.execute(
                 "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
@@ -2275,12 +4864,49 @@ class Workforce:
                 "work_revision": rotation["work_revision"],
                 "task_set_hash": rotation["task_set_hash"],
             }
-            if acceptance != expected:
+            self._validate_successor_acceptance(acceptance, expected)
+            if candidate is None:
                 raise WorkforceError(
-                    "HANDOFF_MISMATCH",
-                    "Successor acceptance does not match the sealed handoff",
-                    details={"expected": expected, "actual": acceptance},
+                    "SUCCESSOR_NOT_PREBOUND",
+                    "The current task was not pre-bound as this rotation's successor",
+                    retryable=True,
+                    details={"rotation_id": rotation_id},
                 )
+            if (
+                not isinstance(candidate["session_capability_hash"], str)
+                or not hmac.compare_digest(
+                    candidate["session_capability_hash"],
+                    content_hash(session_capability),
+                )
+            ):
+                raise WorkforceError(
+                    "INVALID_SESSION_CAPABILITY",
+                    "The successor task identity and capability do not match",
+                )
+            if rotation["status"] == "ACKED":
+                if rotation["successor_employee_id"] == candidate["employee_id"]:
+                    self._validate_successor_lineage(candidate, rotation)
+                    return {
+                        "rotation_id": rotation_id,
+                        "employee_id": candidate["employee_id"],
+                        "status": "ACKED",
+                        "enrolled": False,
+                        "session_capability": session_capability,
+                    }
+                raise WorkforceError("HANDOFF_ALREADY_CLAIMED", "Another successor already claimed this handoff")
+            self._validate_successor_lineage(candidate, rotation)
+            if rotation["status"] == "HANDOFF_READY":
+                connection.execute(
+                    """
+                    UPDATE rotations SET status = 'SUCCESSOR_STARTED', updated_at = ?
+                    WHERE rotation_id = ? AND status = 'HANDOFF_READY'
+                    """,
+                    (now, rotation_id),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError(
+                        "HANDOFF_ALREADY_CLAIMED", "Another successor changed the rotation"
+                    )
             connection.execute(
                 """
                 UPDATE rotations SET successor_employee_id = ?, status = 'ACKED', updated_at = ?
@@ -2295,24 +4921,81 @@ class Workforce:
                 "rotation_id": rotation_id,
                 "employee_id": candidate["employee_id"],
                 "status": "ACKED",
+                "enrolled": False,
+                "session_capability": session_capability,
             }
 
     def commit_handoff(
         self,
         rotation_id: str,
         *,
+        session_id: str | None = None,
+        session_capability: str | None = None,
         outbox_lease: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="SPAWN_SUCCESSOR",
+                expected_aggregate_id=rotation_id,
+                expected_payload={"rotation_id": rotation_id},
+            )
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?",
                 (rotation_id,),
             ).fetchone()
             if rotation is None:
                 raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            if outbox_lease is None:
+                if not session_id:
+                    raise WorkforceError(
+                        "UNBOUND_SESSION",
+                        "A manual handoff commit requires the acknowledged successor session",
+                    )
+                caller = connection.execute(
+                    """
+                    SELECT e.employee_id, e.role_id, e.generation_no, e.kind,
+                           e.routing_epoch, e.status AS employee_status,
+                           s.status AS session_status, s.session_capability_hash
+                    FROM employee_sessions AS s
+                    JOIN employees AS e ON e.employee_id = s.employee_id
+                    WHERE s.session_id = ?
+                    """,
+                    (session_id,),
+                ).fetchone()
+                supplied_capability_hash = (
+                    content_hash(session_capability)
+                    if isinstance(session_capability, str) and session_capability
+                    else None
+                )
+                if (
+                    caller is None
+                    or supplied_capability_hash is None
+                    or not isinstance(caller["session_capability_hash"], str)
+                    or not hmac.compare_digest(
+                        caller["session_capability_hash"], supplied_capability_hash
+                    )
+                ):
+                    raise WorkforceError(
+                        "INVALID_SESSION_CAPABILITY",
+                        "The successor session identity and capability do not match",
+                    )
+                if not (
+                    caller["employee_id"] == rotation["successor_employee_id"]
+                    and caller["role_id"] == rotation["role_id"]
+                    and caller["generation_no"] == rotation["successor_generation_no"]
+                    and caller["kind"] == "ROOT"
+                    and caller["routing_epoch"] == rotation["expected_routing_epoch"] + 1
+                    and caller["employee_status"] in {"PROVISIONING", "ACTIVE"}
+                    and caller["session_status"] in {"STARTING", "ACTIVE"}
+                ):
+                    raise WorkforceError(
+                        "UNAUTHORIZED_HANDOFF",
+                        "Only the acknowledged successor may manually commit this handoff",
+                    )
             if rotation["status"] in {"ARCHIVE_PENDING", "ARCHIVED"}:
                 return self.role_status(rotation["role_id"])
             if rotation["status"] != "ACKED":
@@ -2322,12 +5005,25 @@ class Workforce:
                 "SELECT * FROM employees WHERE employee_id = ?", (rotation["from_employee_id"],)
             ).fetchone()
             successor = connection.execute(
-                "SELECT * FROM employees WHERE employee_id = ?", (rotation["successor_employee_id"],)
-            ).fetchone()
-            successor_session = connection.execute(
-                "SELECT session_id FROM employee_sessions WHERE employee_id = ? AND status = 'STARTING' ORDER BY created_at LIMIT 1",
+                """
+                SELECT e.*, s.session_id, s.status AS session_status,
+                       s.endpoint_kind, s.claim_token_hash AS session_claim_token_hash,
+                       s.session_capability_hash
+                FROM employees e JOIN employee_sessions s ON s.employee_id = e.employee_id
+                WHERE e.employee_id = ? ORDER BY s.created_at LIMIT 1
+                """,
                 (rotation["successor_employee_id"],),
             ).fetchone()
+            if successor is None:
+                raise WorkforceError("HANDOFF_STALE", "The successor session is missing")
+            if not isinstance(successor["session_capability_hash"], str):
+                raise WorkforceError("HANDOFF_STALE", "The successor capability is missing")
+            try:
+                self._validate_successor_lineage(successor, rotation)
+            except WorkforceError as exc:
+                raise WorkforceError(
+                    "HANDOFF_STALE", "The successor lineage changed after acknowledgement"
+                ) from exc
             handoff = connection.execute(
                 "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
                 (rotation_id, rotation["handoff_version"]),
@@ -2340,12 +5036,25 @@ class Workforce:
                 and role["handbook_version"] == rotation["handbook_version"]
                 and role["handbook_hash"] == rotation["handbook_hash"]
                 and old["status"] == "QUIESCED"
-                and successor["status"] == "PROVISIONING"
-                and successor_session is not None
                 and handoff["status"] == "SEALED"
                 and handoff["content_hash"] == rotation["handoff_hash"]
             ):
                 raise WorkforceError("HANDOFF_STALE", "Role, employee, or handbook changed after handoff sealing")
+            if rotation["cause"] == "DEVICE_MOVE":
+                handoff_verification = self.verify_handoff(rotation_id)
+                archive_verification = self.verify_archive(old["employee_id"])
+                if not handoff_verification["valid"]:
+                    raise WorkforceError(
+                        "HANDOFF_INVALID",
+                        "The transferred handoff failed verification before commit",
+                        details=handoff_verification,
+                    )
+                if not archive_verification["valid"]:
+                    raise WorkforceError(
+                        "ARCHIVE_INVALID",
+                        "The source archive failed verification before commit",
+                        details=archive_verification,
+                    )
             task_rows = connection.execute(
                 """
                 SELECT * FROM tasks
@@ -2507,40 +5216,81 @@ class Workforce:
                 "SELECT session_id FROM employee_sessions WHERE employee_id = ? ORDER BY created_at LIMIT 1",
                 (old["employee_id"],),
             ).fetchone()
-            archive_id = new_id("archive")
-            connection.execute(
-                """
-                INSERT INTO archives(
-                    archive_id, employee_id, status, manifest_json, native_thread_id,
-                    created_at, updated_at
-                ) VALUES (?, ?, 'STAGING', '{}', ?, ?, ?)
-                """,
-                (archive_id, old["employee_id"], old_session["session_id"] if old_session else None, now, now),
-            )
-            connection.execute(
-                """
-                INSERT INTO outbox_actions(
-                    action_id, action_type, aggregate_id, idempotency_key, payload_json,
-                    status, available_at, created_at, updated_at
-                ) VALUES (?, 'ARCHIVE_EMPLOYEE', ?, ?, ?, 'PENDING', ?, ?, ?)
-                """,
-                (
-                    new_id("action"),
-                    archive_id,
-                    f"archive:{old['employee_id']}",
-                    json_dumps(
-                        {
-                            "archive_id": archive_id,
-                            "rotation_id": rotation_id,
-                            "employee_id": old["employee_id"],
-                            "thread_id": old_session["session_id"] if old_session else None,
-                        }
+            if rotation["cause"] == "DEVICE_MOVE":
+                source_archive = connection.execute(
+                    "SELECT * FROM archives WHERE employee_id = ?",
+                    (old["employee_id"],),
+                ).fetchone()
+                if not (
+                    source_archive is not None
+                    and source_archive["status"] == "NATIVE_ARCHIVED"
+                    and old_session is not None
+                    and source_archive["native_thread_id"] == old_session["session_id"]
+                ):
+                    raise WorkforceError(
+                        "DEVICE_SOURCE_ARCHIVE_MISSING",
+                        "The source task was not portably sealed and natively archived before transfer",
+                    )
+                connection.execute(
+                    "UPDATE rotations SET status = 'ARCHIVED', updated_at = ? WHERE rotation_id = ? AND status = 'ARCHIVE_PENDING'",
+                    (now, rotation_id),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError(
+                        "INVALID_ROTATION_STATE",
+                        "Device rotation is not awaiting its sealed source archive",
+                    )
+            else:
+                archive_id = new_id("archive")
+                archive_json_relative = f"archives/{old['employee_id']}/conversation.json"
+                archive_markdown_relative = f"archives/{old['employee_id']}/conversation.md"
+                connection.execute(
+                    """
+                    INSERT INTO archives(
+                        archive_id, employee_id, status, manifest_json, json_path,
+                        markdown_path, native_thread_id, created_at, updated_at
+                    ) VALUES (?, ?, 'STAGING', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        archive_id,
+                        old["employee_id"],
+                        json_dumps(
+                            {
+                                "json_path": archive_json_relative,
+                                "markdown_path": archive_markdown_relative,
+                            }
+                        ),
+                        archive_json_relative,
+                        archive_markdown_relative,
+                        old_session["session_id"] if old_session else None,
+                        now,
+                        now,
                     ),
-                    now,
-                    now,
-                    now,
-                ),
-            )
+                )
+                connection.execute(
+                    """
+                    INSERT INTO outbox_actions(
+                        action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                        status, available_at, created_at, updated_at
+                    ) VALUES (?, 'ARCHIVE_EMPLOYEE', ?, ?, ?, 'PENDING', ?, ?, ?)
+                    """,
+                    (
+                        new_id("action"),
+                        archive_id,
+                        f"archive:{old['employee_id']}",
+                        json_dumps(
+                            {
+                                "archive_id": archive_id,
+                                "rotation_id": rotation_id,
+                                "employee_id": old["employee_id"],
+                                "thread_id": old_session["session_id"] if old_session else None,
+                            }
+                        ),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
             connection.execute(
                 """
                 INSERT OR IGNORE INTO outbox_actions(
@@ -2557,7 +5307,7 @@ class Workforce:
                             "rotation_id": rotation_id,
                             "role_id": role["role_id"],
                             "employee_id": successor["employee_id"],
-                            "thread_id": successor_session["session_id"],
+                            "thread_id": successor["session_id"],
                         }
                     ),
                     now,
@@ -2904,7 +5654,7 @@ class Workforce:
                 UPDATE outbox_actions
                 SET status = 'DONE', lease_token = NULL, lease_until = NULL, updated_at = ?
                 WHERE action_type = 'WAKE_MESSAGE' AND aggregate_id = ?
-                  AND status IN ('PENDING', 'LEASED', 'DONE')
+                  AND status IN ('PENDING', 'LEASED', 'DONE', 'FAILED')
                 """,
                 (now, message_id),
             )
@@ -3060,6 +5810,8 @@ class Workforce:
         json_text = PortableArchiveBuilder.render_json(archive)
         markdown_text = PortableArchiveBuilder.render_markdown(archive)
         digest = content_hash(json_text)
+        json_relative = f"archives/{employee_id}/conversation.json"
+        markdown_relative = f"archives/{employee_id}/conversation.md"
         archive_root = self.state_root / "archives" / employee_id
         json_path = archive_root / "conversation.json"
         markdown_path = archive_root / "conversation.md"
@@ -3067,8 +5819,8 @@ class Workforce:
             "schema_version": 1,
             "employee_id": employee_id,
             "native_thread_id": native_thread_id,
-            "json_path": str(json_path),
-            "markdown_path": str(markdown_path),
+            "json_path": json_relative,
+            "markdown_path": markdown_relative,
             "message_count": archive["message_count"],
             "tool_reference_count": archive["tool_reference_count"],
             "content_hash": digest,
@@ -3096,7 +5848,9 @@ class Workforce:
                         details=verification,
                     )
                 stored_archive = json.loads(
-                    Path(existing["json_path"]).read_text(encoding="utf-8")
+                    self._managed_path(
+                        existing["json_path"], label="archive JSON"
+                    ).read_text(encoding="utf-8")
                 )
                 incoming_comparable = dict(archive)
                 stored_comparable = dict(stored_archive)
@@ -3117,8 +5871,14 @@ class Workforce:
                     "employee_id": employee_id,
                     "status": existing["status"],
                     "content_hash": existing["content_hash"],
-                    "json_path": existing["json_path"],
-                    "markdown_path": existing["markdown_path"],
+                    "json_path": str(
+                        self._managed_path(existing["json_path"], label="archive JSON")
+                    ),
+                    "markdown_path": str(
+                        self._managed_path(
+                            existing["markdown_path"], label="archive Markdown"
+                        )
+                    ),
                 }
             # Keep the SQLite writer lock from the fencing check through both
             # replacements and the SEALED row update. A worker whose action lease
@@ -3139,8 +5899,8 @@ class Workforce:
                         employee_id,
                         json_dumps(manifest),
                         digest,
-                        str(json_path),
-                        str(markdown_path),
+                        json_relative,
+                        markdown_relative,
                         native_thread_id,
                         now,
                         now,
@@ -3160,8 +5920,8 @@ class Workforce:
                     (
                         json_dumps(manifest),
                         digest,
-                        str(json_path),
-                        str(markdown_path),
+                        json_relative,
+                        markdown_relative,
                         native_thread_id,
                         now,
                         now,
@@ -3187,7 +5947,18 @@ class Workforce:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
+            archive = connection.execute(
+                "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+            ).fetchone()
+            if archive is None:
+                raise WorkforceError("ARCHIVE_NOT_FOUND", f"No pending archive exists for {employee_id}")
+            self._assert_archive_outbox_lease(
+                connection,
+                outbox_lease,
+                employee_id=employee_id,
+                native_thread_id=archive["native_thread_id"],
+                archive_row=archive,
+            )
             connection.execute(
                 """
                 UPDATE archives SET status = 'PARTIAL', error_json = ?, updated_at = ?
@@ -3220,12 +5991,19 @@ class Workforce:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
             archive = connection.execute(
                 "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
             ).fetchone()
             if archive is None or archive["status"] not in {"SEALED", "PARTIAL", "NATIVE_ARCHIVED"}:
                 raise WorkforceError("ARCHIVE_NOT_SEALED", "Portable archive is not sealed or explicitly partial")
+            self._assert_archive_outbox_lease(
+                connection,
+                outbox_lease,
+                employee_id=employee_id,
+                native_thread_id=native_thread_id,
+                archive_row=archive,
+                rotation_id=rotation_id,
+            )
             status = "PARTIAL" if archive["status"] == "PARTIAL" else "NATIVE_ARCHIVED"
             connection.execute(
                 """
@@ -3347,7 +6125,11 @@ class Workforce:
                     now,
                 ),
             )
-        return json.loads(Path(archive["json_path"]).read_text(encoding="utf-8"))
+        return json.loads(
+            self._managed_path(archive["json_path"], label="archive JSON").read_text(
+                encoding="utf-8"
+            )
+        )
 
     def count_audit_events(self, event_type: str) -> int:
         return self._db().connection.execute(
@@ -3696,6 +6478,23 @@ class Workforce:
             """
         ).fetchall()
         violations.extend({"code": "ACTIVE_EMPLOYEE_COUNT", **dict(row)} for row in duplicate_active)
+        rotation_cause_mismatches = connection.execute(
+            """
+            SELECT rotation.rotation_id, rotation.cause, rotation.transfer_id
+            FROM rotations AS rotation
+            LEFT JOIN device_transfers AS transfer
+              ON transfer.transfer_id = rotation.transfer_id
+            WHERE rotation.cause NOT IN ('CONTEXT_COMPACTION', 'DEVICE_MOVE')
+               OR (rotation.cause = 'CONTEXT_COMPACTION' AND rotation.transfer_id IS NOT NULL)
+               OR (rotation.cause = 'DEVICE_MOVE' AND (
+                    rotation.transfer_id IS NULL OR transfer.transfer_id IS NULL
+               ))
+            """
+        ).fetchall()
+        violations.extend(
+            {"code": "ROTATION_CAUSE", **dict(row)}
+            for row in rotation_cause_mismatches
+        )
         return violations
 
     def doctor(self) -> dict[str, Any]:
@@ -3732,6 +6531,8 @@ class Workforce:
         failed_outbox = connection.execute(
             "SELECT COUNT(*) FROM outbox_actions WHERE status = 'FAILED'"
         ).fetchone()[0]
+        ownership = self.project_ownership_status()
+        ownership_ready = ownership["state"] == "ACTIVE" and ownership["device_matches"]
         return {
             "database_status": database_status,
             "mode": mode,
@@ -3742,7 +6543,33 @@ class Workforce:
             "runnable_outbox": runnable_outbox,
             "next_outbox_at": next_outbox,
             "failed_outbox": failed_outbox,
-            "lifecycle_status": "DEGRADED" if failed_outbox else "READY",
+            "ownership": ownership,
+            "lifecycle_status": (
+                "READY" if ownership_ready and not failed_outbox else "DEGRADED"
+            ),
+        }
+
+    def reconcile_fast(self) -> dict[str, Any]:
+        """Recover only expiring ledgers; safe for latency-bounded lifecycle Hooks."""
+
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            requeued_messages = self._requeue_expired_message_deliveries(
+                connection, now=now
+            )
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'PENDING', lease_token = NULL, lease_until = NULL, updated_at = ?
+                WHERE status = 'LEASED' AND lease_until IS NOT NULL AND lease_until <= ?
+                """,
+                (now, now),
+            )
+            requeued_outbox = connection.execute("SELECT changes()").fetchone()[0]
+        return {
+            "requeued_messages": requeued_messages,
+            "requeued_outbox": requeued_outbox,
         }
 
     def reconcile(self) -> dict[str, Any]:
@@ -3760,6 +6587,76 @@ class Workforce:
                 """,
                 (now, now),
             )
+            retried_failed_outbox: list[str] = []
+            failed_actions = connection.execute(
+                "SELECT action_id, last_error_json FROM outbox_actions WHERE status = 'FAILED'"
+            ).fetchall()
+            for failed_action in failed_actions:
+                try:
+                    failure = json.loads(failed_action["last_error_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    failure = {}
+                if not isinstance(failure, dict):
+                    failure = {}
+                code = failure.get("code")
+                message = failure.get("message", "")
+                recoverable_codes = {
+                    "APP_SERVER_EXECUTABLE_NOT_FOUND",
+                    "APP_SERVER_START_FAILED",
+                    "APP_SERVER_NOT_STARTED",
+                    "APP_SERVER_CLOSED",
+                    "APP_SERVER_WRITE_FAILED",
+                    "APP_SERVER_READ_FAILED",
+                    "APP_SERVER_TIMEOUT",
+                    "APP_SERVER_UNAVAILABLE",
+                    "APP_SERVER_TURN_INCOMPLETE",
+                    "AUTO_MODE_NOT_READY",
+                }
+                remote_recovery_tokens = {
+                    "auth",
+                    "credential",
+                    "sign in",
+                    "login",
+                    "permission",
+                    "access denied",
+                    "temporarily unavailable",
+                    "try again",
+                    "busy",
+                }
+                externally_recoverable = bool(failure.get("retryable")) or code in recoverable_codes
+                if code == "APP_SERVER_REMOTE_ERROR" and isinstance(message, str):
+                    externally_recoverable = externally_recoverable or any(
+                        token in message.casefold() for token in remote_recovery_tokens
+                    )
+                if not externally_recoverable:
+                    continue
+                connection.execute(
+                    """
+                    UPDATE outbox_actions
+                    SET status = 'PENDING', lease_token = NULL, lease_until = NULL,
+                        available_at = ?, updated_at = ?
+                    WHERE action_id = ? AND status = 'FAILED'
+                    """,
+                    (now, now, failed_action["action_id"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] == 1:
+                    retried_failed_outbox.append(failed_action["action_id"])
+                    connection.execute(
+                        """
+                        INSERT INTO audit_events(audit_id, event_type, details_json, created_at)
+                        VALUES (?, 'FAILED_OUTBOX_RETRIED', ?, ?)
+                        """,
+                        (
+                            new_id("audit"),
+                            json_dumps(
+                                {
+                                    "action_id": failed_action["action_id"],
+                                    "previous_error": failure,
+                                }
+                            ),
+                            now,
+                        ),
+                    )
             staging = [
                 row["rotation_id"]
                 for row in connection.execute(
@@ -3852,70 +6749,79 @@ class Workforce:
             "invalid_handoffs": invalid_handoffs,
             "invalid_archives": invalid_archives,
             "requeued_messages": requeued_messages,
+            "retried_failed_outbox": retried_failed_outbox,
             "errors": errors,
             "invariant_violations": self.check_invariants(),
         }
 
     def render_views(self) -> None:
         database = self._db()
-        employees = database.connection.execute(
-            """
-            SELECT r.role_id, r.alias, r.routing_epoch, e.employee_id, e.generation_no,
-                   e.kind, e.status, e.compaction_count
-            FROM employees e JOIN roles r ON r.role_id = e.role_id
-            ORDER BY r.alias COLLATE NOCASE, e.generation_no, e.attempt_no
-            """
-        ).fetchall()
-        employee_lines = [
-            "# Employee Registry",
-            "",
-            "| Role ID | Alias | Employee ID | Generation | Kind | Status | Epoch | Compactions |",
-            "|---|---|---|---:|---|---|---:|---:|",
-        ]
-        employee_lines.extend(
-            f"| {row['role_id']} | {row['alias']} | {row['employee_id']} | {row['generation_no']} | "
-            f"{row['kind']} | {row['status']} | {row['routing_epoch']} | {row['compaction_count']} |"
-            for row in employees
-        )
-        atomic_write_text(
-            self.state_root / "views" / "employee-registry.md",
-            "\n".join(employee_lines) + "\n",
-        )
-
-        tasks = database.connection.execute(
-            """
-            SELECT task_id, owner_role_id, current_employee_id, status, version, objective, checkpoint
-            FROM tasks ORDER BY created_at, task_id
-            """
-        ).fetchall()
-        task_lines = [
-            "# Task Table",
-            "",
-            "| Task ID | Role ID | Employee ID | Status | Version | Objective | Checkpoint |",
-            "|---|---|---|---|---:|---|---|",
-        ]
-        for row in tasks:
-            objective = row["objective"].replace("|", "\\|").replace("\n", " ")
-            checkpoint = (row["checkpoint"] or "").replace("|", "\\|").replace("\n", " ")
-            task_lines.append(
-                f"| {row['task_id']} | {row['owner_role_id']} | {row['current_employee_id']} | "
-                f"{row['status']} | {row['version']} | {objective} | {checkpoint} |"
+        with database.immediate() as connection:
+            employees = connection.execute(
+                """
+                SELECT r.role_id, r.alias, r.routing_epoch, e.employee_id, e.generation_no,
+                       e.kind, e.status, e.compaction_count
+                FROM employees e JOIN roles r ON r.role_id = e.role_id
+                ORDER BY r.alias COLLATE NOCASE, e.generation_no, e.attempt_no
+                """
+            ).fetchall()
+            employee_lines = [
+                "# Employee Registry",
+                "",
+                "| Role ID | Alias | Employee ID | Generation | Kind | Status | Epoch | Compactions |",
+                "|---|---|---|---:|---|---|---:|---:|",
+            ]
+            employee_lines.extend(
+                f"| {row['role_id']} | {row['alias']} | {row['employee_id']} | {row['generation_no']} | "
+                f"{row['kind']} | {row['status']} | {row['routing_epoch']} | {row['compaction_count']} |"
+                for row in employees
             )
-        atomic_write_text(self.state_root / "views" / "task-table.md", "\n".join(task_lines) + "\n")
+            atomic_write_text(
+                self.state_root / "views" / "employee-registry.md",
+                "\n".join(employee_lines) + "\n",
+            )
+
+            tasks = connection.execute(
+                """
+                SELECT task_id, owner_role_id, current_employee_id, status, version, objective, checkpoint
+                FROM tasks ORDER BY created_at, task_id
+                """
+            ).fetchall()
+            task_lines = [
+                "# Task Table",
+                "",
+                "| Task ID | Role ID | Employee ID | Status | Version | Objective | Checkpoint |",
+                "|---|---|---|---|---:|---|---|",
+            ]
+            for row in tasks:
+                objective = row["objective"].replace("|", "\\|").replace("\n", " ")
+                checkpoint = (row["checkpoint"] or "").replace("|", "\\|").replace("\n", " ")
+                task_lines.append(
+                    f"| {row['task_id']} | {row['owner_role_id']} | {row['current_employee_id']} | "
+                    f"{row['status']} | {row['version']} | {objective} | {checkpoint} |"
+                )
+            atomic_write_text(
+                self.state_root / "views" / "task-table.md",
+                "\n".join(task_lines) + "\n",
+            )
     @staticmethod
     def _assert_outbox_lease(
         connection: sqlite3.Connection,
         outbox_lease: dict[str, str] | None,
-    ) -> None:
+        *,
+        expected_action_type: str | None = None,
+        expected_aggregate_id: str | None = None,
+        expected_payload: dict[str, Any] | None = None,
+    ) -> sqlite3.Row | None:
         if outbox_lease is None:
-            return
+            return None
         action_id = outbox_lease.get("action_id")
         lease_token = outbox_lease.get("lease_token")
         if not action_id or not lease_token:
             raise WorkforceError("STALE_LEASE", "The outbox lease context is incomplete")
         row = connection.execute(
             """
-            SELECT 1 FROM outbox_actions
+            SELECT * FROM outbox_actions
             WHERE action_id = ? AND status = 'LEASED' AND lease_token = ?
               AND lease_until > ?
             """,
@@ -3925,6 +6831,35 @@ class Workforce:
             raise WorkforceError(
                 "STALE_LEASE", "The outbox lease is missing, expired, or replaced"
             )
+        payload: Any = None
+        if expected_payload is not None:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, json.JSONDecodeError):
+                payload = None
+        if (
+            (expected_action_type is not None and row["action_type"] != expected_action_type)
+            or (expected_aggregate_id is not None and row["aggregate_id"] != expected_aggregate_id)
+            or (
+                expected_payload is not None
+                and (
+                    not isinstance(payload, dict)
+                    or any(payload.get(key) != value for key, value in expected_payload.items())
+                )
+            )
+        ):
+            raise WorkforceError(
+                "OUTBOX_ACTION_MISMATCH",
+                "The lease does not belong to this lifecycle action",
+                details={
+                    "action_id": row["action_id"],
+                    "actual_action_type": row["action_type"],
+                    "actual_aggregate_id": row["aggregate_id"],
+                    "expected_action_type": expected_action_type,
+                    "expected_aggregate_id": expected_aggregate_id,
+                },
+            )
+        return row
 
     @classmethod
     def _assert_archive_outbox_lease(
@@ -3935,14 +6870,17 @@ class Workforce:
         employee_id: str,
         native_thread_id: str,
         archive_row: sqlite3.Row | None,
+        rotation_id: str | None = None,
     ) -> None:
         if outbox_lease is None:
             return
-        cls._assert_outbox_lease(connection, outbox_lease)
-        action = connection.execute(
-            "SELECT * FROM outbox_actions WHERE action_id = ?",
-            (outbox_lease["action_id"],),
-        ).fetchone()
+        action = cls._assert_outbox_lease(
+            connection,
+            outbox_lease,
+            expected_action_type="ARCHIVE_EMPLOYEE",
+            expected_aggregate_id=archive_row["archive_id"] if archive_row is not None else None,
+            expected_payload={"employee_id": employee_id, "thread_id": native_thread_id},
+        )
         try:
             payload = json.loads(action["payload_json"])
         except (TypeError, json.JSONDecodeError):
@@ -3978,6 +6916,7 @@ class Workforce:
             and rotation["rotation_id"] == payload["rotation_id"]
             and rotation["from_employee_id"] == employee_id
             and rotation["status"] in {"ARCHIVE_PENDING", "ARCHIVED"}
+            and (rotation_id is None or rotation["rotation_id"] == rotation_id)
             and session is not None
             and session["employee_id"] == employee_id
         )

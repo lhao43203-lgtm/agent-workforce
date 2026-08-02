@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -100,6 +101,19 @@ class FullRotationStressTests(unittest.TestCase):
                         trigger="auto",
                     )
                     self.assertTrue(trigger["rotation_triggered"])
+                    current_task = workforce.get_task(task["task_id"])
+                    workforce.update_task(
+                        session_id=current_session,
+                        task_id=task["task_id"],
+                        expected_version=current_task["version"],
+                        checkpoint="Continue from the durable task row",
+                        artifacts=current_task["artifacts"],
+                        verification=current_task["verification"],
+                    )
+                    workforce.request_rotation_continuation(
+                        session_id=current_session,
+                        rotation_id=trigger["rotation_id"],
+                    )
                     handoff = workforce.prepare_handoff(
                         session_id=current_session,
                         rotation_id=trigger["rotation_id"],
@@ -109,6 +123,16 @@ class FullRotationStressTests(unittest.TestCase):
                         rotation_id=trigger["rotation_id"],
                         session_id=successor_session,
                     )
+                    prepare_action = workforce.database.connection.execute(
+                        """
+                        SELECT payload_json FROM outbox_actions
+                        WHERE action_type = 'PREPARE_HANDOFF' AND aggregate_id = ?
+                        """,
+                        (trigger["rotation_id"],),
+                    ).fetchone()
+                    claim_token = json.loads(prepare_action["payload_json"])[
+                        "claim_token"
+                    ]
                     acceptance = {
                         key: handoff[key]
                         for key in (
@@ -123,10 +147,15 @@ class FullRotationStressTests(unittest.TestCase):
                     workforce.claim_handoff(
                         session_id=successor_session,
                         rotation_id=trigger["rotation_id"],
-                        claim_token=trigger["claim_token"],
+                        claim_token=claim_token,
+                        session_capability=candidate["session_capability"],
                         acceptance=acceptance,
                     )
-                    committed = workforce.commit_handoff(trigger["rotation_id"])
+                    committed = workforce.commit_handoff(
+                        trigger["rotation_id"],
+                        session_id=successor_session,
+                        session_capability=candidate["session_capability"],
+                    )
                     employee_ids.add(candidate["employee_id"])
                     self.assertEqual(committed["active_employee_id"], candidate["employee_id"])
                     self.assertEqual(committed["compaction_count"], 0)
@@ -180,9 +209,17 @@ class FullRotationStressTests(unittest.TestCase):
                 self.assertEqual(stats["draining"], 0)
                 self.assertEqual(stats["quiesced"], 0)
                 self.assertEqual(final_task["current_employee_id"], status["active_employee_id"])
-                self.assertEqual(final_task["version"], 1002)
+                self.assertEqual(final_task["version"], 2002)
                 self.assertEqual(workforce.count_task_rows(task["task_id"]), 1)
-                self.assertEqual(workforce.count_task_events(task["task_id"]), 1002)
+                self.assertEqual(workforce.count_task_events(task["task_id"]), 2002)
+                event_versions = [
+                    row[0]
+                    for row in workforce.database.connection.execute(
+                        "SELECT version FROM task_events WHERE task_id = ? ORDER BY version",
+                        (task["task_id"],),
+                    ).fetchall()
+                ]
+                self.assertEqual(event_versions, list(range(1, 2003)))
                 self.assertEqual(acked["status"], "ACKED")
                 self.assertEqual(workforce.count_consumptions(message["message_id"]), 1)
                 self.assertEqual(workforce.count_rotations(role["role_id"]), 1000)

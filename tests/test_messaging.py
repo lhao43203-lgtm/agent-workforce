@@ -57,6 +57,36 @@ class WorkforceMessagingTests(unittest.TestCase):
         self.assertEqual(duplicate["status"], "ACKED")
         self.assertEqual(self.workforce.count_consumptions(sent["message_id"]), 1)
 
+    def test_manual_ack_completes_a_permanently_failed_wake_action(self):
+        sent = self.workforce.send_message(
+            session_id="thread-sender",
+            recipient="recipient",
+            body="Recover this message manually",
+            idempotency_key="manual-ack-failed-wake",
+        )
+        action = self.workforce.lease_outbox(
+            worker_id="failed-wake-worker", limit=1, action_types=["WAKE_MESSAGE"]
+        )[0]
+        self.workforce.fail_outbox(
+            action["action_id"],
+            lease_token=action["lease_token"],
+            error={"code": "APP_SERVER_PROTOCOL_ERROR", "retryable": False},
+            permanent=True,
+        )
+        received = self.workforce.receive_messages(
+            session_id="thread-recipient", message_id=sent["message_id"]
+        )[0]
+
+        self.workforce.ack_message(
+            session_id="thread-recipient",
+            message_id=sent["message_id"],
+            attempt_token=received["attempt_token"],
+            handler="manual-recovery",
+            result={"handled": True},
+        )
+
+        self.assertEqual(self.workforce.outbox_status(action["action_id"])["status"], "DONE")
+
     def test_exact_receive_leases_only_the_requested_message(self):
         first = self.workforce.send_message(
             session_id="thread-sender",

@@ -5,10 +5,10 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 8
 
 
 SCHEMA = """
@@ -20,6 +20,32 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS project_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_ownership (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    project_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE', 'MOVING', 'EXPORTED', 'IMPORTING')),
+    device_id TEXT NOT NULL,
+    ownership_epoch INTEGER NOT NULL CHECK (ownership_epoch >= 1),
+    active_transfer_id TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS device_transfers (
+    transfer_id TEXT PRIMARY KEY,
+    source_device_id TEXT NOT NULL,
+    source_ownership_epoch INTEGER NOT NULL CHECK (source_ownership_epoch >= 1),
+    target_device_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('PREPARING', 'EXPORTED', 'IMPORTING', 'COMMITTED', 'FAILED')),
+    claim_token_hash TEXT NOT NULL,
+    claimed_manifest_hash TEXT,
+    requested_by_employee_id TEXT,
+    created_at TEXT NOT NULL,
+    exported_at TEXT,
+    claimed_at TEXT,
+    committed_at TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -76,6 +102,7 @@ CREATE TABLE IF NOT EXISTS employee_sessions (
     parent_session_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('STARTING', 'ACTIVE', 'CLOSED', 'FAILED')),
     claim_token_hash TEXT,
+    session_capability_hash TEXT,
     lease_until TEXT,
     compaction_baseline_json TEXT,
     created_at TEXT NOT NULL,
@@ -219,10 +246,21 @@ CREATE TABLE IF NOT EXISTS rotations (
     handbook_hash TEXT,
     handoff_version INTEGER,
     handoff_hash TEXT,
+    cause TEXT NOT NULL DEFAULT 'CONTEXT_COMPACTION'
+        CHECK (cause IN ('CONTEXT_COMPACTION', 'DEVICE_MOVE')),
+    transfer_id TEXT REFERENCES device_transfers(transfer_id) ON DELETE RESTRICT,
     error_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (role_id, successor_generation_no)
+);
+
+CREATE TABLE IF NOT EXISTS rotation_task_baselines (
+    rotation_id TEXT NOT NULL REFERENCES rotations(rotation_id) ON DELETE RESTRICT,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    task_version INTEGER NOT NULL CHECK (task_version >= 1),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (rotation_id, task_id)
 );
 
 CREATE TABLE IF NOT EXISTS handoffs (
@@ -317,6 +355,7 @@ class SchemaVersionError(RuntimeError):
 class Database:
     def __init__(self, path: Path):
         self.path = path
+        self.write_guard: Callable[[sqlite3.Connection], None] | None = None
         self.connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys = ON")
@@ -358,6 +397,30 @@ class Database:
             self.connection.execute(
                 "ALTER TABLE employee_sessions ADD COLUMN compaction_baseline_json TEXT"
             )
+        if "session_capability_hash" not in session_columns:
+            self.connection.execute(
+                "ALTER TABLE employee_sessions ADD COLUMN session_capability_hash TEXT"
+            )
+            # Schema v7 used claim_token_hash for both trusted successor
+            # enrollment and active-session authentication. Preserve active
+            # credentials while leaving in-flight successor capabilities empty
+            # so the next exact claim rotates them away from the handoff token.
+            self.connection.execute(
+                """
+                UPDATE employee_sessions
+                SET session_capability_hash = claim_token_hash
+                WHERE status = 'ACTIVE' AND claim_token_hash IS NOT NULL
+                """
+            )
+        rotation_columns = {
+            row[1] for row in self.connection.execute("PRAGMA table_info(rotations)")
+        }
+        if "cause" not in rotation_columns:
+            self.connection.execute(
+                "ALTER TABLE rotations ADD COLUMN cause TEXT NOT NULL DEFAULT 'CONTEXT_COMPACTION'"
+            )
+        if "transfer_id" not in rotation_columns:
+            self.connection.execute("ALTER TABLE rotations ADD COLUMN transfer_id TEXT")
         # Version 1 used an index predicate that also included temporary
         # subagents. Rebuild it deterministically so existing projects can
         # register temporary employees without weakening the one-root-holder
@@ -375,7 +438,7 @@ class Database:
         )
 
     @contextmanager
-    def immediate(self) -> Iterator[sqlite3.Connection]:
+    def immediate(self, *, bypass_guard: bool = False) -> Iterator[sqlite3.Connection]:
         delay = 0.01
         for attempt in range(6):
             try:
@@ -387,6 +450,8 @@ class Database:
                 time.sleep(delay)
                 delay *= 2
         try:
+            if self.write_guard is not None and not bypass_guard:
+                self.write_guard(self.connection)
             yield self.connection
         except Exception:
             self.connection.rollback()

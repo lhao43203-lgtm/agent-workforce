@@ -9,6 +9,18 @@ from typing import Any, Protocol
 from .service import Workforce, WorkforceError, new_id
 
 
+_POISONED_APP_SERVER_CODES = frozenset(
+    {
+        "APP_SERVER_CLOSED",
+        "APP_SERVER_INVALID_JSON",
+        "APP_SERVER_LINE_TOO_LARGE",
+        "APP_SERVER_PROTOCOL_ERROR",
+        "APP_SERVER_READ_FAILED",
+        "APP_SERVER_WRITE_FAILED",
+    }
+)
+
+
 class Platform(Protocol):
     def create_thread(self, *, cwd: str, title: str) -> str: ...
 
@@ -109,8 +121,13 @@ class Coordinator:
         heartbeat.start()
         try:
             self.workforce.reconcile()
-            errors.extend(self._sync_compactions())
-            while processed + failed < max_actions:
+            compaction_errors = self._sync_compactions()
+            errors.extend(compaction_errors)
+            platform_usable = not any(
+                error.get("code") in _POISONED_APP_SERVER_CODES
+                for error in compaction_errors
+            )
+            while platform_usable and processed + failed < max_actions:
                 self._raise_if_heartbeat_failed()
                 self.workforce.renew_coordinator_lease(
                     lease_name="project-worker",
@@ -255,13 +272,16 @@ class Coordinator:
                     initialize_baseline=True,
                 )
             except Exception as exc:
+                failure = self._error_payload(exc)
                 errors.append(
                     {
                         "phase": "compaction_sync",
                         "session_id": session["session_id"],
-                        **self._error_payload(exc),
+                        **failure,
                     }
                 )
+                if failure["code"] in _POISONED_APP_SERVER_CODES:
+                    break
         return errors
 
     @staticmethod
@@ -372,6 +392,11 @@ class Coordinator:
         if candidates:
             candidate = candidates[0]
             thread_id = candidate["session_id"]
+            session_capability = self.workforce.issue_provisioning_capability(
+                rotation_id=bundle["rotation_id"],
+                session_id=thread_id,
+                outbox_lease=outbox_lease,
+            )
         else:
             thread_id = platform.create_thread(
                 cwd=str(self.project_root),
@@ -386,6 +411,7 @@ class Coordinator:
                     session_id=thread_id,
                     outbox_lease=outbox_lease,
                 )
+                session_capability = candidate["session_capability"]
             except Exception:
                 try:
                     self.workforce.enqueue_orphan_candidate_archive(
@@ -403,6 +429,7 @@ class Coordinator:
             "rotation_id": bundle["rotation_id"],
             "role_id": bundle["role_id"],
             "claim_token": payload["claim_token"],
+            "session_capability": session_capability,
             "handoff_path": bundle["handoff"]["json_path"],
             "handoff_hash": bundle["handoff"]["content_hash"],
             "acceptance": bundle["acceptance"],
@@ -411,7 +438,9 @@ class Coordinator:
             "Use $manage-agent-workforce to claim this permanent role. This is a fresh root task: "
             "do not request or read the predecessor's archived conversation. Read only the Skill, "
             "the named handbook and sealed handoff. Verify every exact field below, run `handoff claim`, "
-            "then end this onboarding turn. Do not update tasks, receive messages, or perform role work "
+            "and pass only one stdin JSON object containing `claim_token`, `acceptance`, and "
+            "`session_capability`. Do not put the capability in an environment variable or file. "
+            "Then end this onboarding turn. Do not update tasks, receive messages, or perform role work "
             "until a later continuation turn confirms that the routing switch committed.\n"
             + json.dumps(onboarding, ensure_ascii=False, sort_keys=True)
         )

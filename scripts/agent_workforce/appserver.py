@@ -19,8 +19,11 @@ from typing import Any, BinaryIO, Callable, Mapping, MutableMapping, Sequence
 
 
 DEFAULT_REQUEST_TIMEOUT = 30.0
+DEFAULT_TURN_COMPLETION_TIMEOUT = 3_600.0
 DEFAULT_MAX_LINE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_NOTIFICATIONS = 1_000
 _CODEX_ENV_KEYS = ("AGENT_WORKFORCE_CODEX_CLI", "CODEX_CLI_PATH")
+_TURN_COMPLETION_TIMEOUT_ENV = "AGENT_WORKFORCE_TURN_COMPLETION_TIMEOUT_SECONDS"
 
 
 class AppServerError(RuntimeError):
@@ -200,12 +203,15 @@ class AppServerClient:
         cwd: str | os.PathLike[str] | None = None,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+        max_notifications: int = DEFAULT_MAX_NOTIFICATIONS,
         process_factory: Callable[..., Any] = subprocess.Popen,
     ) -> None:
         if request_timeout <= 0:
             raise ValueError("request_timeout must be positive")
         if max_line_bytes < 256:
             raise ValueError("max_line_bytes must be at least 256")
+        if max_notifications < 1:
+            raise ValueError("max_notifications must be positive")
         self.executable = Path(executable)
         self.cwd = Path(cwd) if cwd is not None else None
         self.request_timeout = request_timeout
@@ -219,7 +225,9 @@ class AppServerClient:
         self._notification_condition = threading.Condition(self._state_lock)
         self._pending: MutableMapping[int, _PendingCall] = {}
         self._next_id = 1
-        self._notifications: collections.deque[AppServerNotification] = collections.deque()
+        self._notifications: collections.deque[AppServerNotification] = collections.deque(
+            maxlen=max_notifications
+        )
         self._orphan_responses: collections.deque[Mapping[str, Any]] = collections.deque(maxlen=100)
         self._server_requests: collections.deque[Mapping[str, Any]] = collections.deque(maxlen=100)
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=100)
@@ -380,7 +388,7 @@ class AppServerClient:
         cwd: str | os.PathLike[str],
         approval_policy: str = "never",
         model: str | None = None,
-        sandbox: Any = "workspaceWrite",
+        sandbox: Any = "workspace-write",
         extra: Mapping[str, Any] | None = None,
         timeout: float | None = None,
     ) -> Any:
@@ -410,6 +418,24 @@ class AppServerClient:
             {"threadId": thread_id, "includeTurns": include_turns},
             timeout=timeout,
         )
+
+    def thread_list(
+        self,
+        *,
+        archived: bool,
+        cursor: str | None = None,
+        limit: int = 100,
+        use_state_db_only: bool = True,
+        timeout: float | None = None,
+    ) -> Any:
+        params: dict[str, Any] = {
+            "archived": archived,
+            "limit": limit,
+            "useStateDbOnly": use_state_db_only,
+        }
+        if cursor is not None:
+            params["cursor"] = cursor
+        return self.request("thread/list", params, timeout=timeout)
 
     def thread_archive(self, thread_id: str, *, timeout: float | None = None) -> Any:
         return self.request("thread/archive", {"threadId": thread_id}, timeout=timeout)
@@ -539,6 +565,8 @@ class AppServerClient:
                 params=message.get("params"),
                 raw=dict(message),
             )
+            if notification.method.casefold().endswith("delta"):
+                return
             with self._notification_condition:
                 self._notifications.append(notification)
                 self._notification_condition.notify_all()
@@ -639,14 +667,41 @@ class AppServerClient:
 class CodexAppServerPlatform:
     """Synchronous platform facade used by the durable coordinator."""
 
-    def __init__(self, client: AppServerClient):
+    def __init__(
+        self,
+        client: AppServerClient,
+        *,
+        turn_completion_timeout: float = DEFAULT_TURN_COMPLETION_TIMEOUT,
+    ):
+        if turn_completion_timeout <= 0:
+            raise ValueError("turn_completion_timeout must be positive")
         self.client = client
+        self.turn_completion_timeout = turn_completion_timeout
+        self.warnings: list[dict[str, Any]] = []
 
     @classmethod
-    def from_environment(cls) -> "CodexAppServerPlatform":
-        client = AppServerClient.discover()
+    def from_environment(
+        cls, *, environ: Mapping[str, str] | None = None
+    ) -> "CodexAppServerPlatform":
+        environment = os.environ if environ is None else environ
+        raw_timeout = environment.get(_TURN_COMPLETION_TIMEOUT_ENV)
+        try:
+            turn_completion_timeout = (
+                DEFAULT_TURN_COMPLETION_TIMEOUT if raw_timeout is None else float(raw_timeout)
+            )
+        except ValueError as exc:
+            raise AppServerError(
+                "INVALID_TURN_COMPLETION_TIMEOUT",
+                f"{_TURN_COMPLETION_TIMEOUT_ENV} must be a positive number.",
+            ) from exc
+        if turn_completion_timeout <= 0:
+            raise AppServerError(
+                "INVALID_TURN_COMPLETION_TIMEOUT",
+                f"{_TURN_COMPLETION_TIMEOUT_ENV} must be a positive number.",
+            )
+        client = AppServerClient.discover(environ=environment)
         client.start()
-        return cls(client)
+        return cls(client, turn_completion_timeout=turn_completion_timeout)
 
     @staticmethod
     def _mapping(value: Any, label: str) -> Mapping[str, Any]:
@@ -660,7 +715,18 @@ class CodexAppServerPlatform:
         thread_id = thread.get("id")
         if not isinstance(thread_id, str) or not thread_id:
             raise AppServerError("APP_SERVER_PROTOCOL_ERROR", "thread/start returned no thread id.")
-        self.client.request("thread/name/set", {"threadId": thread_id, "name": title})
+        try:
+            self.client.request("thread/name/set", {"threadId": thread_id, "name": title})
+        except Exception as exc:
+            # Naming is cosmetic. Once thread/start returned an ID, losing that ID
+            # would create an untracked orphan that the coordinator cannot archive.
+            self.warnings.append(
+                {
+                    "code": getattr(exc, "code", "THREAD_NAME_FAILED"),
+                    "message": str(exc),
+                    "thread_id": thread_id,
+                }
+            )
         return thread_id
 
     @staticmethod
@@ -685,7 +751,11 @@ class CodexAppServerPlatform:
             raise AppServerError("APP_SERVER_PROTOCOL_ERROR", "turn/start returned no turn id.")
         if turn.get("status") == "completed":
             return dict(turn)
-        notification = self.client.wait_turn_completed(turn_id=turn_id, thread_id=thread_id)
+        notification = self.client.wait_turn_completed(
+            turn_id=turn_id,
+            thread_id=thread_id,
+            timeout=self.turn_completion_timeout,
+        )
         params = self._mapping(notification.params, "turn/completed")
         completed = self._mapping(params.get("turn"), "turn/completed turn")
         status = completed.get("status")
@@ -713,6 +783,32 @@ class CodexAppServerPlatform:
         result = self.client.thread_archive(thread_id)
         return {"ok": True, "result": result}
 
+    def is_thread_archived(self, *, thread_id: str) -> bool:
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            response = self._mapping(
+                self.client.thread_list(archived=True, cursor=cursor),
+                "thread/list",
+            )
+            data = response.get("data")
+            if not isinstance(data, Sequence) or isinstance(data, (str, bytes, bytearray)):
+                raise AppServerError(
+                    "APP_SERVER_PROTOCOL_ERROR", "thread/list data must be an array."
+                )
+            for thread in data:
+                if isinstance(thread, Mapping) and thread.get("id") == thread_id:
+                    return True
+            next_cursor = response.get("nextCursor")
+            if next_cursor is None:
+                return False
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                raise AppServerError(
+                    "APP_SERVER_PROTOCOL_ERROR", "thread/list returned an invalid cursor."
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
     def close(self) -> None:
         self.client.close()
 
@@ -726,5 +822,6 @@ __all__ = [
     "AppServerRemoteError",
     "AppServerTimeout",
     "CodexAppServerPlatform",
+    "DEFAULT_TURN_COMPLETION_TIMEOUT",
     "discover_codex_executable",
 ]

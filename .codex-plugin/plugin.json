@@ -1,7 +1,7 @@
 {
   "name": "agent-workforce",
   "version": "0.1.0",
-  "description": "Durable local roles, employees, tasks, messages, handoffs, and successor continuity for Codex.",
+  "description": "Durable local roles, tasks, messaging, successor rotation, and fenced offline device moves for Codex.",
   "author": {
     "name": "Local developer"
   },
@@ -9,7 +9,7 @@
   "interface": {
     "displayName": "Agent Workforce",
     "shortDescription": "Manage durable agent roles, tasks, and handoffs.",
-    "longDescription": "Operates a project-local workforce registry with stable role identities, versioned task state, ID-routed reliable messaging, context-compaction retirement, sealed handoffs, fresh successor onboarding, and auditable history.",
+    "longDescription": "Operates a project-local workforce registry with stable role identities, session-capability fencing, versioned task state, ID-routed reliable messaging, context-compaction retirement, sealed handoffs, fresh successor onboarding, auditable history, and strict offline ownership transfer between devices.",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [

@@ -115,18 +115,30 @@ class WorkforceArchiveAndOutboxTests(unittest.TestCase):
                 source_item_id=f"archive-compact-{number}",
                 trigger="auto",
             )
+        self.workforce.request_rotation_continuation(
+            session_id="thread-sender", rotation_id=trigger["rotation_id"]
+        )
         handoff = self.workforce.prepare_handoff(
             session_id="thread-sender",
             rotation_id=trigger["rotation_id"],
         )
-        self.workforce.create_successor_candidate(
+        candidate = self.workforce.create_successor_candidate(
             rotation_id=trigger["rotation_id"],
             session_id="thread-sender-successor",
         )
+        spawn = self.workforce.database.connection.execute(
+            """
+            SELECT payload_json FROM outbox_actions
+            WHERE action_type = 'SPAWN_SUCCESSOR' AND aggregate_id = ?
+            """,
+            (trigger["rotation_id"],),
+        ).fetchone()
+        claim_token = json.loads(spawn["payload_json"])["claim_token"]
         self.workforce.claim_handoff(
             session_id="thread-sender-successor",
             rotation_id=trigger["rotation_id"],
-            claim_token=trigger["claim_token"],
+            claim_token=claim_token,
+            session_capability=candidate["session_capability"],
             acceptance={
                 field: handoff[field]
                 for field in (
@@ -139,7 +151,11 @@ class WorkforceArchiveAndOutboxTests(unittest.TestCase):
                 )
             },
         )
-        self.workforce.commit_handoff(trigger["rotation_id"])
+        self.workforce.commit_handoff(
+            trigger["rotation_id"],
+            session_id="thread-sender-successor",
+            session_capability=candidate["session_capability"],
+        )
         action = self.workforce.lease_outbox(
             worker_id="archive-worker", limit=1, action_types=["ARCHIVE_EMPLOYEE"]
         )[0]
@@ -464,6 +480,41 @@ class WorkforceArchiveAndOutboxTests(unittest.TestCase):
         self.assertEqual(
             self.workforce.archive_status(self.sender["employee_id"])["status"], "PARTIAL"
         )
+
+    def test_reconcile_retries_external_failed_actions_and_doctor_reports_degraded(self):
+        self.workforce.send_message(
+            session_id="thread-sender",
+            recipient="recipient",
+            body="Retry after credentials recover",
+            idempotency_key="retry-failed-app-server-action",
+        )
+        action = self.workforce.lease_outbox(
+            worker_id="failed-worker", limit=1, action_types=["WAKE_MESSAGE"]
+        )[0]
+        self.workforce.fail_outbox(
+            action["action_id"],
+            lease_token=action["lease_token"],
+            error={
+                "code": "APP_SERVER_REMOTE_ERROR",
+                "message": "authentication unavailable",
+                "retryable": False,
+            },
+            permanent=True,
+        )
+
+        degraded = self.workforce.doctor()
+        reconciled = self.workforce.reconcile()
+        recovered = self.workforce.doctor()
+        row = self.workforce.outbox_status(action["action_id"])
+
+        self.assertEqual(degraded["failed_outbox"], 1)
+        self.assertEqual(degraded["lifecycle_status"], "DEGRADED")
+        self.assertEqual(reconciled["retried_failed_outbox"], [action["action_id"]])
+        self.assertEqual(row["status"], "PENDING")
+        self.assertEqual(recovered["failed_outbox"], 0)
+        self.assertEqual(recovered["lifecycle_status"], "READY")
+        self.assertEqual(self.workforce.count_audit_events("FAILED_OUTBOX_RETRIED"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

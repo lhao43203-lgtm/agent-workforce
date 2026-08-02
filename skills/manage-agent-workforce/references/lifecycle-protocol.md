@@ -22,7 +22,19 @@ Fallback uses provisional evidence as the available durable count. When App Serv
 8. Only the continuation wake tells the ACTIVE successor to list tasks, receive messages, and resume work. The predecessor archive is never startup input.
 9. Export allowlisted visible history and then call native thread archive. Archive failure leaves the committed role intact and retries from `ARCHIVE_PENDING`; an oversized App Server record produces an explicitly PARTIAL portable archive and uses a fresh App Server client for native archive.
 
-In degraded mode, a valid one-time claim token and exact acceptance tuple may atomically enroll a fresh unbound root session as the candidate and claim it. Invalid files, token, state, or acceptance create no candidate. Manual commit remains a controlled recovery action and must be followed by `reconcile` and an ACTIVE role-status check before work continues.
+In degraded mode, claim never self-enrolls an unbound root session. A coordinator or another trusted lifecycle path must first bind the exact PROVISIONING task and deliver an independent session capability inside that task. Claim/commit receive that capability only through ephemeral stdin JSON; the Hook rejects `--input` files for these secrets. Claim also requires the handoff token and exact acceptance tuple. Without trusted pre-binding, the rotation remains pending. Manual commit remains a controlled recovery action and must be followed by `reconcile` and an ACTIVE role-status check before work continues.
+
+## Offline device move
+
+1. A fresh unbound source controller calls `device prepare`; a bound employee is rejected so no role archives its own active turn.
+2. In one fenced setup transaction, validate nonempty/ready roles, no active subagents or prior rotations/leases/machine actions, and durable checkpoints for every unfinished task. Change ownership `ACTIVE → MOVING` and create one `DEVICE_MOVE` rotation per role.
+3. Seal each handoff, read and allowlist each old root's visible history, seal its portable archive, and call native archive while still on the source installation. If an archive response is lost, confirm the ID through paginated `thread/list(archived=true)` before recording success. Any interruption leaves `MOVING` and is replayable from another unbound source controller.
+4. Freeze source successor actions, requeue unacknowledged deliveries, set automatic gate `UNVERIFIED`, CAS to `EXPORTED`, checkpoint/truncate WAL, and atomically write a manifest hashing the database and all managed files. Finalization is single-winner; completed replay is byte-preserving. `copy_ready=true` is the only copy authorization.
+5. Close all project processes before copying. The target rejects copied SQLite WAL/SHM sidecars and checks sealed bytes before SQLite can recover untrusted state. Use the exact export schema version, verify the full manifest and one-time token before the first write, then CAS ownership to `IMPORTING`, bind the target installation, increment ownership epoch once, close old sessions, clear machine leases, and keep normal work fenced.
+6. One fresh target root task runs the exact `device claim <role_id>` for each role. Claim/commit preserves `role_id`, creates a unique successor `employee_id`, advances routing epoch, reassigns tasks, and uses the source-sealed archive without calling any old source thread ID.
+7. Each successful claim returns the verified handbook/handoff paths and hashes plus its session capability. Only after every transfer rotation is `ARCHIVED` does ownership become `ACTIVE`; each successor then reads those onboarding files before work. The target auto gate stays `UNVERIFIED` until `doctor` passes. The old source remains `PROJECT_MOVED`.
+
+This is at-most-one-writable-copy operational discipline, not real-time replication. A stale copy made before source sealing has no remote fence.
 
 ## Reliable role messaging
 
@@ -40,6 +52,7 @@ The protocol is at least once. Keep arbitrary external effects in a transactiona
 - Uninitialized projects have no Hook side effects.
 - `SessionStart` and `UserPromptSubmit` reconcile state, launch the worker only when the auto gate is READY, and inject pending actions when degraded.
 - `PostCompact` records fast provisional evidence. `SessionStart(source=compact)` reconciles but never increments independently.
+- The first full App Server sync stores a session baseline and ignores stable compaction IDs from before role registration. If provisional Hook rows already exist, only the newest matching stable IDs are associated; later unseen IDs count normally.
 - `Stop` permits one checkpoint continuation and releases its durable gate on the continued Stop.
 - `PreToolUse` is defense in depth. SQLite epoch/version/token/lease fencing remains authoritative.
 - `PreToolUse Agent` requires exactly one canonical `task_id`; `SubagentStart/Stop` record temporary runs and prevent their compactions from counting.
@@ -55,7 +68,7 @@ After each action, distinguish:
 - runnable work: PENDING and `available_at <= now`;
 - delayed work: PENDING with future `available_at`;
 - leased work: owned until heartbeat/expiry;
-- failed work: permanent error requiring investigation.
+- failed work: a classified external recovery may be auditably requeued by `reconcile`; protocol, integrity, and other permanent errors remain FAILED for investigation.
 
 Transient failures receive a five-second durable backoff. The short-lived launcher drains runnable actions, waits/retries bounded delays up to 60 seconds, may schedule another hidden short process, and exits. Long-dated Stop gates wait for a lifecycle Hook/reconcile release. It is not a Windows service.
 
@@ -75,9 +88,9 @@ Run `doctor` to distinguish `pending_outbox`, `runnable_outbox`, `next_outbox_at
 Automatic mode requires executable access, App Server initialize/authentication, a running app, `auto_gate=READY`, and trusted Hooks. If any layer is unavailable:
 
 1. Preserve pending actions and run `doctor` plus `reconcile`.
-2. Use available desktop task tools to wake existing tasks or create a fresh independent successor task.
-3. Use the sealed capability-bound claim flow, then controlled commit and reconciliation.
-4. Do not report wake, successor creation, continuation, portable archive, or native archive as successful without durable evidence.
-5. Tell the user which platform capability must return if the saga remains pending.
+2. Treat `data.fallback_onboarding` from the retiring task as non-secret diagnostic metadata; it does not authorize task creation or claim.
+3. If a trusted lifecycle path already pre-bound the successor, use only the handoff token and independent session capability delivered inside that exact task, then perform the controlled claim/commit flow.
+4. Otherwise leave the successor action pending. Do not accept a caller-selected task ID or report wake, creation, continuation, portable archive, or native archive as successful without durable evidence.
+5. Tell the user which trusted App Server/Hook capability must return if the saga remains pending.
 
 Automatic wake-up and rotation cannot run while the application or machine is off. "Unlimited rotation" means no application-level generation limit, not unlimited storage, concurrency, or platform availability.

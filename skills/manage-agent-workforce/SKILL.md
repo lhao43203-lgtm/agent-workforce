@@ -1,6 +1,6 @@
 ---
 name: manage-agent-workforce
-description: Manage a project-local workforce of persistent functional roles, per-generation employees, versioned tasks, role-ID-routed durable messages, context-compaction retirement, sealed handoffs, fresh successor onboarding, and audited history. Use when Codex needs to initialize or diagnose an Agent Workforce project, register or inspect a role, create or checkpoint a task, delegate through a temporary subagent, send or consume a durable message, rotate a role after compaction, claim or recover a handoff, reconcile interrupted lifecycle work, or inspect historical archives for an explicit audit.
+description: Manage a project-local workforce of persistent functional roles, per-generation employees, versioned tasks, role-ID-routed durable messages, context-compaction retirement, sealed handoffs, fresh successor onboarding, audited history, and fenced offline transfer to another device. Use when Codex needs to initialize or diagnose an Agent Workforce project, register or inspect a role, create or checkpoint a task, delegate through a temporary subagent, send or consume a durable message, rotate a role after compaction, claim or recover a handoff, move a sealed project between devices, reconcile interrupted lifecycle work, or inspect historical archives for an explicit audit.
 ---
 
 # Manage Agent Workforce
@@ -15,7 +15,7 @@ Treat the directory three levels above this `SKILL.md` as `<plugin-root>`. Invok
 python <plugin-root>/scripts/workforce.py --project-root <project-root> <command>
 ```
 
-The host supplies `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. Never accept, request, or synthesize a sender/session ID as a CLI argument.
+The host supplies `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. Never accept, request, or synthesize a sender/session ID as a CLI argument. Registration, trusted successor onboarding, or device claim provides a random `session_capability`; keep it only in that root task. Normal employee mutations use `AGENT_WORKFORCE_SESSION_CAPABILITY`; handoff claim/commit put it only in ephemeral stdin JSON and never `--input`. A task ID or handoff token without the matching capability is not authority.
 
 Read [CLI protocol](references/cli-protocol.md) before constructing commands. Read [lifecycle protocol](references/lifecycle-protocol.md) for rotation, reliable wake-up, Hook recovery, or degraded operation. Read [architecture and invariants](references/architecture.md) for audits, security decisions, or implementation changes.
 
@@ -32,7 +32,7 @@ Read [CLI protocol](references/cli-protocol.md) before constructing commands. Re
 
 1. Run `doctor`. If state is absent, run `init` once; use `auto` unless the user explicitly requests `fallback`.
 2. Run `doctor` again after `init(auto)`. Automatic coordination remains gated at `UNVERIFIED` until the live App Server probe sets it to `READY`.
-3. If the fresh root task is unbound, register a new permanent role or claim the supplied sealed handoff.
+3. If the fresh root task is unbound, register a new permanent role. Claim a supplied sealed handoff only when the coordinator or another trusted lifecycle path already pre-bound this exact task and supplied its independent `session_capability`. Never put that capability in tasks, messages, handoffs, or archives.
 4. Read role status, list unfinished tasks for the role, and receive queued messages.
 5. Continue from task checkpoints, artifacts, and verification state. Do not reconstruct current work from chat history.
 6. Persist material progress with the exact task version and a stable `command_id` before reporting it.
@@ -68,7 +68,7 @@ Do not let a temporary subagent invoke the workforce CLI. Official Hook payloads
 - Keep generations 1 through 30 active. At the 31st unique event, allow the CAS transition to `DRAINING` and one durable rotation job.
 - Use the single Stop continuation to update every unfinished task and call `handoff prepare` with structured `decisions`, `assumptions`, `blockers`, `risks`, and `next_actions`. The persistent outbox gate prevents freezing before this continuation is released, even if the Hook or worker restarts.
 - Verify the sealed handoff's JSON/Markdown and six acceptance fields: handoff version/hash, handbook version/hash, work revision, and task-set hash.
-- Keep onboarding claim-only. The fresh candidate reads the Skill, handbook, and sealed handoff; runs `handoff claim`; then ends the turn without task mutation or inbox receive.
+- Keep onboarding claim-only. The fresh candidate reads the Skill, handbook, and sealed handoff; runs `handoff claim` with one stdin JSON object containing the handoff token, exact acceptance, and its independent session capability; then ends the turn without task mutation or inbox receive. Never write this body to an input file.
 - Let the coordinator commit the first valid claimant atomically. Only after commit may the durable continuation wake the ACTIVE successor to list tasks, receive messages, and continue work.
 - Reuse a still-valid provisioning candidate after a retry. Mark a candidate that finishes without claiming as failed and archive it durably. Commit fences and archives every losing candidate.
 - Never read the predecessor archive during onboarding.
@@ -78,17 +78,32 @@ Do not let a temporary subagent invoke the workforce CLI. Official Hook payloads
 If App Server, authentication, executable access, or trusted Hooks are unavailable:
 
 1. Run `doctor` and `reconcile`; leave outbox actions pending when an external operation is unproven.
-2. Follow Hook-injected actions with available desktop task tools. Create a fresh independent root task, never a fork.
-3. In that unbound fresh task, run `handoff claim` with the one-time claim token and exact six-field acceptance tuple. The valid capability atomically registers the session as a provisioning candidate and claims the handoff; a mismatch creates no employee.
-4. Run `handoff commit <rotation_id>` from the controlled recovery flow, then `reconcile`. Continue role work only after role status shows the new employee ACTIVE.
-5. Report the unavailable external capability if archive, wake, or successor continuation remains pending.
+2. The retiring task may run `handoff prepare`; `data.fallback_onboarding` is non-secret audit metadata and explicitly says trusted pre-binding is required. It contains no claim token and cannot enroll a task.
+3. If a trusted App Server/Hook path already created and pre-bound the fresh independent successor, use only the claim token and independent `session_capability` delivered inside that successor task. Pass them through ephemeral stdin JSON to `handoff claim`/`handoff commit`, then run `reconcile`.
+4. If no trusted path can pre-bind the successor, do not create a caller-selected candidate or copy credentials from the retiring task. Keep the durable rotation pending and report which platform capability must return.
+5. Continue role work only after role status shows the new employee ACTIVE. Never read the predecessor archive during recovery onboarding.
 
 Automatic progress is best-effort while the machine and Codex are running and Hooks are trusted. SQLite fencing and durable recovery are authoritative in both modes.
+
+## Move to another device
+
+Treat device movement as an offline ownership transfer, never as file synchronization.
+
+1. On the source, ensure every unfinished task has a current durable checkpoint. Finish all temporary subagents, existing rotations, active leases, and machine-bound outbox work.
+2. Create a fresh independent migration-controller task and do not register it as an employee. From that unbound task, run `device prepare`. App Server read/archive access is mandatory because the command must seal every source role's visible history before it can return `copy_ready=true`.
+3. If preparation is interrupted, use another unbound source controller task to run the exact command again. It resumes sealed/native archives from durable state. Never copy until the returned result says `copy_ready=true`.
+4. Review `portability_warnings`. Absolute paths embedded in task checkpoints, artifacts, and verification are reported but never rewritten. Convert project artifacts to project-relative paths and separately migrate external files.
+5. Preserve the returned `transfer_id`, one-time `transfer_token`, and `manifest_hash` as migration capabilities. The source recovery copy of the token is device-private and outside the project; a configured device-state path inside the project or through a reparse point is rejected. Close all project processes, confirm no SQLite WAL/SHM sidecar is copied, and copy the entire project directory, including `.agent-workforce/`, only from the sealed source.
+6. On the target, make Python 3.11+ available as `python`, copy/fetch this self-contained plugin revision, run its publisher, install the exact plugin/schema version used for export, and trust Hooks; upgrade only after import becomes ACTIVE. Create one fresh independent root task for each remaining role. In each task, run `device claim <canonical-role_id>` with exactly those three capability fields. Never use a fork or an old employee task.
+7. An interrupted claim must be retried only by the same claimant task and exact role. The project remains `IMPORTING` until every role commits; normal work starts only after the final claim reports `project_state=ACTIVE`.
+8. Run `doctor` on the target. Its automatic gate is deliberately `UNVERIFIED` after import and must pass on the new installation before automatic coordination resumes.
+
+The source is permanently fenced as `PROJECT_MOVED`. A copied project may use a different drive/path because managed state stores canonical project-relative paths. A pre-prepare copy cannot be remotely fenced, so never keep or use two writable copies.
 
 ## Inspect health and history
 
 - Treat failed database integrity or custom invariants as fatal.
-- Use `runnable_outbox` to distinguish work executable now from delayed `pending_outbox`; inspect `next_outbox_at` before declaring a worker stuck. Any `failed_outbox` makes lifecycle status `DEGRADED` and requires investigation.
+- Use `runnable_outbox` to distinguish work executable now from delayed `pending_outbox`; inspect `next_outbox_at` before declaring a worker stuck. Any `failed_outbox` makes lifecycle status `DEGRADED`. `reconcile` auditably requeues only explicitly recoverable App Server/authentication classes; protocol, corruption, and other permanent failures remain FAILED for investigation.
 - Run `reconcile` after an interrupted lifecycle step. The worker renews project and active-action leases by heartbeat and retries transient failures with bounded durable backoff.
 - Verify an archive before reading it. Use `history show` only with an explicit audit reason; access is recorded.
 - Treat archives as read-only history, never startup context. They exclude hidden reasoning, encrypted fields, raw tool arguments/results, raw commands/output, working directories, and search queries.

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
+import shlex
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +17,13 @@ from .service import Workforce, WorkforceError
 WorkerLauncher = Callable[[Path], bool]
 _CANONICAL_TASK_ID = re.compile(r"^task_[0-9a-f]{32}$")
 _CANONICAL_TASK_REF = re.compile(r"(?<![0-9a-f])task_[0-9a-f]{32}(?![0-9a-f])")
+_CANONICAL_ROTATION_ID = re.compile(r"^rot_[0-9a-f]{32}$")
+_CANONICAL_ROLE_ID = re.compile(r"^role_[0-9a-f]{32}$")
+_JS_CMD_LITERAL = re.compile(
+    r"(?:[\"']?cmd[\"']?)\s*:\s*(?P<quote>[\"'])(?P<body>(?:\\.|(?!\1).)*)\1",
+    re.DOTALL,
+)
+_BUNDLED_WORKFORCE_SCRIPT = Path(__file__).resolve().parents[1] / "workforce.py"
 
 
 def find_project_root(start: str | Path) -> Path | None:
@@ -113,6 +123,38 @@ def _rotation(workforce: Workforce, binding: dict[str, Any]) -> dict[str, Any] |
     return dict(row) if row is not None else None
 
 
+def _provisioning_rotation(
+    workforce: Workforce, binding: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if not binding or not (
+        binding["kind"] == "ROOT"
+        and binding["employee_status"] == "PROVISIONING"
+        and binding["session_status"] == "STARTING"
+        and binding["role_status"] == "ROTATING"
+    ):
+        return None
+    row = workforce.database.connection.execute(
+        """
+        SELECT rotation.rotation_id, rotation.status, rotation.successor_employee_id
+        FROM rotations AS rotation
+        JOIN employees AS employee
+          ON employee.role_id = rotation.role_id
+         AND employee.generation_no = rotation.successor_generation_no
+        JOIN employee_sessions AS session
+          ON session.employee_id = employee.employee_id
+        WHERE employee.employee_id = ? AND session.session_id = ?
+          AND employee.routing_epoch = rotation.expected_routing_epoch + 1
+          AND employee.status = 'PROVISIONING' AND employee.kind = 'ROOT'
+          AND session.status = 'STARTING'
+          AND session.claim_token_hash = rotation.claim_token_hash
+          AND rotation.status IN ('HANDOFF_READY', 'SUCCESSOR_STARTED', 'ACKED')
+        ORDER BY rotation.created_at DESC LIMIT 1
+        """,
+        (binding["employee_id"], binding["session_id"]),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def _is_current_root(binding: dict[str, Any] | None) -> bool:
     return bool(
         binding
@@ -158,6 +200,26 @@ def _context(
             "- This is a temporary subagent. Work only through the parent task gateway; "
             "do not inherit the permanent role or count context compactions."
         )
+        return "\n".join(lines)
+
+    provisioning_rotation = _provisioning_rotation(workforce, binding)
+    if provisioning_rotation is not None:
+        if (
+            degraded
+            and provisioning_rotation["status"] == "ACKED"
+            and provisioning_rotation["successor_employee_id"] == binding["employee_id"]
+        ):
+            lines.append(
+                f"- Commit-only fallback recovery for rotation {provisioning_rotation['rotation_id']}. "
+                f"Run only `handoff commit {provisioning_rotation['rotation_id']}`, then reconcile "
+                "and check role status. Do no task, message, file, or role work before commit."
+            )
+        else:
+            lines.append(
+                f"- Claim-only onboarding for rotation {provisioning_rotation['rotation_id']}. "
+                "Read the sealed handoff, run only its exact `handoff claim` command, and do no "
+                "task, message, file, or role work until the routing switch commits."
+            )
         return "\n".join(lines)
 
     pending_count = workforce.database.connection.execute(
@@ -215,6 +277,534 @@ def _kick(mode: str, root: Path, launcher: WorkerLauncher) -> bool:
         return False
 
 
+def _unquote_shell_token(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        return token[1:-1]
+    return token
+
+
+def _input_path_token(token: str) -> str | None:
+    """Return a literal path token with no shell expansion syntax."""
+
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        value = token[1:-1]
+    elif "'" in token or '"' in token:
+        return None
+    else:
+        value = token
+    if not value or any(
+        not (character.isalnum() or character in " ._-/\\:")
+        for character in value
+    ):
+        return None
+    return value
+
+
+def _path_has_reparse_component(path: Path, *, project_root: Path) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    current = path
+    while True:
+        try:
+            details = os.lstat(current)
+        except OSError:
+            return True
+        if stat.S_ISLNK(details.st_mode) or (
+            getattr(details, "st_file_attributes", 0) & reparse_flag
+        ):
+            return True
+        if current == project_root:
+            return False
+        parent = current.parent
+        if parent == current:
+            return True
+        current = parent
+
+
+def _safe_project_input_path(token: str, *, project_root: Path) -> bool:
+    value = _input_path_token(token)
+    if value is None:
+        return False
+    try:
+        supplied = Path(value)
+        if not supplied.is_absolute() or ".." in supplied.parts:
+            return False
+        canonical_root = project_root.resolve(strict=True)
+        canonical_input = supplied.resolve(strict=True)
+        if supplied != canonical_input or not canonical_input.is_file():
+            return False
+        canonical_input.relative_to(canonical_root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return not _path_has_reparse_component(
+        canonical_input,
+        project_root=canonical_root,
+    )
+
+
+def _shell_tokens(command: str) -> list[str] | None:
+    if (
+        not command
+        or len(command) > 100_000
+        or "\x00" in command
+        or "\r" in command
+        or "\n" in command
+        or "`" in command
+    ):
+        return None
+    try:
+        lexer = shlex.shlex(
+            command,
+            posix=False,
+            punctuation_chars="|&;<>()",
+        )
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _json_stdin_prefix(tokens: list[str]) -> bool:
+    if len(tokens) != 2 or tokens[0].casefold() not in {"echo", "write-output"}:
+        return False
+    literal = tokens[1]
+    # PowerShell expands $(), ${name}, and $name inside double quotes before
+    # invoking the workforce CLI. Only its single-quoted literal form is safe.
+    if len(literal) < 2 or literal[0] != "'" or literal[-1] != "'":
+        return False
+    try:
+        raw_body = literal[1:-1]
+        # cmd.exe ignores PowerShell single-quote semantics. Reject its
+        # expansion, escape, control, redirection, and grouping characters so
+        # the same accepted command cannot be reinterpreted by another shell.
+        if any(character in raw_body for character in "%!^&|<>()"):
+            return False
+        body = raw_body.replace("''", "'")
+        return isinstance(body, str) and isinstance(json.loads(body), dict)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _parse_workforce_shell_command(
+    command: str,
+    *,
+    project_root: Path,
+) -> tuple[bool, list[str], bool] | None:
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return None
+    punctuation = {"|", "&", ";", "<", ">", "(", ")"}
+    if any(token != "|" and set(token) <= punctuation for token in tokens):
+        return None
+    if tokens.count("|") > 1:
+        return None
+    if "|" in tokens:
+        pipe_at = tokens.index("|")
+        prefix = tokens[:pipe_at]
+        tail = tokens[pipe_at + 1 :]
+        if not _json_stdin_prefix(prefix):
+            return None
+    else:
+        prefix = []
+        tail = tokens
+
+    raw_tail = tail
+    tail = [_unquote_shell_token(token) for token in raw_tail]
+    if not tail:
+        return None
+    try:
+        executable_value = _input_path_token(raw_tail[0])
+        if executable_value is None or executable_value != tail[0]:
+            return None
+        executable_path = Path(executable_value)
+        if not executable_path.is_absolute():
+            return None
+        if executable_path.resolve(strict=False) != Path(sys.executable).resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    cursor = 1
+    if tail[cursor : cursor + 2] == ["-X", "utf8"]:
+        cursor += 2
+    if cursor >= len(tail):
+        return None
+    script_token = _input_path_token(raw_tail[cursor])
+    if script_token is None or script_token != tail[cursor]:
+        return None
+    try:
+        script_path = Path(script_token)
+        if not script_path.is_absolute():
+            return None
+        if script_path.resolve(strict=False) != _BUNDLED_WORKFORCE_SCRIPT.resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    cursor += 1
+    if tail[cursor : cursor + 1] != ["--project-root"]:
+        return None
+    if cursor + 1 >= len(tail) or not tail[cursor + 1]:
+        return None
+    try:
+        supplied_root_value = _input_path_token(raw_tail[cursor + 1])
+        if supplied_root_value is None or supplied_root_value != tail[cursor + 1]:
+            return None
+        supplied_root = Path(supplied_root_value)
+        if not supplied_root.is_absolute():
+            return None
+        if supplied_root.resolve(strict=False) != project_root.resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    cursor += 2
+    remaining = tail[cursor:]
+    input_path = False
+    if len(remaining) >= 2 and remaining[-2] == "--input":
+        raw_input_token = raw_tail[-1]
+        if not _safe_project_input_path(raw_input_token, project_root=project_root):
+            return None
+        input_path = True
+        remaining = remaining[:-2]
+    return bool(prefix), remaining, input_path
+
+
+def _safe_draining_shell_command(
+    command: str, *, role_id: str, project_root: Path
+) -> bool:
+    """Accept one fenced workforce checkpoint/prepare command and nothing else."""
+
+    parsed = _parse_workforce_shell_command(command, project_root=project_root)
+    if parsed is None:
+        return False
+    has_stdin, remaining, input_path = parsed
+    if remaining[:2] == ["task", "update"]:
+        allowed = len(remaining) == 3 and bool(_CANONICAL_TASK_ID.fullmatch(remaining[2]))
+        return allowed and ((has_stdin and not input_path) or (not has_stdin and input_path))
+    if remaining[:2] == ["handoff", "prepare"]:
+        allowed = len(remaining) == 3 and bool(
+            _CANONICAL_ROTATION_ID.fullmatch(remaining[2])
+        )
+        return allowed and not (has_stdin and input_path)
+    if remaining[:2] == ["task", "list"]:
+        base = ["task", "list", "--role", role_id, "--limit", "1000"]
+        paged = (
+            len(remaining) == len(base) + 2
+            and remaining[: len(base)] == base
+            and remaining[len(base)] == "--after"
+            and _CANONICAL_TASK_ID.fullmatch(remaining[-1]) is not None
+        )
+        return (
+            not has_stdin
+            and not input_path
+            and (remaining == base or paged)
+            and _CANONICAL_ROLE_ID.fullmatch(role_id) is not None
+        )
+    if remaining[:2] == ["role", "status"]:
+        return (
+            not has_stdin
+            and not input_path
+            and remaining == ["role", "status", role_id]
+            and _CANONICAL_ROLE_ID.fullmatch(role_id) is not None
+        )
+    return False
+
+
+def _safe_provisioning_claim_shell_command(
+    command: str, *, rotation_id: str, project_root: Path
+) -> bool:
+    parsed = _parse_workforce_shell_command(command, project_root=project_root)
+    if parsed is None:
+        return False
+    has_stdin, remaining, input_path = parsed
+    return (
+        remaining == ["handoff", "claim", rotation_id]
+        and _CANONICAL_ROTATION_ID.fullmatch(rotation_id) is not None
+        and has_stdin
+        and not input_path
+    )
+
+
+def _safe_provisioning_commit_shell_command(
+    command: str, *, rotation_id: str, project_root: Path
+) -> bool:
+    parsed = _parse_workforce_shell_command(command, project_root=project_root)
+    if parsed is None:
+        return False
+    has_stdin, remaining, input_path = parsed
+    return (
+        remaining == ["handoff", "commit", rotation_id]
+        and _CANONICAL_ROTATION_ID.fullmatch(rotation_id) is not None
+        and has_stdin
+        and not input_path
+    )
+
+
+def _single_exec_argument(source: str) -> tuple[str, int, int] | None:
+    match = re.search(r"\btools\.exec_command\s*\(", source)
+    if match is None or "`" in source:
+        return None
+    start = match.end()
+    depth = 1
+    quote: str | None = None
+    escaped = False
+    for index in range(start, len(source)):
+        character = source[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = None
+            continue
+        if character in {"'", '"'}:
+            quote = character
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return source[start:index], match.start(), index + 1
+    return None
+
+
+def _fenced_workforce_action_allowed(
+    payload: dict[str, Any], *, command_allowed: Callable[[str], bool]
+) -> bool:
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+        if set(tool_input) != {"command"}:
+            return False
+        return command_allowed(tool_input["command"])
+    source = tool_input.get("code") if isinstance(tool_input, dict) else tool_input
+    if not isinstance(source, str):
+        return False
+    tool_calls = re.findall(r"\btools\.([A-Za-z_]\w*)\s*\(", source)
+    if not tool_calls:
+        return command_allowed(source)
+    if tool_calls != ["exec_command"]:
+        return False
+    extracted = _single_exec_argument(source)
+    if extracted is None:
+        return False
+    argument, call_start, call_end = extracted
+    prefix = source[:call_start]
+    suffix = source[call_end:]
+    assigned = re.fullmatch(
+        r"\s*const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*await\s*",
+        prefix,
+    )
+    if assigned is not None:
+        variable = re.escape(assigned.group(1))
+        if re.fullmatch(
+            rf"\s*;\s*text\(\s*{variable}(?:\.output)?\s*\)\s*;?\s*",
+            suffix,
+        ) is None:
+            return False
+    elif re.fullmatch(r"\s*await\s*", prefix) is not None:
+        if re.fullmatch(r"\s*;?\s*", suffix) is None:
+            return False
+    else:
+        return False
+    if not argument.lstrip().startswith("{") or not argument.rstrip().endswith("}"):
+        return False
+    matches = list(_JS_CMD_LITERAL.finditer(argument))
+    if len(matches) != 1:
+        return False
+    # The argument object contains exactly one direct cmd property and nothing else.
+    if not re.fullmatch(r"\s*\{\s*", argument[: matches[0].start()]):
+        return False
+    if re.fullmatch(r"\s*\}\s*", argument[matches[0].end() :]) is None:
+        return False
+    literal = matches[0].group("quote") + matches[0].group("body") + matches[0].group("quote")
+    try:
+        command = ast.literal_eval(literal)
+    except (SyntaxError, ValueError):
+        return False
+    return isinstance(command, str) and command_allowed(command)
+
+
+def _draining_workforce_action_allowed(
+    payload: dict[str, Any], *, role_id: str, project_root: Path
+) -> bool:
+    return _fenced_workforce_action_allowed(
+        payload,
+        command_allowed=lambda command: _safe_draining_shell_command(
+            command, role_id=role_id, project_root=project_root
+        ),
+    )
+
+
+def _provisioning_claim_allowed(
+    payload: dict[str, Any], *, rotation_id: str, project_root: Path
+) -> bool:
+    return _fenced_workforce_action_allowed(
+        payload,
+        command_allowed=lambda command: _safe_provisioning_claim_shell_command(
+            command, rotation_id=rotation_id, project_root=project_root
+        ),
+    )
+
+
+def _provisioning_commit_allowed(
+    payload: dict[str, Any], *, rotation_id: str, project_root: Path
+) -> bool:
+    return _fenced_workforce_action_allowed(
+        payload,
+        command_allowed=lambda command: _safe_provisioning_commit_shell_command(
+            command, rotation_id=rotation_id, project_root=project_root
+        ),
+    )
+
+
+def _device_claim_allowed(
+    payload: dict[str, Any], *, project_root: Path, role_id: str | None = None
+) -> bool:
+    def command_allowed(command: str) -> bool:
+        parsed = _parse_workforce_shell_command(command, project_root=project_root)
+        if parsed is None:
+            return False
+        has_stdin, remaining, input_path = parsed
+        return (
+            len(remaining) == 3
+            and remaining[:2] == ["device", "claim"]
+            and _CANONICAL_ROLE_ID.fullmatch(remaining[2]) is not None
+            and (role_id is None or remaining[2] == role_id)
+            and ((has_stdin and not input_path) or (not has_stdin and input_path))
+        )
+
+    return _fenced_workforce_action_allowed(payload, command_allowed=command_allowed)
+
+
+def _device_claim_resume_role(
+    workforce: Workforce,
+    binding: dict[str, Any] | None,
+    ownership: dict[str, Any],
+) -> str | None:
+    if not binding or not (
+        binding["kind"] == "ROOT"
+        and ownership["state"] == "IMPORTING"
+        and ownership["device_matches"]
+        and ownership["active_transfer_id"]
+    ):
+        return None
+    row = workforce.database.connection.execute(
+        """
+        SELECT role_id, status FROM rotations
+        WHERE transfer_id = ? AND cause = 'DEVICE_MOVE' AND status = 'ACKED'
+          AND successor_employee_id = ? AND role_id = ?
+          AND successor_generation_no = (
+              SELECT generation_no FROM employees WHERE employee_id = ?
+          )
+        """,
+        (
+            ownership["active_transfer_id"],
+            binding["employee_id"],
+            binding["role_id"],
+            binding["employee_id"],
+        ),
+    ).fetchone()
+    if row is not None and (
+        binding["employee_status"] == "PROVISIONING"
+        and binding["session_status"] == "STARTING"
+        and binding["role_status"] == "ROTATING"
+    ):
+        return row["role_id"]
+    row = workforce.database.connection.execute(
+        """
+        SELECT role_id FROM rotations
+        WHERE transfer_id = ? AND cause = 'DEVICE_MOVE' AND status = 'ARCHIVED'
+          AND successor_employee_id = ? AND role_id = ?
+        """,
+        (
+            ownership["active_transfer_id"],
+            binding["employee_id"],
+            binding["role_id"],
+        ),
+    ).fetchone()
+    if row is not None and (
+        binding["employee_status"] == "ACTIVE"
+        and binding["session_status"] == "ACTIVE"
+        and binding["role_status"] == "ACTIVE"
+        and binding["active_employee_id"] == binding["employee_id"]
+        and binding["role_epoch"] == binding["employee_epoch"]
+    ):
+        return row["role_id"]
+    return None
+
+
+def _device_prepare_allowed(payload: dict[str, Any], *, project_root: Path) -> bool:
+    def command_allowed(command: str) -> bool:
+        parsed = _parse_workforce_shell_command(command, project_root=project_root)
+        return parsed == (False, ["device", "prepare"], False)
+
+    return _fenced_workforce_action_allowed(payload, command_allowed=command_allowed)
+
+
+def _ownership_pretool(
+    workforce: Workforce,
+    payload: dict[str, Any],
+    binding: dict[str, Any] | None,
+    ownership: dict[str, Any],
+) -> dict[str, Any]:
+    target_claim = (
+        (ownership["state"] == "EXPORTED" and not ownership["device_matches"])
+        or (ownership["state"] == "IMPORTING" and ownership["device_matches"])
+    )
+    if target_claim:
+        resume_role = _device_claim_resume_role(workforce, binding, ownership)
+        if (binding is None or resume_role is not None) and _device_claim_allowed(
+            payload,
+            project_root=workforce.project_root,
+            role_id=resume_role,
+        ):
+            return {}
+    source_resume = (
+        ownership["state"] in {"MOVING", "EXPORTED"}
+        and ownership["device_matches"]
+    )
+    if source_resume and _device_prepare_allowed(
+        payload, project_root=workforce.project_root
+    ):
+        return {}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                "Agent Workforce project ownership is fenced for offline device transfer. "
+                "Only an unbound migration controller's exact source `device prepare` resume, "
+                "a fresh target `device claim`, "
+                "or the same interrupted claimant resuming that exact claim is allowed."
+            ),
+        }
+    }
+
+
+def _ownership_context(ownership: dict[str, Any]) -> str:
+    if ownership["state"] == "EXPORTED" and ownership["device_matches"]:
+        return (
+            "Agent Workforce PROJECT_MOVED: this source is permanently read-only. Copy the "
+            "project only from the sealed export, or rerun $manage-agent-workforce device prepare "
+            "solely to recover its manifest/capability."
+        )
+    if ownership["state"] == "MOVING" and ownership["device_matches"]:
+        return (
+            "Agent Workforce device export is incomplete. Run only "
+            "$manage-agent-workforce device prepare from an unbound migration controller task "
+            "to resume sealing."
+        )
+    if ownership["state"] in {"EXPORTED", "IMPORTING"}:
+        return (
+            "Agent Workforce target import is fenced. Create one fresh root task per remaining role "
+            "and run its exact $manage-agent-workforce device claim <role_id> command. Normal role "
+            "work resumes only after project_state becomes ACTIVE."
+        )
+    return (
+        "Agent Workforce DEVICE_MISMATCH: this is an unprepared copy. Return to the owning source, "
+        "run device prepare, and copy the sealed project again."
+    )
+
+
 def _postcompact(
     workforce: Workforce,
     payload: dict[str, Any],
@@ -244,11 +834,16 @@ def _postcompact(
     return {"continue": True}
 
 
-def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, Any] | None) -> dict[str, Any]:
+def _pretool(
+    workforce: Workforce,
+    payload: dict[str, Any],
+    binding: dict[str, Any] | None,
+    *,
+    mode: str,
+) -> dict[str, Any]:
     if binding is None or binding["kind"] == "TEMP_SUBAGENT":
         return {}
     tool_name = payload.get("tool_name")
-    command = ""
     tool_input = payload.get("tool_input")
     if isinstance(tool_input, str):
         encoded_tool_input = tool_input
@@ -259,8 +854,6 @@ def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, A
             )
         except (TypeError, ValueError, RecursionError):
             encoded_tool_input = ""
-    if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
-        command = tool_input["command"].lower()
     if _is_current_root(binding):
         if isinstance(tool_name, str) and tool_name.casefold() in {"agent", "spawn_agent"}:
             tool_input = payload.get("tool_input")
@@ -325,13 +918,26 @@ def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, A
                 }
             }
         return {}
+    provisioning_rotation = _provisioning_rotation(workforce, binding)
+    if provisioning_rotation is not None and _provisioning_claim_allowed(
+        payload,
+        rotation_id=provisioning_rotation["rotation_id"],
+        project_root=workforce.project_root,
+    ):
+        return {}
     if (
-        binding["employee_status"] == "DRAINING"
-        and "workforce" in command
-        and (
-            ("handoff" in command and "prepare" in command)
-            or ("task" in command and "update" in command)
+        provisioning_rotation is not None
+        and mode == "fallback"
+        and provisioning_rotation["status"] == "ACKED"
+        and provisioning_rotation["successor_employee_id"] == binding["employee_id"]
+        and _provisioning_commit_allowed(
+            payload, rotation_id=provisioning_rotation["rotation_id"]
+            , project_root=workforce.project_root
         )
+    ):
+        return {}
+    if binding["employee_status"] == "DRAINING" and _draining_workforce_action_allowed(
+        payload, role_id=binding["role_id"], project_root=workforce.project_root
     ):
         return {}
     return {
@@ -340,7 +946,8 @@ def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, A
             "permissionDecision": "deny",
             "permissionDecisionReason": (
                 "STALE_EMPLOYEE: this employee does not hold the current routing epoch. "
-                "Only the explicit Agent Workforce handoff preparation command is allowed while draining."
+                "Only its exact claim command during provisioning or explicit checkpoint/handoff "
+                "commands while draining are allowed."
             ),
         }
     }
@@ -354,14 +961,24 @@ def _stop(workforce: Workforce, payload: dict[str, Any], binding: dict[str, Any]
     if binding and binding["kind"] == "ROOT" and binding["employee_status"] == "DRAINING":
         rotation = _rotation(workforce, binding)
         if rotation and rotation["status"] in {"PREPARING", "HANDOFF_READY"}:
+            if rotation["status"] == "PREPARING":
+                workforce.request_rotation_continuation(
+                    session_id=binding["session_id"],
+                    rotation_id=rotation["rotation_id"],
+                    source="stop_hook",
+                )
             return {
                 "decision": "block",
                 "reason": (
                     "Complete exactly one durable continuation: first update every unfinished "
-                    "task checkpoint, next action, artifacts, and verification; then call "
+                    f"task checkpoint, next action, artifacts, and verification. Run `task list --role "
+                    f"{binding['role_id']} --limit 1000` to obtain exact task IDs and versions; if a "
+                    "page contains 1000 rows, repeat it with `--after <last_task_id>` until the page "
+                    "is shorter; then call "
                     f"$manage-agent-workforce handoff prepare {rotation['rotation_id']} with "
-                    "structured decisions, assumptions, blockers, and risks. Allow the turn to "
-                    "end after that; do not start new work."
+                    "structured decisions, assumptions, blockers, and risks. Preserve the returned "
+                    "fallback_onboarding bundle only for a fresh successor root task if auto mode is "
+                    "unavailable. Allow the turn to end after that; do not start new work."
                 ),
             }
     return {"continue": True}
@@ -444,6 +1061,15 @@ def handle_hook(
         mode = _mode(workforce)
         session_id = _session_id(payload)
         binding = _binding(workforce, session_id)
+        ownership = workforce.project_ownership_status()
+        if ownership["state"] != "ACTIVE" or not ownership["device_matches"]:
+            if event == "PreToolUse":
+                return _ownership_pretool(workforce, payload, binding, ownership)
+            if event == "SessionEnd":
+                return {}
+            if event in {"SessionStart", "UserPromptSubmit"}:
+                return _context_output(event, _ownership_context(ownership))
+            return {"continue": True, "systemMessage": _ownership_context(ownership)}
 
         if event == "PostCompact":
             result = _postcompact(workforce, payload, binding, mode=mode)
@@ -452,7 +1078,7 @@ def handle_hook(
                 _kick(mode, root, launcher)
             return result
         if event == "PreToolUse":
-            return _pretool(workforce, payload, binding)
+            return _pretool(workforce, payload, binding, mode=mode)
         if event == "SubagentStart":
             result = _subagent_start(workforce, payload)
             _kick(mode, root, launcher)
@@ -466,7 +1092,7 @@ def handle_hook(
             return {}
 
         if event in {"SessionStart", "UserPromptSubmit", "Stop"}:
-            workforce.reconcile()
+            workforce.reconcile_fast()
             binding = _binding(workforce, session_id)
             if event == "Stop":
                 result = _stop(workforce, payload, binding)

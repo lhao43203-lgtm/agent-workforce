@@ -7,8 +7,9 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Mapping, TextIO
+from typing import Any, Callable, Mapping, TextIO
 
+from .appserver import CodexAppServerPlatform
 from .platform_doctor import run_platform_doctor
 from .service import Workforce, WorkforceError
 
@@ -73,6 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
     task_list.add_argument("--role", help="Filter by role ID or alias")
     task_list.add_argument("--status", help="Filter by task status")
     task_list.add_argument("--limit", type=int, default=100)
+    task_list.add_argument(
+        "--after",
+        dest="after_task_id",
+        help="Continue after the last canonical task ID from the previous page",
+    )
 
     message_parser = commands.add_parser("message", help="Route messages by role")
     message_commands = message_parser.add_subparsers(dest="message_command", required=True)
@@ -93,6 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     handoff_commands = handoff_parser.add_subparsers(dest="handoff_command", required=True)
     handoff_prepare = handoff_commands.add_parser("prepare", help="Seal a retiring employee handoff")
     handoff_prepare.add_argument("rotation_id")
+    _add_input_argument(handoff_prepare)
     handoff_claim = handoff_commands.add_parser("claim", help="Claim a sealed handoff")
     handoff_claim.add_argument("rotation_id")
     _add_input_argument(handoff_claim)
@@ -106,6 +113,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_input_argument(history_show)
     history_verify = history_commands.add_parser("verify", help="Verify an employee archive")
     history_verify.add_argument("employee_id")
+
+    device_parser = commands.add_parser("device", help="Move a sealed project to another device")
+    device_commands = device_parser.add_subparsers(dest="device_command", required=True)
+    device_commands.add_parser("prepare", help="Fence and seal the source project for copying")
+    device_claim = device_commands.add_parser(
+        "claim", help="Claim one transferred role from a fresh target task"
+    )
+    device_claim.add_argument("role", help="Canonical role ID or alias to claim")
+    _add_input_argument(device_claim)
 
     commands.add_parser("doctor", help="Check database health and invariants")
     commands.add_parser("reconcile", help="Repair recoverable incomplete lifecycle work")
@@ -252,12 +268,35 @@ def _session_identity(environ: Mapping[str, str]) -> str:
     )
 
 
+def _session_capability(environ: Mapping[str, str]) -> str:
+    value = environ.get("AGENT_WORKFORCE_SESSION_CAPABILITY", "").strip()
+    if value:
+        return value
+    raise CliError(
+        "SESSION_CAPABILITY_REQUIRED",
+        "Set AGENT_WORKFORCE_SESSION_CAPABILITY for employee mutation commands",
+        details={"environmentVariable": "AGENT_WORKFORCE_SESSION_CAPABILITY"},
+        exit_code=3,
+    )
+
+
+def _requires_session_capability(args: argparse.Namespace) -> bool:
+    if args.command in {"task", "message"}:
+        return not (args.command == "task" and args.task_command == "list")
+    if args.command == "handoff":
+        return args.handoff_command == "prepare"
+    if args.command == "history":
+        return args.history_command == "show"
+    return False
+
+
 def _dispatch(
     workforce: Workforce,
     args: argparse.Namespace,
     *,
     stdin: TextIO,
     environ: Mapping[str, str],
+    device_platform_factory: Callable[[], Any] | None = None,
 ) -> tuple[str, Any]:
     if args.command == "init":
         body = _json_body(args, stdin, required=False)
@@ -266,6 +305,11 @@ def _dispatch(
         if not isinstance(mode, str):
             raise CliError("INVALID_JSON_BODY", "mode must be a string", details={"field": "mode"})
         return "INITIALIZED", workforce.initialize(mode=mode)
+
+    if _requires_session_capability(args):
+        workforce.authenticate_session(
+            _session_identity(environ), _session_capability(environ)
+        )
 
     if args.command == "role" and args.role_command == "register":
         body = _json_body(args, stdin)
@@ -350,6 +394,7 @@ def _dispatch(
             owner=args.role,
             status=args.status,
             limit=args.limit,
+            after_task_id=args.after_task_id,
         )
 
     if args.command == "message" and args.message_command == "send":
@@ -399,14 +444,23 @@ def _dispatch(
         )
 
     if args.command == "handoff" and args.handoff_command == "prepare":
+        body = _json_body(args, stdin, required=False)
+        _validate_fields(
+            body,
+            optional={"decisions", "assumptions", "blockers", "risks", "next_actions"},
+        )
         return "HANDOFF_PREPARED", workforce.prepare_handoff(
             session_id=_session_identity(environ),
             rotation_id=args.rotation_id,
+            notes=body,
         )
 
     if args.command == "handoff" and args.handoff_command == "claim":
         body = _json_body(args, stdin)
-        _validate_fields(body, required={"claim_token", "acceptance"})
+        _validate_fields(
+            body,
+            required={"claim_token", "acceptance", "session_capability"},
+        )
         acceptance = body["acceptance"]
         if not isinstance(acceptance, dict):
             raise CliError(
@@ -420,12 +474,19 @@ def _dispatch(
             session_id=session_id,
             rotation_id=args.rotation_id,
             claim_token=claim_token,
+            session_capability=_required_string(body, "session_capability"),
             acceptance=acceptance,
         )
         return "HANDOFF_CLAIMED", claimed
 
     if args.command == "handoff" and args.handoff_command == "commit":
-        return "HANDOFF_COMMITTED", workforce.commit_handoff(args.rotation_id)
+        body = _json_body(args, stdin)
+        _validate_fields(body, required={"session_capability"})
+        return "HANDOFF_COMMITTED", workforce.commit_handoff(
+            args.rotation_id,
+            session_id=_session_identity(environ),
+            session_capability=_required_string(body, "session_capability"),
+        )
 
     if args.command == "history" and args.history_command == "show":
         body = _json_body(args, stdin)
@@ -439,9 +500,59 @@ def _dispatch(
     if args.command == "history" and args.history_command == "verify":
         return "HISTORY_VERIFIED", workforce.verify_archive(args.employee_id)
 
+    if args.command == "device" and args.device_command == "prepare":
+        ownership = workforce.project_ownership_status()
+        if ownership["state"] == "EXPORTED" and ownership["device_matches"]:
+            return "DEVICE_PREPARED", workforce.device_prepare(
+                session_id=_session_identity(environ), platform=None
+            )
+        factory = device_platform_factory or CodexAppServerPlatform.from_environment
+        try:
+            platform = factory()
+        except Exception as exc:
+            raise CliError(
+                "DEVICE_ARCHIVE_PLATFORM_UNAVAILABLE",
+                "Source task history cannot be sealed because App Server is unavailable",
+                retryable=True,
+                details={"cause": str(exc)},
+                exit_code=6,
+            ) from exc
+        try:
+            return "DEVICE_PREPARED", workforce.device_prepare(
+                session_id=_session_identity(environ), platform=platform
+            )
+        finally:
+            platform.close()
+
+    if args.command == "device" and args.device_command == "claim":
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={"transfer_id", "transfer_token", "manifest_hash"},
+        )
+        return "DEVICE_CLAIMED", workforce.device_claim(
+            session_id=_session_identity(environ),
+            transfer_id=_required_string(body, "transfer_id"),
+            transfer_token=_required_string(body, "transfer_token"),
+            manifest_hash=_required_string(body, "manifest_hash"),
+            role=args.role,
+        )
+
     if args.command == "doctor":
         report = workforce.doctor()
-        if report["mode"] == "auto":
+        ownership = report["ownership"]
+        if ownership["state"] != "ACTIVE" or not ownership["device_matches"]:
+            report["platform"] = {
+                "automatic_mode": "DISABLED",
+                "failures": [
+                    {
+                        "code": "PROJECT_OWNERSHIP_FENCED",
+                        "state": ownership["state"],
+                        "device_matches": ownership["device_matches"],
+                    }
+                ],
+            }
+        elif report["mode"] == "auto":
             platform = run_platform_doctor()
             gate = (
                 "READY"
@@ -488,6 +599,8 @@ def _service_exit_code(error: WorkforceError) -> int:
     if error.code.startswith("UNAUTHORIZED") or error.code in {
         "UNBOUND_SESSION",
         "STALE_EMPLOYEE",
+        "SESSION_CAPABILITY_REQUIRED",
+        "INVALID_SESSION_CAPABILITY",
         "STALE_ATTEMPT",
         "INVALID_ATTEMPT_TOKEN",
         "INVALID_CLAIM_TOKEN",
@@ -516,6 +629,7 @@ def main(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     environ: Mapping[str, str] | None = None,
+    device_platform_factory: Callable[[], Any] | None = None,
 ) -> int:
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
@@ -529,8 +643,18 @@ def main(
                 args = parser.parse_args(argv)
             except SystemExit as exc:
                 return int(exc.code or 0)
-        workforce = Workforce(args.project_root)
-        code, data = _dispatch(workforce, args, stdin=stdin, environ=environ)
+        workforce = Workforce(
+            args.project_root,
+            device_id=environ.get("AGENT_WORKFORCE_DEVICE_ID") or None,
+            device_state_root=environ.get("AGENT_WORKFORCE_DEVICE_STATE_DIR") or None,
+        )
+        code, data = _dispatch(
+            workforce,
+            args,
+            stdin=stdin,
+            environ=environ,
+            device_platform_factory=device_platform_factory,
+        )
         workforce.close()
         workforce = None
         _write_json(stdout, _success(code, data))

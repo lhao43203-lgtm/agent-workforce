@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_workforce.service import Workforce, WorkforceError
 
@@ -35,25 +36,35 @@ class WorkforceCoreTests(unittest.TestCase):
         self.assertTrue((state / "project.json").is_file())
         self.assertTrue((state / "workforce.sqlite3").is_file())
         marker = json.loads((state / "project.json").read_text(encoding="utf-8"))
-        self.assertEqual(marker["schema_version"], 5)
+        self.assertEqual(marker["schema_version"], 8)
         migration = self.workforce.database.connection.execute(
-            "SELECT 1 FROM schema_migrations WHERE version = 5"
+            "SELECT 1 FROM schema_migrations WHERE version = 8"
         ).fetchone()
         command_results = self.workforce.database.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'command_results'"
         ).fetchone()
         self.assertIsNotNone(migration)
         self.assertIsNotNone(command_results)
+        task_baselines = self.workforce.database.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rotation_task_baselines'"
+        ).fetchone()
+        self.assertIsNotNone(task_baselines)
         self.assertIn("Employee Registry", (state / "views" / "employee-registry.md").read_text(encoding="utf-8"))
         self.assertIn("Task Table", (state / "views" / "task-table.md").read_text(encoding="utf-8"))
 
-    def test_open_upgrades_an_existing_v3_project_to_v5_before_commands(self):
+    def test_open_upgrades_an_existing_v3_project_to_v8_before_commands(self):
         state = self.project / ".agent-workforce"
         self.register_role()
         connection = self.workforce.database.connection
         connection.execute("DROP TABLE command_results")
         connection.execute("ALTER TABLE employee_sessions DROP COLUMN compaction_baseline_json")
-        connection.execute("DELETE FROM schema_migrations WHERE version = 5")
+        connection.execute("DELETE FROM schema_migrations WHERE version = 8")
+        connection.execute(
+            "DELETE FROM project_settings WHERE key = 'managed_paths_version'"
+        )
+        connection.execute(
+            "UPDATE handbook_versions SET file_path = 'C:\\legacy\\handbook.json'"
+        )
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, 'v3')"
         )
@@ -70,7 +81,7 @@ class WorkforceCoreTests(unittest.TestCase):
             session_id="thread-builder",
             objective="Use the automatically migrated schema",
             acceptance_criteria=["Doctor and task commands both succeed"],
-            command_id="first-v5-command",
+            command_id="first-v7-command",
         )
 
         self.assertEqual(doctor["database_status"], "PASS")
@@ -81,7 +92,7 @@ class WorkforceCoreTests(unittest.TestCase):
                 "SELECT version FROM schema_migrations"
             )
         }
-        self.assertEqual(versions, {3, 5})
+        self.assertEqual(versions, {3, 8})
         command_results = self.workforce.database.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'command_results'"
         ).fetchone()
@@ -93,11 +104,44 @@ class WorkforceCoreTests(unittest.TestCase):
             )
         }
         self.assertIn("compaction_baseline_json", session_columns)
+        stored_path = self.workforce.database.connection.execute(
+            "SELECT file_path FROM handbook_versions"
+        ).fetchone()[0]
+        self.assertRegex(stored_path, r"^handbooks/role_[0-9a-f]{32}/v1\.json$")
+
+    def test_managed_path_migration_retries_when_schema_upgrade_was_already_marked(self):
+        self.register_role()
+        connection = self.workforce.database.connection
+        connection.execute(
+            "UPDATE handbook_versions SET file_path = 'D:\\old-device\\handbook.json'"
+        )
+        connection.execute(
+            "DELETE FROM project_settings WHERE key = 'managed_paths_version'"
+        )
+        self.workforce.close()
+
+        with mock.patch.object(
+            Workforce,
+            "_migrate_managed_paths",
+            side_effect=RuntimeError("injected data migration crash"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "data migration crash"):
+                Workforce(self.project)
+
+        self.workforce = Workforce(self.project)
+        stored_path = self.workforce.database.connection.execute(
+            "SELECT file_path FROM handbook_versions"
+        ).fetchone()[0]
+        migration_marker = self.workforce.database.connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = 'managed_paths_version'"
+        ).fetchone()[0]
+        self.assertRegex(stored_path, r"^handbooks/role_[0-9a-f]{32}/v1\.json$")
+        self.assertEqual(json.loads(migration_marker), 7)
 
     def test_open_rejects_a_database_from_a_future_schema_version(self):
         connection = self.workforce.database.connection
         connection.execute(
-            "INSERT INTO schema_migrations(version, applied_at) VALUES (6, 'future')"
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (9, 'future')"
         )
         self.workforce.close()
 
@@ -107,7 +151,7 @@ class WorkforceCoreTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "SCHEMA_VERSION_UNSUPPORTED")
         self.assertEqual(
             raised.exception.details,
-            {"database_version": 6, "supported_version": 5},
+            {"database_version": 9, "supported_version": 8},
         )
 
     def test_register_role_keeps_role_id_separate_from_employee_id(self):
@@ -155,6 +199,27 @@ class WorkforceCoreTests(unittest.TestCase):
                 status="DONE",
             )
         self.assertEqual(raised.exception.code, "VERSION_CONFLICT")
+
+    def test_task_listing_can_page_past_the_default_limit_without_skipping(self):
+        self.register_role()
+        created = [
+            self.workforce.create_task(
+                session_id="thread-builder",
+                objective=f"Paged task {number}",
+                acceptance_criteria=["Appears exactly once"],
+            )
+            for number in range(3)
+        ]
+
+        first_page = self.workforce.list_tasks(owner="builder", limit=2)
+        second_page = self.workforce.list_tasks(
+            owner="builder", limit=2, after_task_id=first_page[-1]["task_id"]
+        )
+
+        self.assertEqual(
+            [task["task_id"] for task in first_page + second_page],
+            [task["task_id"] for task in created],
+        )
 
     def test_task_create_command_is_persistently_idempotent(self):
         role = self.register_role()
@@ -349,6 +414,39 @@ class WorkforceCoreTests(unittest.TestCase):
         self.assertEqual(replacement["role_id"], role["role_id"])
         self.assertNotEqual(replacement["active_employee_id"], role["employee_id"])
         self.assertEqual(replacement["routing_epoch"], 2)
+
+    def test_doctor_detects_device_rotation_without_a_transfer(self):
+        role = self.register_role()
+        trigger = None
+        for number in range(1, 32):
+            trigger = self.workforce.record_compaction(
+                session_id="thread-builder",
+                source_item_id=f"invalid-device-cause-{number}",
+                trigger="auto",
+            )
+        self.workforce.database.connection.execute(
+            "UPDATE rotations SET cause = 'DEVICE_MOVE', transfer_id = NULL WHERE rotation_id = ?",
+            (trigger["rotation_id"],),
+        )
+
+        violations = self.workforce.check_invariants()
+
+        self.assertIn(
+            {
+                "code": "ROTATION_CAUSE",
+                "rotation_id": trigger["rotation_id"],
+                "cause": "DEVICE_MOVE",
+                "transfer_id": None,
+            },
+            violations,
+        )
+        self.assertEqual(
+            self.workforce.database.connection.execute(
+                "SELECT role_id FROM rotations WHERE rotation_id = ?",
+                (trigger["rotation_id"],),
+            ).fetchone()[0],
+            role["role_id"],
+        )
 
 
 if __name__ == "__main__":

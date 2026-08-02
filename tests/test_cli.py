@@ -16,6 +16,7 @@ class WorkforceCliTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.project = Path(self.temp_dir.name)
+        self.session_capabilities: dict[str, str] = {}
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -32,15 +33,35 @@ class WorkforceCliTests(unittest.TestCase):
         )
         stdout = io.StringIO()
         stderr = io.StringIO()
+        command_environment = dict(environment or {})
+        session_id = command_environment.get("CODEX_THREAD_ID") or command_environment.get(
+            "CODEX_SESSION_ID"
+        )
+        if (
+            session_id
+            and "AGENT_WORKFORCE_SESSION_CAPABILITY" not in command_environment
+            and session_id in self.session_capabilities
+        ):
+            command_environment["AGENT_WORKFORCE_SESSION_CAPABILITY"] = (
+                self.session_capabilities[session_id]
+            )
         exit_code = main(
             ["--project-root", str(self.project), *arguments],
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
-            environ=environment or {},
+            environ=command_environment,
         )
         output = stdout.getvalue() or stderr.getvalue()
-        return exit_code, json.loads(output), stderr.getvalue()
+        envelope = json.loads(output)
+        data = envelope.get("data") if isinstance(envelope, dict) else None
+        if (
+            session_id
+            and isinstance(data, dict)
+            and isinstance(data.get("session_capability"), str)
+        ):
+            self.session_capabilities[session_id] = data["session_capability"]
+        return exit_code, envelope, stderr.getvalue()
 
     def initialize(self) -> None:
         exit_code, envelope, _ = self.run_cli("init", body={"mode": "fallback"})
@@ -101,6 +122,37 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(rejected_code, 2)
         self.assertFalse(rejected["ok"])
         self.assertEqual(rejected["error"]["code"], "CLI_USAGE")
+
+    def test_employee_mutation_requires_the_matching_session_capability(self):
+        self.initialize()
+        builder = self.register_role("builder", "thread-builder")
+        reviewer = self.register_role("reviewer", "thread-reviewer")
+        created_code, created, _ = self.run_cli(
+            "task",
+            "create",
+            body={
+                "objective": "Protect this task from session impersonation",
+                "acceptance_criteria": ["A mismatched capability is rejected"],
+            },
+            environment={"CODEX_THREAD_ID": "thread-reviewer"},
+        )
+        forged_code, forged, _ = self.run_cli(
+            "task",
+            "update",
+            created["data"]["task_id"],
+            body={"expected_version": 1, "status": "DONE"},
+            environment={
+                "CODEX_THREAD_ID": "thread-reviewer",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": builder["session_capability"],
+            },
+        )
+
+        self.assertEqual(created_code, 0)
+        self.assertEqual(forged_code, 3)
+        self.assertEqual(forged["error"]["code"], "INVALID_SESSION_CAPABILITY")
+        self.assertNotEqual(
+            builder["session_capability"], reviewer["session_capability"]
+        )
 
     def test_missing_identity_and_unknown_role_emit_fixed_error_envelopes(self):
         self.initialize()
@@ -246,57 +298,159 @@ class WorkforceCliTests(unittest.TestCase):
         finally:
             workforce.close()
 
+        continuation_code, continuation, _ = self.run_cli(
+            "handoff",
+            "prepare",
+            trigger["rotation_id"],
+            body={
+                "decisions": ["Use the durable fallback claim path"],
+                "risks": ["Native archive may remain pending"],
+            },
+            environment={"CODEX_THREAD_ID": "thread-old"},
+        )
         prepare_code, prepared, _ = self.run_cli(
             "handoff",
             "prepare",
             trigger["rotation_id"],
+            body={
+                "decisions": ["Use the durable fallback claim path"],
+                "risks": ["Native archive may remain pending"],
+            },
             environment={"CODEX_THREAD_ID": "thread-old"},
         )
         handoff = prepared["data"]
-        acceptance = {
-            key: handoff[key]
-            for key in (
-                "handoff_version",
-                "handoff_hash",
-                "handbook_version",
-                "handbook_hash",
-                "work_revision",
-                "task_set_hash",
+        fallback_onboarding = handoff["fallback_onboarding"]
+        acceptance = fallback_onboarding["acceptance"]
+        workforce = Workforce(self.project)
+        try:
+            action = workforce.database.connection.execute(
+                """
+                SELECT payload_json FROM outbox_actions
+                WHERE action_type = 'SPAWN_SUCCESSOR' AND aggregate_id = ?
+                """,
+                (trigger["rotation_id"],),
+            ).fetchone()
+            claim_token = json.loads(action["payload_json"])["claim_token"]
+            attacker = workforce.create_successor_candidate(
+                rotation_id=trigger["rotation_id"], session_id="thread-attacker"
             )
-        }
+            candidate = workforce.create_successor_candidate(
+                rotation_id=trigger["rotation_id"], session_id="thread-new"
+            )
+            self.session_capabilities["thread-attacker"] = attacker[
+                "session_capability"
+            ]
+            self.session_capabilities["thread-new"] = candidate[
+                "session_capability"
+            ]
+        finally:
+            workforce.close()
         rejected_code, rejected, _ = self.run_cli(
             "handoff",
             "claim",
             trigger["rotation_id"],
-            body={"claim_token": trigger["claim_token"], "acceptance": acceptance},
-            environment={"CODEX_THREAD_ID": "thread-unbound"},
+            body={
+                "claim_token": "claim_wrong",
+                "acceptance": acceptance,
+                "session_capability": attacker["session_capability"],
+            },
+            environment={
+                "CODEX_THREAD_ID": "thread-attacker",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": "",
+            },
+        )
+        unbound_code, unbound, _ = self.run_cli(
+            "handoff",
+            "claim",
+            trigger["rotation_id"],
+            body={
+                "claim_token": claim_token,
+                "acceptance": acceptance,
+                "session_capability": "session_not_prebound",
+            },
+            environment={
+                "CODEX_THREAD_ID": "thread-unbound",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": "",
+            },
         )
         workforce = Workforce(self.project)
         try:
             stats_after_rejection = workforce.generation_stats(role["role_id"])
-            workforce.create_successor_candidate(
-                rotation_id=trigger["rotation_id"],
-                session_id="thread-new",
-            )
         finally:
             workforce.close()
+        missing_claim_code, missing_claim, _ = self.run_cli(
+            "handoff",
+            "claim",
+            trigger["rotation_id"],
+            body={"claim_token": claim_token, "acceptance": acceptance},
+            environment={
+                "CODEX_THREAD_ID": "thread-new",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": candidate[
+                    "session_capability"
+                ],
+            },
+        )
         claim_code, claimed, _ = self.run_cli(
             "handoff",
             "claim",
             trigger["rotation_id"],
-            body={"claim_token": trigger["claim_token"], "acceptance": acceptance},
-            environment={"CODEX_THREAD_ID": "thread-new"},
+            body={
+                "claim_token": claim_token,
+                "acceptance": acceptance,
+                "session_capability": candidate["session_capability"],
+            },
+            environment={
+                "CODEX_THREAD_ID": "thread-new",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": "",
+            },
+        )
+        missing_commit_code, missing_commit, _ = self.run_cli(
+            "handoff",
+            "commit",
+            trigger["rotation_id"],
+            body={},
+            environment={
+                "CODEX_THREAD_ID": "thread-new",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": candidate[
+                    "session_capability"
+                ],
+            },
         )
         commit_code, committed, _ = self.run_cli(
-            "handoff", "commit", trigger["rotation_id"]
+            "handoff",
+            "commit",
+            trigger["rotation_id"],
+            body={"session_capability": candidate["session_capability"]},
+            environment={
+                "CODEX_THREAD_ID": "thread-new",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": "",
+            },
         )
 
         self.assertEqual(rejected_code, 3)
-        self.assertEqual(rejected["error"]["code"], "UNBOUND_SESSION")
-        self.assertEqual(stats_after_rejection["total"], 1)
+        self.assertEqual(rejected["error"]["code"], "INVALID_CLAIM_TOKEN")
+        self.assertEqual(unbound_code, 6)
+        self.assertEqual(unbound["error"]["code"], "SUCCESSOR_NOT_PREBOUND")
+        self.assertEqual(stats_after_rejection["total"], 3)
+        self.assertEqual(missing_claim_code, 2)
+        self.assertEqual(missing_claim["error"]["code"], "INVALID_JSON_BODY")
+        self.assertEqual(missing_commit_code, 2)
+        self.assertEqual(missing_commit["error"]["code"], "INVALID_JSON_BODY")
+        self.assertEqual(continuation_code, 6)
+        self.assertEqual(continuation["error"]["code"], "CONTINUATION_REQUIRED")
         self.assertEqual((prepare_code, claim_code, commit_code), (0, 0, 0))
         self.assertEqual(prepared["code"], "HANDOFF_PREPARED")
+        handoff_snapshot = json.loads(
+            Path(prepared["data"]["json_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            handoff_snapshot["decisions"], ["Use the durable fallback claim path"]
+        )
+        self.assertNotIn("claim_token", handoff_snapshot)
+        self.assertEqual(fallback_onboarding["role_id"], role["role_id"])
+        self.assertNotIn("claim_token", fallback_onboarding)
         self.assertEqual(claimed["data"]["status"], "ACKED")
+        self.assertFalse(claimed["data"]["enrolled"])
         self.assertEqual(committed["data"]["role_id"], role["role_id"])
         self.assertEqual(committed["data"]["generation_no"], 2)
 

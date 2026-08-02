@@ -7,6 +7,7 @@ import time
 import unittest
 from collections import deque
 from pathlib import Path
+from unittest import mock
 
 from agent_workforce.appserver import (
     AppServerClient,
@@ -243,6 +244,42 @@ class AppServerClientTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_notification_buffer_drops_deltas_and_stays_bounded(self):
+        factory, holder = _factory_for(_initialize_handler)
+        client = AppServerClient("fake-codex", process_factory=factory, request_timeout=1)
+        try:
+            client.start()
+            process = holder["process"]
+            for index in range(2_000):
+                process.stdout.feed_json(
+                    {
+                        "method": "item/agentMessage/delta",
+                        "params": {"index": index, "text": "x"},
+                    }
+                )
+            for index in range(1_100):
+                process.stdout.feed_json(
+                    {"method": "turn/status", "params": {"index": index}}
+                )
+            process.stdout.feed_json(
+                {
+                    "method": "turn/completed",
+                    "params": {"threadId": "thread-1", "turn": {"id": "turn-1"}},
+                }
+            )
+
+            notification = client.wait_turn_completed(
+                turn_id="turn-1", thread_id="thread-1", timeout=1
+            )
+
+            self.assertEqual(notification.method, "turn/completed")
+            self.assertLessEqual(len(client._notifications), 1_000)
+            self.assertFalse(
+                any(item.method.casefold().endswith("delta") for item in client._notifications)
+            )
+        finally:
+            client.close()
+
 
 class _PlatformClientStub:
     def __init__(self):
@@ -281,14 +318,33 @@ class _PlatformClientStub:
         self.requests.append(("thread/archive", {"threadId": thread_id}))
         return {}
 
+    def thread_list(self, **params):
+        self.requests.append(("thread/list", params))
+        if params.get("cursor") is None:
+            return {"data": [{"id": "thread-other"}], "nextCursor": "page-2"}
+        return {"data": [{"id": "thread-old"}], "nextCursor": None}
+
     def close(self):
         return None
 
 
 class CodexPlatformAdapterTests(unittest.TestCase):
+    def test_environment_configures_turn_completion_timeout_separately(self):
+        client = mock.Mock()
+        with mock.patch.object(AppServerClient, "discover", return_value=client) as discover:
+            platform = CodexAppServerPlatform.from_environment(
+                environ={"AGENT_WORKFORCE_TURN_COMPLETION_TIMEOUT_SECONDS": "5400"}
+            )
+
+        self.assertEqual(platform.turn_completion_timeout, 5_400)
+        discover.assert_called_once_with(
+            environ={"AGENT_WORKFORCE_TURN_COMPLETION_TIMEOUT_SECONDS": "5400"}
+        )
+        client.start.assert_called_once_with()
+
     def test_platform_uses_fresh_thread_skill_item_and_waits_for_completion(self):
         client = _PlatformClientStub()
-        platform = CodexAppServerPlatform(client)
+        platform = CodexAppServerPlatform(client, turn_completion_timeout=7_200)
 
         thread_id = platform.create_thread(cwd=".", title="Successor")
         completed = platform.start_turn(
@@ -314,7 +370,27 @@ class CodexPlatformAdapterTests(unittest.TestCase):
             ],
         )
         self.assertEqual(completed["status"], "completed")
-        self.assertEqual(client.waited, [{"turn_id": "turn-new", "thread_id": "thread-new"}])
+        self.assertEqual(
+            client.waited,
+            [{"turn_id": "turn-new", "thread_id": "thread-new", "timeout": 7_200}],
+        )
+
+    def test_thread_name_failure_does_not_hide_the_created_thread_id(self):
+        class NameFailureClient(_PlatformClientStub):
+            def request(self, method, params):
+                self.requests.append((method, params))
+                if method == "thread/name/set":
+                    raise RuntimeError("name service unavailable")
+                return {}
+
+        client = NameFailureClient()
+        platform = CodexAppServerPlatform(client)
+
+        thread_id = platform.create_thread(cwd=".", title="Successor")
+
+        self.assertEqual(thread_id, "thread-new")
+        self.assertEqual(platform.warnings[0]["thread_id"], "thread-new")
+        self.assertEqual(platform.warnings[0]["code"], "THREAD_NAME_FAILED")
 
     def test_platform_unwraps_read_response_and_resumes_before_wake(self):
         client = _PlatformClientStub()
@@ -327,10 +403,27 @@ class CodexPlatformAdapterTests(unittest.TestCase):
         )
         thread = platform.read_thread(thread_id="thread-old", include_turns=True)
         platform.archive_thread(thread_id="thread-old")
+        archived = platform.is_thread_archived(thread_id="thread-old")
 
         self.assertEqual(client.requests[0][0], "thread/resume")
         self.assertEqual(thread, {"id": "thread-old", "turns": []})
-        self.assertEqual(client.requests[-1][0], "thread/archive")
+        self.assertIn(
+            ("thread/archive", {"threadId": "thread-old"}), client.requests
+        )
+        self.assertTrue(archived)
+        self.assertEqual(
+            [request for request in client.requests if request[0] == "thread/list"],
+            [
+                (
+                    "thread/list",
+                    {"archived": True, "cursor": None},
+                ),
+                (
+                    "thread/list",
+                    {"archived": True, "cursor": "page-2"},
+                ),
+            ],
+        )
 
     def test_notifications_wait_and_server_requests_are_rejected(self):
         factory, holder = _factory_for(_initialize_handler)
@@ -415,7 +508,7 @@ class CodexPlatformAdapterTests(unittest.TestCase):
                 {
                     "cwd": str(Path(".").resolve()),
                     "approvalPolicy": "never",
-                    "sandbox": "workspaceWrite",
+                    "sandbox": "workspace-write",
                 },
             )
             self.assertEqual(

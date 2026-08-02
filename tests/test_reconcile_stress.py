@@ -30,6 +30,9 @@ class WorkforceReconcileTests(unittest.TestCase):
                 source_item_id=f"compact-{number}",
                 trigger="auto",
             )
+        self.workforce.request_rotation_continuation(
+            session_id="thread-old", rotation_id=trigger["rotation_id"]
+        )
         handoff = self.workforce.prepare_handoff(
             session_id="thread-old",
             rotation_id=trigger["rotation_id"],
