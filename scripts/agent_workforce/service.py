@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .archive import PortableArchiveBuilder
-from .db import Database, SCHEMA_VERSION, json_dumps
+from .db import Database, SCHEMA_VERSION, SchemaVersionError, json_dumps
 
 
 TASK_STATUSES = {"BACKLOG", "READY", "IN_PROGRESS", "BLOCKED", "DONE", "CANCELLED"}
@@ -21,6 +21,7 @@ MAX_HANDBOOK_BYTES = 1_048_576
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_BODY_CHARS = 100_000
 MAX_STATE_JSON_BYTES = 1_048_576
+MAX_COMMAND_ID_CHARS = 256
 MESSAGE_LEASE_SECONDS = 300
 AUTO_GATE_STATUSES = {"UNVERIFIED", "READY", "DEGRADED", "DISABLED"}
 
@@ -92,7 +93,20 @@ class Workforce:
         self.database: Database | None = None
         database_path = self.state_root / "workforce.sqlite3"
         if database_path.is_file():
-            self.database = Database(database_path)
+            database = Database(database_path)
+            try:
+                database.migrate(utc_now())
+            except SchemaVersionError as exc:
+                database.close()
+                raise WorkforceError(
+                    "SCHEMA_VERSION_UNSUPPORTED",
+                    "The workforce database was created by a newer plugin version",
+                    details={
+                        "database_version": exc.current_version,
+                        "supported_version": exc.supported_version,
+                    },
+                ) from exc
+            self.database = database
 
     def initialize(self, mode: str = "auto") -> dict[str, Any]:
         if mode not in {"auto", "fallback"}:
@@ -119,6 +133,7 @@ class Workforce:
             auto_gate = "UNVERIFIED"
         marker["mode"] = mode
         marker["auto_gate"] = auto_gate
+        marker["schema_version"] = SCHEMA_VERSION
         marker["updated_at"] = utc_now()
         atomic_write_text(marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n")
 
@@ -1012,6 +1027,100 @@ class Workforce:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    @staticmethod
+    def _normalize_command_id(command_id: str | None) -> str:
+        if command_id is None:
+            return new_id("cmd")
+        if not isinstance(command_id, str):
+            raise WorkforceError("INVALID_COMMAND_ID", "command_id must be a string")
+        command_id = command_id.strip()
+        if (
+            not command_id
+            or len(command_id) > MAX_COMMAND_ID_CHARS
+            or re.search(r"[\x00-\x1f]", command_id)
+        ):
+            raise WorkforceError(
+                "INVALID_COMMAND_ID",
+                "command_id must be 1-256 characters without controls",
+            )
+        return command_id
+
+    @staticmethod
+    def _task_result(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["acceptance_criteria"] = json.loads(result.pop("acceptance_json"))
+        result["artifacts"] = json.loads(result.pop("artifacts_json"))
+        result["verification"] = json.loads(result.pop("verification_json"))
+        return result
+
+    @staticmethod
+    def _replay_task_command(
+        connection: sqlite3.Connection,
+        *,
+        actor_role_id: str,
+        command_id: str,
+        command_type: str,
+        payload_hash: str,
+    ) -> dict[str, Any] | None:
+        existing = connection.execute(
+            """
+            SELECT command_type, payload_hash, result_json
+            FROM command_results
+            WHERE actor_role_id = ? AND command_id = ?
+            """,
+            (actor_role_id, command_id),
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["command_type"] != command_type or existing["payload_hash"] != payload_hash:
+            raise WorkforceError(
+                "IDEMPOTENCY_CONFLICT",
+                "The command_id was already used with a different task command or payload",
+                details={
+                    "command_id": command_id,
+                    "existing_command_type": existing["command_type"],
+                    "requested_command_type": command_type,
+                },
+            )
+        result = json.loads(existing["result_json"])
+        if not isinstance(result, dict):
+            raise WorkforceError(
+                "COMMAND_RESULT_CORRUPT",
+                "The persisted task command result is invalid",
+                details={"command_id": command_id},
+            )
+        return result
+
+    @staticmethod
+    def _store_task_command_result(
+        connection: sqlite3.Connection,
+        *,
+        actor_role_id: str,
+        command_id: str,
+        command_type: str,
+        payload_hash: str,
+        task_id: str,
+        result: dict[str, Any],
+        created_at: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO command_results(
+                actor_role_id, command_id, command_type, payload_hash,
+                result_json, task_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                actor_role_id,
+                command_id,
+                command_type,
+                payload_hash,
+                json_dumps(result),
+                task_id,
+                created_at,
+            ),
+        )
+
     def create_task(
         self,
         *,
@@ -1034,10 +1143,26 @@ class Workforce:
         database = self._db()
         task_id = new_id("task")
         event_id = new_id("event")
-        command_id = command_id or new_id("cmd")
+        command_id = self._normalize_command_id(command_id)
+        command_payload_hash = content_hash(
+            {
+                "objective": objective,
+                "acceptance_criteria": acceptance_criteria,
+                "status": status,
+            }
+        )
         now = utc_now()
         with database.immediate() as connection:
             actor = self._employee_for_session(connection, session_id)
+            replayed = self._replay_task_command(
+                connection,
+                actor_role_id=actor["role_id"],
+                command_id=command_id,
+                command_type="TASK_CREATE",
+                payload_hash=command_payload_hash,
+            )
+            if replayed is not None:
+                return replayed
             connection.execute(
                 """
                 UPDATE roles SET work_revision = work_revision + 1, updated_at = ?
@@ -1082,18 +1207,28 @@ class Workforce:
                     now,
                 ),
             )
+            task_row = connection.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            result = self._task_result(task_row)
+            self._store_task_command_result(
+                connection,
+                actor_role_id=actor["role_id"],
+                command_id=command_id,
+                command_type="TASK_CREATE",
+                payload_hash=command_payload_hash,
+                task_id=task_id,
+                result=result,
+                created_at=now,
+            )
         self.render_views()
-        return self.get_task(task_id)
+        return result
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         row = self._db().connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         if row is None:
             raise WorkforceError("TASK_NOT_FOUND", f"Unknown task: {task_id}")
-        result = dict(row)
-        result["acceptance_criteria"] = json.loads(result.pop("acceptance_json"))
-        result["artifacts"] = json.loads(result.pop("artifacts_json"))
-        result["verification"] = json.loads(result.pop("verification_json"))
-        return result
+        return self._task_result(row)
 
     def list_tasks(
         self,
@@ -1151,7 +1286,17 @@ class Workforce:
             if value is not None and len(json_dumps(value).encode("utf-8")) > MAX_STATE_JSON_BYTES:
                 raise WorkforceError("INPUT_TOO_LARGE", f"{label} exceed 1 MiB")
         database = self._db()
-        command_id = command_id or new_id("cmd")
+        command_id = self._normalize_command_id(command_id)
+        command_payload_hash = content_hash(
+            {
+                "task_id": task_id,
+                "expected_version": expected_version,
+                "status": status,
+                "checkpoint": checkpoint,
+                "artifacts": artifacts,
+                "verification": verification,
+            }
+        )
         now = utc_now()
         with database.immediate() as connection:
             actor = self._employee_for_session(connection, session_id, require_active=False)
@@ -1171,6 +1316,15 @@ class Workforce:
             )
             if not active_holder and not draining_holder:
                 raise WorkforceError("STALE_EMPLOYEE", "This employee no longer holds the role")
+            replayed = self._replay_task_command(
+                connection,
+                actor_role_id=actor["role_id"],
+                command_id=command_id,
+                command_type="TASK_UPDATE",
+                payload_hash=command_payload_hash,
+            )
+            if replayed is not None:
+                return replayed
             task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task is None:
                 raise WorkforceError("TASK_NOT_FOUND", f"Unknown task: {task_id}")
@@ -1256,8 +1410,22 @@ class Workforce:
                     now,
                 ),
             )
+            task_row = connection.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            result = self._task_result(task_row)
+            self._store_task_command_result(
+                connection,
+                actor_role_id=actor["role_id"],
+                command_id=command_id,
+                command_type="TASK_UPDATE",
+                payload_hash=command_payload_hash,
+                task_id=task_id,
+                result=result,
+                created_at=now,
+            )
         self.render_views()
-        return self.get_task(task_id)
+        return result
 
     @staticmethod
     def _task_snapshot(row: sqlite3.Row) -> dict[str, Any]:

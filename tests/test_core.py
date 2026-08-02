@@ -34,8 +34,73 @@ class WorkforceCoreTests(unittest.TestCase):
 
         self.assertTrue((state / "project.json").is_file())
         self.assertTrue((state / "workforce.sqlite3").is_file())
+        marker = json.loads((state / "project.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["schema_version"], 4)
+        migration = self.workforce.database.connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 4"
+        ).fetchone()
+        command_results = self.workforce.database.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'command_results'"
+        ).fetchone()
+        self.assertIsNotNone(migration)
+        self.assertIsNotNone(command_results)
         self.assertIn("Employee Registry", (state / "views" / "employee-registry.md").read_text(encoding="utf-8"))
         self.assertIn("Task Table", (state / "views" / "task-table.md").read_text(encoding="utf-8"))
+
+    def test_open_upgrades_an_existing_v3_project_to_v4_before_commands(self):
+        state = self.project / ".agent-workforce"
+        self.register_role()
+        connection = self.workforce.database.connection
+        connection.execute("DROP TABLE command_results")
+        connection.execute("DELETE FROM schema_migrations WHERE version = 4")
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, 'v3')"
+        )
+        marker = json.loads((state / "project.json").read_text(encoding="utf-8"))
+        marker["schema_version"] = 3
+        (state / "project.json").write_text(
+            json.dumps(marker, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        self.workforce.close()
+
+        self.workforce = Workforce(self.project)
+        doctor = self.workforce.doctor()
+        task = self.workforce.create_task(
+            session_id="thread-builder",
+            objective="Use the automatically migrated schema",
+            acceptance_criteria=["Doctor and task commands both succeed"],
+            command_id="first-v4-command",
+        )
+
+        self.assertEqual(doctor["database_status"], "PASS")
+        self.assertEqual(task["objective"], "Use the automatically migrated schema")
+        versions = {
+            row[0]
+            for row in self.workforce.database.connection.execute(
+                "SELECT version FROM schema_migrations"
+            )
+        }
+        self.assertEqual(versions, {3, 4})
+        command_results = self.workforce.database.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'command_results'"
+        ).fetchone()
+        self.assertIsNotNone(command_results)
+
+    def test_open_rejects_a_database_from_a_future_schema_version(self):
+        connection = self.workforce.database.connection
+        connection.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (5, 'future')"
+        )
+        self.workforce.close()
+
+        with self.assertRaises(WorkforceError) as raised:
+            Workforce(self.project)
+
+        self.assertEqual(raised.exception.code, "SCHEMA_VERSION_UNSUPPORTED")
+        self.assertEqual(
+            raised.exception.details,
+            {"database_version": 5, "supported_version": 4},
+        )
 
     def test_register_role_keeps_role_id_separate_from_employee_id(self):
         role = self.register_role()
@@ -82,6 +147,145 @@ class WorkforceCoreTests(unittest.TestCase):
                 status="DONE",
             )
         self.assertEqual(raised.exception.code, "VERSION_CONFLICT")
+
+    def test_task_create_command_is_persistently_idempotent(self):
+        role = self.register_role()
+
+        created = self.workforce.create_task(
+            session_id="thread-builder",
+            objective="Create this task exactly once",
+            acceptance_criteria=["One row", "One event"],
+            command_id="create-task-once",
+        )
+        replayed = self.workforce.create_task(
+            session_id="thread-builder",
+            objective="Create this task exactly once",
+            acceptance_criteria=["One row", "One event"],
+            command_id="create-task-once",
+        )
+
+        self.assertEqual(replayed, created)
+        self.assertEqual(self.workforce.count_task_rows(created["task_id"]), 1)
+        self.assertEqual(self.workforce.count_task_events(created["task_id"]), 1)
+        task_count = self.workforce.database.connection.execute(
+            "SELECT COUNT(*) FROM tasks WHERE owner_role_id = ?", (role["role_id"],)
+        ).fetchone()[0]
+        work_revision = self.workforce.database.connection.execute(
+            "SELECT work_revision FROM roles WHERE role_id = ?", (role["role_id"],)
+        ).fetchone()[0]
+        self.assertEqual(task_count, 1)
+        self.assertEqual(work_revision, 1)
+
+        with self.assertRaises(WorkforceError) as changed_payload:
+            self.workforce.create_task(
+                session_id="thread-builder",
+                objective="A different task",
+                acceptance_criteria=["Must conflict"],
+                command_id="create-task-once",
+            )
+        self.assertEqual(changed_payload.exception.code, "IDEMPOTENCY_CONFLICT")
+
+        with self.assertRaises(WorkforceError) as changed_command_type:
+            self.workforce.update_task(
+                session_id="thread-builder",
+                task_id=created["task_id"],
+                expected_version=1,
+                status="DONE",
+                command_id="create-task-once",
+            )
+        self.assertEqual(changed_command_type.exception.code, "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(self.workforce.count_task_events(created["task_id"]), 1)
+
+        self.workforce.force_replace_for_test(
+            role["role_id"], successor_session_id="thread-replacement"
+        )
+        with self.assertRaises(WorkforceError) as stale_replay:
+            self.workforce.create_task(
+                session_id="thread-builder",
+                objective="Create this task exactly once",
+                acceptance_criteria=["One row", "One event"],
+                command_id="create-task-once",
+            )
+        self.assertEqual(stale_replay.exception.code, "STALE_EMPLOYEE")
+
+    def test_task_update_command_replays_before_version_check_but_after_fencing(self):
+        role = self.register_role()
+        task = self.workforce.create_task(
+            session_id="thread-builder",
+            objective="Update this task exactly once",
+            acceptance_criteria=["One update event"],
+        )
+
+        updated = self.workforce.update_task(
+            session_id="thread-builder",
+            task_id=task["task_id"],
+            expected_version=1,
+            status="IN_PROGRESS",
+            checkpoint="Durable checkpoint",
+            command_id="update-task-once",
+        )
+        replayed = self.workforce.update_task(
+            session_id="thread-builder",
+            task_id=task["task_id"],
+            expected_version=1,
+            status="IN_PROGRESS",
+            checkpoint="Durable checkpoint",
+            command_id="update-task-once",
+        )
+
+        self.assertEqual(replayed, updated)
+        self.assertEqual(updated["version"], 2)
+        self.assertEqual(self.workforce.count_task_rows(task["task_id"]), 1)
+        self.assertEqual(self.workforce.count_task_events(task["task_id"]), 2)
+        work_revision = self.workforce.database.connection.execute(
+            "SELECT work_revision FROM roles WHERE role_id = ?", (role["role_id"],)
+        ).fetchone()[0]
+        self.assertEqual(work_revision, 2)
+
+        with self.assertRaises(WorkforceError) as changed_payload:
+            self.workforce.update_task(
+                session_id="thread-builder",
+                task_id=task["task_id"],
+                expected_version=1,
+                status="DONE",
+                checkpoint="Different payload",
+                command_id="update-task-once",
+            )
+        self.assertEqual(changed_payload.exception.code, "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(self.workforce.count_task_events(task["task_id"]), 2)
+
+        self.workforce.force_replace_for_test(
+            role["role_id"], successor_session_id="thread-replacement"
+        )
+        with self.assertRaises(WorkforceError) as stale_replay:
+            self.workforce.update_task(
+                session_id="thread-builder",
+                task_id=task["task_id"],
+                expected_version=1,
+                status="IN_PROGRESS",
+                checkpoint="Durable checkpoint",
+                command_id="update-task-once",
+            )
+        self.assertEqual(stale_replay.exception.code, "STALE_EMPLOYEE")
+
+    def test_task_command_id_is_bounded(self):
+        self.register_role()
+
+        for command_id in ("   ", "x" * 257):
+            with self.subTest(command_id_length=len(command_id)):
+                with self.assertRaises(WorkforceError) as raised:
+                    self.workforce.create_task(
+                        session_id="thread-builder",
+                        objective="Must not be created",
+                        acceptance_criteria=["Invalid command rejected"],
+                        command_id=command_id,
+                    )
+                self.assertEqual(raised.exception.code, "INVALID_COMMAND_ID")
+
+        task_count = self.workforce.database.connection.execute(
+            "SELECT COUNT(*) FROM tasks"
+        ).fetchone()[0]
+        self.assertEqual(task_count, 0)
 
     def test_messages_are_addressed_to_role_and_idempotent(self):
         sender = self.register_role("builder", "thread-builder")

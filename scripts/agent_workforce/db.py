@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 SCHEMA = """
@@ -136,6 +136,17 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at TEXT NOT NULL,
     UNIQUE (task_id, version),
     UNIQUE (task_id, command_id)
+);
+
+CREATE TABLE IF NOT EXISTS command_results (
+    actor_role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    command_id TEXT NOT NULL,
+    command_type TEXT NOT NULL CHECK (command_type IN ('TASK_CREATE', 'TASK_UPDATE')),
+    payload_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (actor_role_id, command_id)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -292,6 +303,16 @@ CREATE TABLE IF NOT EXISTS audit_events (
 """
 
 
+class SchemaVersionError(RuntimeError):
+    def __init__(self, current_version: int, supported_version: int):
+        super().__init__(
+            f"Database schema version {current_version} is newer than supported version "
+            f"{supported_version}"
+        )
+        self.current_version = current_version
+        self.supported_version = supported_version
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = path
@@ -302,7 +323,32 @@ class Database:
         self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.execute("PRAGMA synchronous = FULL")
 
+    def current_schema_version(self) -> int:
+        migrations_table = self.connection.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'schema_migrations'
+            """
+        ).fetchone()
+        if migrations_table is None:
+            return 0
+        row = self.connection.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+        ).fetchone()
+        return int(row[0])
+
+    def migrate(self, now: str) -> int:
+        previous_version = self.current_schema_version()
+        if previous_version > SCHEMA_VERSION:
+            raise SchemaVersionError(previous_version, SCHEMA_VERSION)
+        if previous_version < SCHEMA_VERSION:
+            self.initialize(now)
+        return previous_version
+
     def initialize(self, now: str) -> None:
+        current_version = self.current_schema_version()
+        if current_version > SCHEMA_VERSION:
+            raise SchemaVersionError(current_version, SCHEMA_VERSION)
         self.connection.executescript(SCHEMA)
         # Version 1 used an index predicate that also included temporary
         # subagents. Rebuild it deterministically so existing projects can
@@ -311,7 +357,7 @@ class Database:
         self.connection.execute("DROP INDEX IF EXISTS one_active_employee_per_role")
         self.connection.execute(
             """
-            CREATE UNIQUE INDEX one_active_employee_per_role
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_employee_per_role
             ON employees(role_id) WHERE status = 'ACTIVE' AND kind = 'ROOT'
             """
         )
