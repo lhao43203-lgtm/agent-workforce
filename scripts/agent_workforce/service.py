@@ -1165,6 +1165,85 @@ class Workforce:
             "status": "PROVISIONING",
         }
 
+    def rotation_bundle(self, rotation_id: str) -> dict[str, Any]:
+        connection = self._db().connection
+        rotation = connection.execute(
+            "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
+        ).fetchone()
+        if rotation is None:
+            raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+        handoff = connection.execute(
+            "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
+            (rotation_id,),
+        ).fetchone()
+        old_session = connection.execute(
+            """
+            SELECT session_id FROM employee_sessions
+            WHERE employee_id = ? ORDER BY created_at LIMIT 1
+            """,
+            (rotation["from_employee_id"],),
+        ).fetchone()
+        successor_session = None
+        if rotation["successor_employee_id"]:
+            successor_session = connection.execute(
+                """
+                SELECT session_id FROM employee_sessions
+                WHERE employee_id = ? ORDER BY created_at LIMIT 1
+                """,
+                (rotation["successor_employee_id"],),
+            ).fetchone()
+        acceptance = None
+        if handoff is not None and handoff["status"] in {"SEALED", "COMMITTED"}:
+            acceptance = {
+                "handoff_version": handoff["version"],
+                "handoff_hash": handoff["content_hash"],
+                "handbook_version": rotation["handbook_version"],
+                "handbook_hash": rotation["handbook_hash"],
+                "work_revision": rotation["work_revision"],
+                "task_set_hash": rotation["task_set_hash"],
+            }
+        result = dict(rotation)
+        result["acceptance"] = acceptance
+        result["handoff"] = dict(handoff) if handoff is not None else None
+        result["from_session_id"] = old_session["session_id"] if old_session else None
+        result["successor_session_id"] = (
+            successor_session["session_id"] if successor_session else None
+        )
+        return result
+
+    def prepare_handoff_for_worker(self, rotation_id: str) -> dict[str, Any]:
+        bundle = self.rotation_bundle(rotation_id)
+        if not bundle["from_session_id"]:
+            raise WorkforceError("SESSION_NOT_FOUND", "Retiring employee has no root session")
+        return self.prepare_handoff(
+            session_id=bundle["from_session_id"], rotation_id=rotation_id
+        )
+
+    def active_role_endpoint(self, role_id: str) -> dict[str, Any]:
+        connection = self._db().connection
+        role = self._role_by_address(connection, role_id)
+        row = connection.execute(
+            """
+            SELECT r.role_id, r.routing_epoch, r.active_employee_id AS employee_id,
+                   e.status AS employee_status, e.kind, s.session_id, s.status AS session_status
+            FROM roles r
+            JOIN employees e ON e.employee_id = r.active_employee_id
+            JOIN employee_sessions s ON s.employee_id = e.employee_id
+            WHERE r.role_id = ? AND r.status = 'ACTIVE' AND e.status = 'ACTIVE'
+              AND e.kind = 'ROOT' AND s.status = 'ACTIVE'
+            ORDER BY s.created_at DESC LIMIT 1
+            """,
+            (role["role_id"],),
+        ).fetchone()
+        if row is None:
+            raise WorkforceError(
+                "ROLE_NOT_ROUTABLE",
+                "The role has no active root-task endpoint",
+                retryable=True,
+                details={"role_id": role["role_id"], "status": role["status"]},
+            )
+        return dict(row)
+
     def claim_handoff(
         self,
         *,
@@ -1863,6 +1942,62 @@ class Workforce:
             "json_path": str(json_path),
             "markdown_path": str(markdown_path),
         }
+
+    def mark_archive_partial(self, *, employee_id: str, error: dict[str, Any]) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE archives SET status = 'PARTIAL', error_json = ?, updated_at = ?
+                WHERE employee_id = ? AND status IN ('STAGING', 'SEALED', 'PARTIAL')
+                """,
+                (json_dumps(error), now, employee_id),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("ARCHIVE_NOT_FOUND", f"No pending archive exists for {employee_id}")
+            return dict(
+                connection.execute("SELECT * FROM archives WHERE employee_id = ?", (employee_id,)).fetchone()
+            )
+
+    def mark_native_archived(
+        self,
+        *,
+        employee_id: str,
+        rotation_id: str,
+        native_thread_id: str,
+    ) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            archive = connection.execute(
+                "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+            ).fetchone()
+            if archive is None or archive["status"] not in {"SEALED", "PARTIAL", "NATIVE_ARCHIVED"}:
+                raise WorkforceError("ARCHIVE_NOT_SEALED", "Portable archive is not sealed or explicitly partial")
+            status = "PARTIAL" if archive["status"] == "PARTIAL" else "NATIVE_ARCHIVED"
+            connection.execute(
+                """
+                UPDATE archives SET status = ?, native_thread_id = ?, updated_at = ?
+                WHERE employee_id = ?
+                """,
+                (status, native_thread_id, now, employee_id),
+            )
+            connection.execute(
+                """
+                UPDATE rotations SET status = 'ARCHIVED', updated_at = ?
+                WHERE rotation_id = ? AND status IN ('ARCHIVE_PENDING', 'ARCHIVED')
+                """,
+                (now, rotation_id),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("INVALID_ROTATION_STATE", "Rotation is not awaiting archive completion")
+            return {
+                "employee_id": employee_id,
+                "rotation_id": rotation_id,
+                "status": status,
+                "native_thread_id": native_thread_id,
+            }
 
     def verify_archive(self, employee_id: str) -> dict[str, Any]:
         row = self._db().connection.execute(
