@@ -3052,14 +3052,17 @@ class Workforce:
             employee_id=employee_id,
             exported_at=exported_at,
         )
+        if archive.get("thread_id") != native_thread_id:
+            raise WorkforceError(
+                "ARCHIVE_THREAD_MISMATCH",
+                "The portable archive thread does not match the native thread ID",
+            )
         json_text = PortableArchiveBuilder.render_json(archive)
         markdown_text = PortableArchiveBuilder.render_markdown(archive)
         digest = content_hash(json_text)
         archive_root = self.state_root / "archives" / employee_id
         json_path = archive_root / "conversation.json"
         markdown_path = archive_root / "conversation.md"
-        atomic_write_text(json_path, json_text)
-        atomic_write_text(markdown_path, markdown_text)
         manifest = {
             "schema_version": 1,
             "employee_id": employee_id,
@@ -3074,10 +3077,54 @@ class Workforce:
         }
         now = utc_now()
         with database.immediate() as connection:
-            self._assert_outbox_lease(connection, outbox_lease)
             existing = connection.execute(
                 "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
             ).fetchone()
+            self._assert_archive_outbox_lease(
+                connection,
+                outbox_lease,
+                employee_id=employee_id,
+                native_thread_id=native_thread_id,
+                archive_row=existing,
+            )
+            if existing is not None and existing["status"] in {"SEALED", "NATIVE_ARCHIVED"}:
+                verification = self.verify_archive(employee_id)
+                if not verification["valid"]:
+                    raise WorkforceError(
+                        "ARCHIVE_INVALID",
+                        "The sealed archive is invalid and cannot be overwritten",
+                        details=verification,
+                    )
+                stored_archive = json.loads(
+                    Path(existing["json_path"]).read_text(encoding="utf-8")
+                )
+                incoming_comparable = dict(archive)
+                stored_comparable = dict(stored_archive)
+                incoming_comparable.pop("exported_at", None)
+                stored_comparable.pop("exported_at", None)
+                if incoming_comparable != stored_comparable:
+                    raise WorkforceError(
+                        "ARCHIVE_CONTENT_CONFLICT",
+                        "The archive is already sealed with different content",
+                        details={
+                            "archive_id": existing["archive_id"],
+                            "status": existing["status"],
+                            "content_hash": existing["content_hash"],
+                        },
+                    )
+                return {
+                    "archive_id": existing["archive_id"],
+                    "employee_id": employee_id,
+                    "status": existing["status"],
+                    "content_hash": existing["content_hash"],
+                    "json_path": existing["json_path"],
+                    "markdown_path": existing["markdown_path"],
+                }
+            # Keep the SQLite writer lock from the fencing check through both
+            # replacements and the SEALED row update. A worker whose action lease
+            # was replaced can therefore never overwrite files sealed by its winner.
+            atomic_write_text(json_path, json_text)
+            atomic_write_text(markdown_path, markdown_text)
             if existing is None:
                 archive_id = new_id("archive")
                 connection.execute(
@@ -3752,20 +3799,53 @@ class Workforce:
 
         invalid_archives: list[str] = []
         archive_rows = database.connection.execute(
-            "SELECT employee_id FROM archives WHERE status IN ('SEALED', 'NATIVE_ARCHIVED')"
+            """
+            SELECT employee_id, status, content_hash, updated_at
+            FROM archives WHERE status IN ('SEALED', 'NATIVE_ARCHIVED')
+            """
         ).fetchall()
         for archive_row in archive_rows:
-            verification = self.verify_archive(archive_row["employee_id"])
-            if not verification["valid"]:
-                invalid_archives.append(archive_row["employee_id"])
+            observed = dict(archive_row)
+            for attempt in range(4):
+                verification = self.verify_archive(observed["employee_id"])
+                if verification["valid"]:
+                    break
                 with database.immediate() as connection:
                     connection.execute(
                         """
                         UPDATE archives SET status = 'PARTIAL', error_json = ?, updated_at = ?
-                        WHERE employee_id = ?
+                        WHERE employee_id = ? AND status = ?
+                          AND content_hash IS ? AND updated_at = ?
                         """,
-                        (json_dumps(verification), utc_now(), archive_row["employee_id"]),
+                        (
+                            json_dumps(verification),
+                            utc_now(),
+                            observed["employee_id"],
+                            observed["status"],
+                            observed["content_hash"],
+                            observed["updated_at"],
+                        ),
                     )
+                    if connection.execute("SELECT changes()").fetchone()[0] == 1:
+                        invalid_archives.append(observed["employee_id"])
+                        break
+                    current = connection.execute(
+                        """
+                        SELECT employee_id, status, content_hash, updated_at
+                        FROM archives WHERE employee_id = ?
+                        """,
+                        (observed["employee_id"],),
+                    ).fetchone()
+                if current is None or current["status"] not in {"SEALED", "NATIVE_ARCHIVED"}:
+                    break
+                observed = dict(current)
+            else:
+                errors.append(
+                    {
+                        "employee_id": observed["employee_id"],
+                        "error": "archive changed repeatedly during reconciliation",
+                    }
+                )
         return {
             "sealed_handoffs": sealed,
             "repaired_handoffs": repaired_handoffs,
@@ -3844,4 +3924,71 @@ class Workforce:
         if row is None:
             raise WorkforceError(
                 "STALE_LEASE", "The outbox lease is missing, expired, or replaced"
+            )
+
+    @classmethod
+    def _assert_archive_outbox_lease(
+        cls,
+        connection: sqlite3.Connection,
+        outbox_lease: dict[str, str] | None,
+        *,
+        employee_id: str,
+        native_thread_id: str,
+        archive_row: sqlite3.Row | None,
+    ) -> None:
+        if outbox_lease is None:
+            return
+        cls._assert_outbox_lease(connection, outbox_lease)
+        action = connection.execute(
+            "SELECT * FROM outbox_actions WHERE action_id = ?",
+            (outbox_lease["action_id"],),
+        ).fetchone()
+        try:
+            payload = json.loads(action["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            payload = None
+        expected_payload_fields = {
+            "archive_id",
+            "rotation_id",
+            "employee_id",
+            "thread_id",
+        }
+        rotation = None
+        session = None
+        if isinstance(payload, dict) and isinstance(payload.get("rotation_id"), str):
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?",
+                (payload["rotation_id"],),
+            ).fetchone()
+        if isinstance(payload, dict) and isinstance(payload.get("thread_id"), str):
+            session = connection.execute(
+                "SELECT employee_id FROM employee_sessions WHERE session_id = ?",
+                (payload["thread_id"],),
+            ).fetchone()
+        valid = (
+            action["action_type"] == "ARCHIVE_EMPLOYEE"
+            and isinstance(payload, dict)
+            and set(payload) == expected_payload_fields
+            and archive_row is not None
+            and action["aggregate_id"] == archive_row["archive_id"]
+            and payload["archive_id"] == archive_row["archive_id"]
+            and payload["employee_id"] == employee_id == archive_row["employee_id"]
+            and payload["thread_id"] == native_thread_id == archive_row["native_thread_id"]
+            and rotation is not None
+            and rotation["rotation_id"] == payload["rotation_id"]
+            and rotation["from_employee_id"] == employee_id
+            and rotation["status"] in {"ARCHIVE_PENDING", "ARCHIVED"}
+            and session is not None
+            and session["employee_id"] == employee_id
+        )
+        if not valid:
+            raise WorkforceError(
+                "OUTBOX_ACTION_MISMATCH",
+                "The lease does not belong to this employee archive action",
+                details={
+                    "action_id": action["action_id"],
+                    "action_type": action["action_type"],
+                    "employee_id": employee_id,
+                    "native_thread_id": native_thread_id,
+                },
             )
