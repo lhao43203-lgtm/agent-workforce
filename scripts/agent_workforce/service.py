@@ -1214,29 +1214,32 @@ class Workforce:
             lines.append(f"- `{message['message_id']}` from `{message['sender_role_id']}`: {message['body']}")
         return "\n".join(lines) + "\n"
 
-    def _seal_handoff(self, rotation_id: str) -> dict[str, Any]:
+    def _seal_handoff(self, rotation_id: str, *, repair: bool = False) -> dict[str, Any]:
         database = self._db()
-        row = database.connection.execute(
-            "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
-            (rotation_id,),
-        ).fetchone()
-        if row is None:
-            raise WorkforceError("HANDOFF_NOT_FOUND", f"No handoff exists for {rotation_id}")
-        snapshot = json.loads(row["snapshot_json"])
-        json_text = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-        markdown_text = self._render_handoff_markdown(snapshot)
-        digest = content_hash(json_text)
-        json_path = Path(row["json_path"])
-        markdown_path = Path(row["markdown_path"])
-        atomic_write_text(json_path, json_text)
-        atomic_write_text(markdown_path, markdown_text)
-        now = utc_now()
         with database.immediate() as connection:
-            current = connection.execute(
-                "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
-                (rotation_id, row["version"]),
+            row = connection.execute(
+                "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
+                (rotation_id,),
             ).fetchone()
-            if current["status"] == "STAGING":
+            if row is None:
+                raise WorkforceError("HANDOFF_NOT_FOUND", f"No handoff exists for {rotation_id}")
+            should_write = row["status"] == "STAGING" or (
+                repair and row["status"] == "SEALED"
+            )
+            if should_write:
+                snapshot = json.loads(row["snapshot_json"])
+                json_text = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+                markdown_text = self._render_handoff_markdown(snapshot)
+                digest = content_hash(json_text)
+                json_path = Path(row["json_path"])
+                markdown_path = Path(row["markdown_path"])
+                # Keep the SQLite writer lock until both atomic replacements and the
+                # SEALED transition complete. This serializes competing Windows
+                # processes while preserving STAGING recovery after a crash.
+                atomic_write_text(json_path, json_text)
+                atomic_write_text(markdown_path, markdown_text)
+            if row["status"] == "STAGING":
+                now = utc_now()
                 connection.execute(
                     """
                     UPDATE handoffs SET status = 'SEALED', content_hash = ?, sealed_at = ?
@@ -1251,6 +1254,10 @@ class Workforce:
                     """,
                     (digest, now, rotation_id),
                 )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError(
+                        "INVALID_ROTATION_STATE", "Rotation changed while sealing handoff"
+                    )
                 prepare_action = connection.execute(
                     """
                     SELECT * FROM outbox_actions
@@ -2757,7 +2764,7 @@ class Workforce:
                 continue
             if handoff_row["status"] == "SEALED":
                 try:
-                    self._seal_handoff(handoff_row["rotation_id"])
+                    self._seal_handoff(handoff_row["rotation_id"], repair=True)
                     verification = self.verify_handoff(handoff_row["rotation_id"])
                 except Exception as exc:
                     errors.append(
