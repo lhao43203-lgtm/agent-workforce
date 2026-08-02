@@ -1,5 +1,7 @@
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -490,6 +492,115 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.workforce.rotation_bundle(trigger["rotation_id"])["status"], "ARCHIVED")
         self.assertEqual(archived, ["thread-builder"])
         self.assertEqual(candidate["employee_id"], self.workforce.role_status(self.builder["role_id"])["active_employee_id"])
+
+    def test_heartbeat_prevents_a_second_worker_from_stealing_a_long_action(self):
+        trigger = self._prepare_rotation()
+        self.workforce.create_successor_candidate(
+            rotation_id=trigger["rotation_id"], session_id="thread-successor-slow"
+        )
+        bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+        self.workforce.claim_handoff(
+            session_id="thread-successor-slow",
+            rotation_id=trigger["rotation_id"],
+            claim_token=trigger["claim_token"],
+            acceptance=bundle["acceptance"],
+        )
+        self.workforce.commit_handoff(trigger["rotation_id"])
+        with self.workforce._db().immediate() as connection:
+            connection.execute(
+                "UPDATE outbox_actions SET available_at = '2099-01-01T00:00:00.000000Z' WHERE action_type = 'ARCHIVE_EMPLOYEE'"
+            )
+
+        wake_started = threading.Event()
+
+        class SlowPlatform(FakePlatform):
+            def wake_thread(self, *, thread_id, prompt, skill_path):
+                wake_started.set()
+                time.sleep(1.5)
+                self.wakes.append((thread_id, prompt, skill_path))
+                return {"status": "completed"}
+
+        platform = SlowPlatform(self.workforce)
+        result_holder = []
+
+        def run_worker():
+            result_holder.append(
+                Coordinator(
+                    self.project,
+                    platform=platform,
+                    worker_id="worker-heartbeat",
+                    lease_seconds=1,
+                    heartbeat_interval=0.1,
+                ).run_until_idle(max_actions=1)
+            )
+
+        worker = threading.Thread(target=run_worker)
+        worker.start()
+        self.assertTrue(wake_started.wait(timeout=2))
+        time.sleep(1.1)
+        contender = Workforce(self.project)
+        try:
+            self.assertIsNone(
+                contender.acquire_coordinator_lease(
+                    lease_name="project-worker",
+                    owner_id="worker-contender",
+                    lease_seconds=1,
+                )
+            )
+            self.assertEqual(
+                contender.lease_outbox(
+                    worker_id="worker-contender",
+                    limit=1,
+                    action_types=["CONTINUE_SUCCESSOR"],
+                    lease_seconds=1,
+                ),
+                [],
+            )
+        finally:
+            contender.close()
+        worker.join(timeout=5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result_holder[0]["failed"], 0)
+
+    def test_expired_spawn_action_cannot_commit_a_claimed_successor(self):
+        trigger = self._prepare_rotation()
+        self.workforce.create_successor_candidate(
+            rotation_id=trigger["rotation_id"], session_id="thread-successor-stale-worker"
+        )
+        bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+        self.workforce.claim_handoff(
+            session_id="thread-successor-stale-worker",
+            rotation_id=trigger["rotation_id"],
+            claim_token=trigger["claim_token"],
+            acceptance=bundle["acceptance"],
+        )
+        action = self.workforce.lease_outbox(
+            worker_id="stale-worker",
+            limit=1,
+            action_types=["SPAWN_SUCCESSOR"],
+            lease_seconds=60,
+        )[0]
+        with self.workforce._db().immediate() as connection:
+            connection.execute(
+                "UPDATE outbox_actions SET lease_until = '2000-01-01T00:00:00.000000Z' WHERE action_id = ?",
+                (action["action_id"],),
+            )
+
+        with self.assertRaises(WorkforceError) as stale:
+            self.workforce.commit_handoff(
+                trigger["rotation_id"],
+                outbox_lease={
+                    "action_id": action["action_id"],
+                    "lease_token": action["lease_token"],
+                },
+            )
+
+        role = self.workforce.role_status(self.builder["role_id"])
+        self.assertEqual(stale.exception.code, "STALE_LEASE")
+        self.assertEqual(role["active_employee_id"], self.builder["employee_id"])
+        self.assertEqual(role["status"], "ROTATING")
+        self.assertEqual(self.workforce.rotation_bundle(trigger["rotation_id"])["status"], "ACKED")
 
     def test_real_platform_worker_refuses_unverified_automatic_mode(self):
         with self.assertRaises(WorkforceError) as raised:

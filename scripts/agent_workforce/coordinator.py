@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -31,11 +32,26 @@ class Coordinator:
         *,
         platform: Platform | None = None,
         worker_id: str | None = None,
+        lease_seconds: int = 60,
+        heartbeat_interval: float = 10.0,
     ):
         self.project_root = Path(project_root).resolve()
         self.workforce = Workforce(self.project_root)
         self.platform = platform
         self.worker_id = worker_id or f"worker-{os.getpid()}-{new_id('run')}"
+        if lease_seconds < 1 or lease_seconds > 3600:
+            raise WorkforceError("INVALID_LEASE", "lease_seconds must be between 1 and 3600")
+        if heartbeat_interval <= 0 or heartbeat_interval >= lease_seconds:
+            raise WorkforceError(
+                "INVALID_LEASE",
+                "heartbeat_interval must be positive and shorter than lease_seconds",
+            )
+        self.lease_seconds = lease_seconds
+        self.heartbeat_interval = heartbeat_interval
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_failure: Exception | None = None
+        self._active_action_lock = threading.Lock()
+        self._active_action: dict[str, str] | None = None
         self.skill_path = str(
             Path(__file__).resolve().parents[2]
             / "skills"
@@ -66,7 +82,9 @@ class Coordinator:
         if max_actions < 1 or max_actions > 10_000:
             raise WorkforceError("INVALID_LIMIT", "max_actions must be between 1 and 10000")
         lease = self.workforce.acquire_coordinator_lease(
-            lease_name="project-worker", owner_id=self.worker_id, lease_seconds=60
+            lease_name="project-worker",
+            owner_id=self.worker_id,
+            lease_seconds=self.lease_seconds,
         )
         if lease is None:
             return {
@@ -79,29 +97,47 @@ class Coordinator:
         processed = 0
         failed = 0
         errors: list[dict[str, Any]] = []
+        heartbeat = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(lease["lease_token"],),
+            name=f"workforce-heartbeat-{self.worker_id}",
+            daemon=True,
+        )
+        heartbeat.start()
         try:
             self.workforce.reconcile()
             errors.extend(self._sync_compactions())
             while processed + failed < max_actions:
+                self._raise_if_heartbeat_failed()
                 self.workforce.renew_coordinator_lease(
                     lease_name="project-worker",
                     lease_token=lease["lease_token"],
-                    lease_seconds=60,
+                    lease_seconds=self.lease_seconds,
                 )
                 actions = self.workforce.lease_outbox(
-                    worker_id=self.worker_id, limit=1, lease_seconds=60
+                    worker_id=self.worker_id,
+                    limit=1,
+                    lease_seconds=self.lease_seconds,
                 )
                 if not actions:
                     break
                 action = actions[0]
+                lease_context = {
+                    "action_id": action["action_id"],
+                    "lease_token": action["lease_token"],
+                }
+                self._set_active_action(lease_context)
                 try:
-                    completed_by_handler = self._process(action)
+                    completed_by_handler = self._process(action, lease_context)
+                    self._raise_if_heartbeat_failed()
+                    self._set_active_action(None)
                     if not completed_by_handler:
                         self.workforce.complete_outbox(
                             action["action_id"], lease_token=action["lease_token"]
                         )
                     processed += 1
                 except Exception as exc:  # keep the saga durable across platform failures
+                    self._set_active_action(None)
                     failure = self._error_payload(exc)
                     try:
                         self.workforce.fail_outbox(
@@ -117,6 +153,8 @@ class Coordinator:
                     failed += 1
                     errors.append({"action_id": action["action_id"], **failure})
         finally:
+            self._heartbeat_stop.set()
+            heartbeat.join(timeout=max(1.0, self.heartbeat_interval * 2))
             try:
                 self.workforce.release_coordinator_lease(
                     lease_name="project-worker", lease_token=lease["lease_token"]
@@ -139,6 +177,52 @@ class Coordinator:
             "remaining": pending,
             "errors": errors,
         }
+
+    def _set_active_action(self, action: dict[str, str] | None) -> None:
+        with self._active_action_lock:
+            self._active_action = dict(action) if action is not None else None
+
+    def _heartbeat_loop(self, coordinator_lease_token: str) -> None:
+        heartbeat_workforce = Workforce(self.project_root)
+        try:
+            while not self._heartbeat_stop.wait(self.heartbeat_interval):
+                try:
+                    heartbeat_workforce.renew_coordinator_lease(
+                        lease_name="project-worker",
+                        lease_token=coordinator_lease_token,
+                        lease_seconds=self.lease_seconds,
+                    )
+                    with self._active_action_lock:
+                        action = dict(self._active_action) if self._active_action else None
+                    if action is not None:
+                        try:
+                            heartbeat_workforce.renew_outbox_lease(
+                                action["action_id"],
+                                lease_token=action["lease_token"],
+                                lease_seconds=self.lease_seconds,
+                            )
+                        except WorkforceError as exc:
+                            if exc.code != "STALE_LEASE":
+                                raise
+                            status = heartbeat_workforce.outbox_status(action["action_id"])
+                            if status["status"] != "DONE":
+                                raise
+                except Exception as exc:
+                    self._heartbeat_failure = exc
+                    self._heartbeat_stop.set()
+                    return
+        finally:
+            heartbeat_workforce.close()
+
+    def _raise_if_heartbeat_failed(self) -> None:
+        if self._heartbeat_failure is None:
+            return
+        raise WorkforceError(
+            "STALE_LEASE",
+            "Coordinator heartbeat could not preserve its fencing lease",
+            retryable=True,
+            details={"cause": str(self._heartbeat_failure)},
+        )
 
     def _sync_compactions(self) -> list[dict[str, Any]]:
         errors: list[dict[str, Any]] = []
@@ -202,19 +286,23 @@ class Coordinator:
                 ) from exc
         return self.platform
 
-    def _process(self, action: dict[str, Any]) -> bool:
+    def _process(
+        self, action: dict[str, Any], outbox_lease: dict[str, str]
+    ) -> bool:
         action_type = action["action_type"]
         payload = action["payload"]
         if action_type == "PREPARE_HANDOFF":
-            self.workforce.prepare_handoff_for_worker(payload["rotation_id"])
+            self.workforce.prepare_handoff_for_worker(
+                payload["rotation_id"], outbox_lease=outbox_lease
+            )
             return True
         if action_type == "SPAWN_SUCCESSOR":
-            self._spawn_successor(payload)
+            self._spawn_successor(payload, outbox_lease)
             return True
         if action_type == "WAKE_MESSAGE":
             return self._wake_message(payload)
         if action_type == "ARCHIVE_EMPLOYEE":
-            self._archive_employee(payload)
+            self._archive_employee(payload, outbox_lease)
             return False
         if action_type == "ARCHIVE_CANDIDATE":
             self._archive_candidate(payload)
@@ -249,11 +337,15 @@ class Coordinator:
             details={"message_id": payload["message_id"]},
         )
 
-    def _spawn_successor(self, payload: dict[str, Any]) -> None:
+    def _spawn_successor(
+        self, payload: dict[str, Any], outbox_lease: dict[str, str]
+    ) -> None:
         bundle = self.workforce.rotation_bundle(payload["rotation_id"])
         if bundle["status"] in {"ACKED", "COMMITTED", "ARCHIVE_PENDING", "ARCHIVED"}:
             if bundle["status"] == "ACKED":
-                self.workforce.commit_handoff(payload["rotation_id"])
+                self.workforce.commit_handoff(
+                    payload["rotation_id"], outbox_lease=outbox_lease
+                )
             return
         if bundle["status"] not in {"HANDOFF_READY", "SUCCESSOR_STARTED"}:
             raise WorkforceError(
@@ -282,7 +374,9 @@ class Coordinator:
             )
             try:
                 candidate = self.workforce.create_successor_candidate(
-                    rotation_id=bundle["rotation_id"], session_id=thread_id
+                    rotation_id=bundle["rotation_id"],
+                    session_id=thread_id,
+                    outbox_lease=outbox_lease,
                 )
             except Exception:
                 try:
@@ -320,7 +414,9 @@ class Coordinator:
 
         current = self.workforce.rotation_bundle(bundle["rotation_id"])
         if current["status"] == "ACKED":
-            self.workforce.commit_handoff(bundle["rotation_id"])
+            self.workforce.commit_handoff(
+                bundle["rotation_id"], outbox_lease=outbox_lease
+            )
             return
         if current["status"] in {"ARCHIVE_PENDING", "ARCHIVED"}:
             return
@@ -328,6 +424,7 @@ class Coordinator:
             rotation_id=bundle["rotation_id"],
             employee_id=candidate["employee_id"],
             reason="successor onboarding turn completed without a valid claim",
+            outbox_lease=outbox_lease,
         )
         raise WorkforceError(
             "SUCCESSOR_DID_NOT_CLAIM",
@@ -366,7 +463,9 @@ class Coordinator:
             )
         self._platform().archive_thread(thread_id=thread_id)
 
-    def _archive_employee(self, payload: dict[str, Any]) -> None:
+    def _archive_employee(
+        self, payload: dict[str, Any], outbox_lease: dict[str, str]
+    ) -> None:
         thread_id = payload.get("thread_id")
         if not thread_id:
             raise WorkforceError("SESSION_NOT_FOUND", "Retired employee has no native thread ID")
@@ -386,6 +485,7 @@ class Coordinator:
                 self.workforce.mark_archive_partial(
                     employee_id=payload["employee_id"],
                     error={"code": "RESPONSE_TOO_LARGE", "message": str(exc)},
+                    outbox_lease=outbox_lease,
                 )
                 # An oversized JSONL record makes this App Server client terminally
                 # unusable. A fresh process is required for the native archive call.
@@ -400,10 +500,12 @@ class Coordinator:
                     employee_id=payload["employee_id"],
                     native_thread_id=thread_id,
                     thread=thread,
+                    outbox_lease=outbox_lease,
                 )
         platform.archive_thread(thread_id=thread_id)
         self.workforce.mark_native_archived(
             employee_id=payload["employee_id"],
             rotation_id=payload["rotation_id"],
             native_thread_id=thread_id,
+            outbox_lease=outbox_lease,
         )

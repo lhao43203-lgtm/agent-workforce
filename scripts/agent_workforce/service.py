@@ -1274,10 +1274,17 @@ class Workforce:
             "verification": json.loads(row["verification_json"]),
         }
 
-    def prepare_handoff(self, *, session_id: str, rotation_id: str) -> dict[str, Any]:
+    def prepare_handoff(
+        self,
+        *,
+        session_id: str,
+        rotation_id: str,
+        outbox_lease: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             employee = self._employee_for_session(connection, session_id, require_active=False)
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?",
@@ -1433,7 +1440,7 @@ class Workforce:
                 )
                 if connection.execute("SELECT changes()").fetchone()[0] != 1:
                     raise WorkforceError("INVALID_ROTATION_STATE", "Rotation changed while freezing")
-        return self._seal_handoff(rotation_id)
+        return self._seal_handoff(rotation_id, outbox_lease=outbox_lease)
 
     @staticmethod
     def _render_handoff_markdown(snapshot: dict[str, Any]) -> str:
@@ -1471,9 +1478,16 @@ class Workforce:
             lines.append(f"- `{message['message_id']}` from `{message['sender_role_id']}`: {message['body']}")
         return "\n".join(lines) + "\n"
 
-    def _seal_handoff(self, rotation_id: str, *, repair: bool = False) -> dict[str, Any]:
+    def _seal_handoff(
+        self,
+        rotation_id: str,
+        *,
+        repair: bool = False,
+        outbox_lease: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         database = self._db()
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             row = connection.execute(
                 "SELECT * FROM handoffs WHERE rotation_id = ? ORDER BY version DESC LIMIT 1",
                 (rotation_id,),
@@ -1525,10 +1539,28 @@ class Workforce:
                 if prepare_action is None:
                     raise WorkforceError("OUTBOX_MISSING", "Rotation claim token is unavailable")
                 claim_token = json.loads(prepare_action["payload_json"])["claim_token"]
-                connection.execute(
-                    "UPDATE outbox_actions SET status = 'DONE', updated_at = ? WHERE action_id = ?",
-                    (now, prepare_action["action_id"]),
-                )
+                if outbox_lease is None:
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'DONE', updated_at = ? WHERE action_id = ?",
+                        (now, prepare_action["action_id"]),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE outbox_actions
+                        SET status = 'DONE', lease_token = NULL, lease_until = NULL, updated_at = ?
+                        WHERE action_id = ? AND status = 'LEASED' AND lease_token = ?
+                          AND lease_until > ?
+                        """,
+                        (
+                            now,
+                            outbox_lease["action_id"],
+                            outbox_lease["lease_token"],
+                            now,
+                        ),
+                    )
+                    if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                        raise WorkforceError("STALE_LEASE", "The prepare action lease expired")
                 connection.execute(
                     """
                     INSERT OR IGNORE INTO outbox_actions(
@@ -1643,11 +1675,18 @@ class Workforce:
                         problems.append("handoff Markdown content mismatch")
         return {"rotation_id": rotation_id, "valid": not problems, "problems": problems}
 
-    def create_successor_candidate(self, *, rotation_id: str, session_id: str) -> dict[str, Any]:
+    def create_successor_candidate(
+        self,
+        *,
+        rotation_id: str,
+        session_id: str,
+        outbox_lease: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         employee_id = new_id("emp")
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?",
                 (rotation_id,),
@@ -1763,10 +1802,12 @@ class Workforce:
         rotation_id: str,
         employee_id: str,
         reason: str,
+        outbox_lease: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
             ).fetchone()
@@ -1879,12 +1920,19 @@ class Workforce:
         )
         return result
 
-    def prepare_handoff_for_worker(self, rotation_id: str) -> dict[str, Any]:
+    def prepare_handoff_for_worker(
+        self,
+        rotation_id: str,
+        *,
+        outbox_lease: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         bundle = self.rotation_bundle(rotation_id)
         if not bundle["from_session_id"]:
             raise WorkforceError("SESSION_NOT_FOUND", "Retiring employee has no root session")
         return self.prepare_handoff(
-            session_id=bundle["from_session_id"], rotation_id=rotation_id
+            session_id=bundle["from_session_id"],
+            rotation_id=rotation_id,
+            outbox_lease=outbox_lease,
         )
 
     def active_role_endpoint(self, role_id: str) -> dict[str, Any]:
@@ -1985,10 +2033,16 @@ class Workforce:
                 "status": "ACKED",
             }
 
-    def commit_handoff(self, rotation_id: str) -> dict[str, Any]:
+    def commit_handoff(
+        self,
+        rotation_id: str,
+        *,
+        outbox_lease: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             rotation = connection.execute(
                 "SELECT * FROM rotations WHERE rotation_id = ?",
                 (rotation_id,),
@@ -2720,6 +2774,7 @@ class Workforce:
         employee_id: str,
         native_thread_id: str,
         thread: dict[str, Any],
+        outbox_lease: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         database = self._db()
         employee = database.connection.execute(
@@ -2755,6 +2810,7 @@ class Workforce:
         }
         now = utc_now()
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             existing = connection.execute(
                 "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
             ).fetchone()
@@ -2810,10 +2866,17 @@ class Workforce:
             "markdown_path": str(markdown_path),
         }
 
-    def mark_archive_partial(self, *, employee_id: str, error: dict[str, Any]) -> dict[str, Any]:
+    def mark_archive_partial(
+        self,
+        *,
+        employee_id: str,
+        error: dict[str, Any],
+        outbox_lease: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             connection.execute(
                 """
                 UPDATE archives SET status = 'PARTIAL', error_json = ?, updated_at = ?
@@ -2841,10 +2904,12 @@ class Workforce:
         employee_id: str,
         rotation_id: str,
         native_thread_id: str,
+        outbox_lease: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            self._assert_outbox_lease(connection, outbox_lease)
             archive = connection.execute(
                 "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
             ).fetchone()
@@ -3059,6 +3124,45 @@ class Workforce:
             return dict(
                 connection.execute("SELECT * FROM outbox_actions WHERE action_id = ?", (action_id,)).fetchone()
             )
+
+    def renew_outbox_lease(
+        self,
+        action_id: str,
+        *,
+        lease_token: str,
+        lease_seconds: int = 60,
+    ) -> dict[str, Any]:
+        if lease_seconds < 1 or lease_seconds > 3600:
+            raise WorkforceError("INVALID_LEASE", "lease_seconds must be between 1 and 3600")
+        database = self._db()
+        now = utc_now()
+        lease_until = utc_after(lease_seconds)
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE outbox_actions SET lease_until = ?, updated_at = ?
+                WHERE action_id = ? AND status = 'LEASED' AND lease_token = ?
+                  AND lease_until > ?
+                """,
+                (lease_until, now, action_id, lease_token, now),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "STALE_LEASE", "The outbox lease is missing, expired, or replaced"
+                )
+            return dict(
+                connection.execute(
+                    "SELECT * FROM outbox_actions WHERE action_id = ?", (action_id,)
+                ).fetchone()
+            )
+
+    def outbox_status(self, action_id: str) -> dict[str, Any]:
+        row = self._db().connection.execute(
+            "SELECT * FROM outbox_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("OUTBOX_NOT_FOUND", f"Unknown outbox action: {action_id}")
+        return dict(row)
 
     def fail_outbox(
         self,
@@ -3439,3 +3543,26 @@ class Workforce:
                 f"{row['status']} | {row['version']} | {objective} | {checkpoint} |"
             )
         atomic_write_text(self.state_root / "views" / "task-table.md", "\n".join(task_lines) + "\n")
+    @staticmethod
+    def _assert_outbox_lease(
+        connection: sqlite3.Connection,
+        outbox_lease: dict[str, str] | None,
+    ) -> None:
+        if outbox_lease is None:
+            return
+        action_id = outbox_lease.get("action_id")
+        lease_token = outbox_lease.get("lease_token")
+        if not action_id or not lease_token:
+            raise WorkforceError("STALE_LEASE", "The outbox lease context is incomplete")
+        row = connection.execute(
+            """
+            SELECT 1 FROM outbox_actions
+            WHERE action_id = ? AND status = 'LEASED' AND lease_token = ?
+              AND lease_until > ?
+            """,
+            (action_id, lease_token, utc_now()),
+        ).fetchone()
+        if row is None:
+            raise WorkforceError(
+                "STALE_LEASE", "The outbox lease is missing, expired, or replaced"
+            )
