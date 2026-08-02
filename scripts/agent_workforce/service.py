@@ -226,7 +226,8 @@ class Workforce:
         row = connection.execute(
             """
             SELECT e.*, r.active_employee_id, r.routing_epoch AS role_routing_epoch,
-                   r.status AS role_status, s.status AS session_status
+                   r.status AS role_status, s.status AS session_status,
+                   s.compaction_baseline_json
             FROM employee_sessions s
             JOIN employees e ON e.employee_id = s.employee_id
             JOIN roles r ON r.role_id = e.role_id
@@ -960,8 +961,9 @@ class Workforce:
         *,
         session_id: str,
         source_item_ids: list[str],
+        initialize_baseline: bool = True,
     ) -> dict[str, Any]:
-        """Associate hook evidence with stable App Server compaction item IDs."""
+        """Associate hook evidence and baseline a session's first complete history."""
 
         canonical = list(dict.fromkeys(source_item_ids))
         if len(canonical) > 10_000 or any(
@@ -977,6 +979,7 @@ class Workforce:
         confirmed_from_provisional = 0
         missing: list[str] = []
         ignored = 0
+        baselined = 0
         with database.immediate() as connection:
             employee = self._employee_for_session(connection, session_id, require_active=False)
             if employee["kind"] != "ROOT":
@@ -985,6 +988,7 @@ class Workforce:
                     "new_confirmed": 0,
                     "confirmed_from_provisional": 0,
                     "ignored": len(canonical),
+                    "baselined": 0,
                     "compaction_count": employee["compaction_count"],
                 }
             existing = {
@@ -1007,8 +1011,57 @@ class Workforce:
                     (employee["employee_id"],),
                 ).fetchall()
             )
-            for source_item_id in canonical:
+            baseline_json = employee["compaction_baseline_json"]
+            if baseline_json is None and initialize_baseline:
+                unseen = [
+                    source_item_id
+                    for source_item_id in canonical
+                    if source_item_id not in existing
+                ]
+                matched_count = min(len(provisional), len(unseen))
+                if matched_count:
+                    baseline_ids = unseen[:-matched_count]
+                    candidates = unseen[-matched_count:]
+                else:
+                    baseline_ids = unseen
+                    candidates = []
+                connection.execute(
+                    """
+                    UPDATE employee_sessions
+                    SET compaction_baseline_json = ?, updated_at = ?
+                    WHERE session_id = ? AND compaction_baseline_json IS NULL
+                    """,
+                    (json_dumps(baseline_ids), now, session_id),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError(
+                        "COMPACTION_BASELINE_CONFLICT",
+                        "Another worker initialized this session's compaction baseline",
+                        retryable=True,
+                    )
+                baseline = set(baseline_ids)
+                baselined = len(baseline_ids)
+            else:
+                candidates = canonical
+                try:
+                    decoded_baseline = json.loads(baseline_json) if baseline_json is not None else []
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise WorkforceError(
+                        "COMPACTION_BASELINE_INVALID",
+                        "The persisted compaction baseline is not valid JSON",
+                    ) from exc
+                if not isinstance(decoded_baseline, list) or any(
+                    not isinstance(item, str) for item in decoded_baseline
+                ):
+                    raise WorkforceError(
+                        "COMPACTION_BASELINE_INVALID",
+                        "The persisted compaction baseline must be an array of item IDs",
+                    )
+                baseline = set(decoded_baseline)
+            for source_item_id in candidates:
                 if source_item_id in existing:
+                    continue
+                if source_item_id in baseline:
                     continue
                 if provisional:
                     event = provisional.pop(0)
@@ -1050,6 +1103,7 @@ class Workforce:
             "confirmed_from_provisional": confirmed_from_provisional,
             "inserted_confirmed": inserted,
             "ignored": ignored,
+            "baselined": baselined,
             "compaction_count": employee["compaction_count"],
         }
 

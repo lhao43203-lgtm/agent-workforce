@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 SCHEMA = """
@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS employee_sessions (
     status TEXT NOT NULL CHECK (status IN ('STARTING', 'ACTIVE', 'CLOSED', 'FAILED')),
     claim_token_hash TEXT,
     lease_until TEXT,
+    compaction_baseline_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -350,6 +351,13 @@ class Database:
         if current_version > SCHEMA_VERSION:
             raise SchemaVersionError(current_version, SCHEMA_VERSION)
         self.connection.executescript(SCHEMA)
+        session_columns = {
+            row[1] for row in self.connection.execute("PRAGMA table_info(employee_sessions)")
+        }
+        if "compaction_baseline_json" not in session_columns:
+            self.connection.execute(
+                "ALTER TABLE employee_sessions ADD COLUMN compaction_baseline_json TEXT"
+            )
         # Version 1 used an index predicate that also included temporary
         # subagents. Rebuild it deterministically so existing projects can
         # register temporary employees without weakening the one-root-holder

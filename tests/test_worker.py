@@ -255,21 +255,102 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(action["status"], "PENDING")
         self.assertEqual(self.workforce.message_status(message["message_id"])["delivery_status"], "QUEUED")
 
-    def test_worker_reconciles_stable_app_server_compaction_ids(self):
+    def test_first_worker_sync_baselines_compactions_from_before_role_registration(self):
         platform = FakePlatform(self.workforce)
         platform.compactions = [f"context-compaction-{number}" for number in range(1, 32)]
 
-        result = Coordinator(
+        first = Coordinator(
             self.project,
             platform=platform,
             worker_id="worker-compaction-sync",
         ).run_until_idle(max_actions=1)
 
-        status = self.workforce.role_status(self.builder["role_id"])
-        self.assertEqual(result["failed"], 0)
-        self.assertEqual(status["compaction_count"], 31)
-        self.assertEqual(status["status"], "ROTATING")
+        initial = self.workforce.role_status(self.builder["role_id"])
+        self.assertEqual(first["failed"], 0)
+        self.assertEqual(initial["compaction_count"], 0)
+        self.assertEqual(initial["status"], "ACTIVE")
+        self.assertEqual(self.workforce.count_rotations(self.builder["role_id"]), 0)
+
+        platform.compactions.extend(
+            f"new-context-compaction-{number}" for number in range(1, 31)
+        )
+        second = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-compaction-sync-later",
+        ).run_until_idle(max_actions=1)
+
+        current = self.workforce.role_status(self.builder["role_id"])
+        self.assertEqual(second["failed"], 0)
+        self.assertEqual(current["compaction_count"], 30)
+        self.assertEqual(current["status"], "ACTIVE")
+        self.assertEqual(self.workforce.count_rotations(self.builder["role_id"]), 0)
+
+        platform.compactions.append("new-context-compaction-31")
+        third = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-compaction-sync-threshold",
+        ).run_until_idle(max_actions=1)
+
+        rotated = self.workforce.role_status(self.builder["role_id"])
+        self.assertEqual(third["failed"], 0)
+        self.assertEqual(rotated["compaction_count"], 31)
+        self.assertEqual(rotated["status"], "ROTATING")
         self.assertEqual(self.workforce.count_rotations(self.builder["role_id"]), 1)
+        rows = self.workforce._db().connection.execute(
+            "SELECT source_item_id FROM compaction_events ORDER BY source_item_id"
+        ).fetchall()
+        self.assertEqual(len(rows), 31)
+        self.assertTrue(
+            all(row["source_item_id"].startswith("new-context-compaction-") for row in rows)
+        )
+
+    def test_first_worker_sync_matches_provisionals_only_to_latest_history_items(self):
+        platform = FakePlatform(self.workforce)
+        platform.compactions = [f"old-context-compaction-{number}" for number in range(1, 6)]
+        for number in range(1, 3):
+            self.workforce.record_compaction(
+                session_id="thread-builder",
+                provisional_key=f"hook:thread-builder:turn-{number}:auto",
+                trigger="auto",
+            )
+            platform.compactions.append(f"new-context-compaction-{number}")
+
+        first = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-provisional-baseline",
+        ).run_until_idle(max_actions=1)
+
+        rows = self.workforce._db().connection.execute(
+            """
+            SELECT source_item_id, status FROM compaction_events
+            ORDER BY created_at, event_id
+            """
+        ).fetchall()
+        self.assertEqual(first["failed"], 0)
+        self.assertEqual(
+            [tuple(row) for row in rows],
+            [
+                ("new-context-compaction-1", "CONFIRMED"),
+                ("new-context-compaction-2", "CONFIRMED"),
+            ],
+        )
+        self.assertEqual(
+            self.workforce.role_status(self.builder["role_id"])["compaction_count"], 2
+        )
+
+        platform.compactions.append("new-context-compaction-3")
+        Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-provisional-baseline-later",
+        ).run_until_idle(max_actions=1)
+
+        self.assertEqual(
+            self.workforce.role_status(self.builder["role_id"])["compaction_count"], 3
+        )
 
     def test_unclaimed_successor_is_failed_and_candidate_archive_retries(self):
         trigger = self._prepare_rotation()

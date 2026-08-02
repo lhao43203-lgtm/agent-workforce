@@ -250,7 +250,9 @@ class Coordinator:
                         if item.get("type") == "contextCompaction" and isinstance(item.get("id"), str):
                             source_ids.append(item["id"])
                 self.workforce.reconcile_compactions(
-                    session_id=session["session_id"], source_item_ids=source_ids
+                    session_id=session["session_id"],
+                    source_item_ids=source_ids,
+                    initialize_baseline=True,
                 )
             except Exception as exc:
                 errors.append(
