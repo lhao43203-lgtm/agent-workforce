@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+
+SCHEMA_VERSION = 1
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+    role_id TEXT PRIMARY KEY,
+    alias TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    display_name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'ROTATING', 'PAUSED')),
+    active_employee_id TEXT,
+    routing_epoch INTEGER NOT NULL CHECK (routing_epoch >= 1),
+    work_revision INTEGER NOT NULL DEFAULT 0 CHECK (work_revision >= 0),
+    handbook_version INTEGER NOT NULL CHECK (handbook_version >= 1),
+    handbook_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS handbook_versions (
+    role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    body_json TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (role_id, version),
+    UNIQUE (role_id, content_hash)
+);
+
+CREATE TABLE IF NOT EXISTS employees (
+    employee_id TEXT PRIMARY KEY,
+    role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    generation_no INTEGER NOT NULL CHECK (generation_no >= 1),
+    attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no >= 1),
+    kind TEXT NOT NULL CHECK (kind IN ('ROOT', 'TEMP_SUBAGENT')),
+    status TEXT NOT NULL CHECK (status IN (
+        'PROVISIONING', 'ACTIVE', 'DRAINING', 'QUIESCED', 'RETIRED', 'FAILED'
+    )),
+    routing_epoch INTEGER NOT NULL CHECK (routing_epoch >= 1),
+    compaction_count INTEGER NOT NULL DEFAULT 0 CHECK (compaction_count >= 0),
+    started_at TEXT,
+    retired_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (role_id, generation_no, attempt_no)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_employee_per_role
+ON employees(role_id) WHERE status = 'ACTIVE';
+
+CREATE TABLE IF NOT EXISTS employee_sessions (
+    session_id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    endpoint_kind TEXT NOT NULL CHECK (endpoint_kind IN ('ROOT', 'TEMP_SUBAGENT')),
+    parent_session_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('STARTING', 'ACTIVE', 'CLOSED', 'FAILED')),
+    claim_token_hash TEXT,
+    lease_until TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_session_per_employee
+ON employee_sessions(employee_id) WHERE status = 'ACTIVE';
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    objective TEXT NOT NULL,
+    acceptance_json TEXT NOT NULL,
+    owner_role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    current_employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    status TEXT NOT NULL CHECK (status IN (
+        'BACKLOG', 'READY', 'IN_PROGRESS', 'BLOCKED', 'DONE', 'CANCELLED'
+    )),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    checkpoint TEXT,
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    verification_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_events (
+    event_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    command_id TEXT NOT NULL,
+    actor_employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (task_id, version),
+    UNIQUE (task_id, command_id)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT PRIMARY KEY,
+    sender_role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    sender_employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    recipient_role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    task_id TEXT REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    body TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('QUEUED', 'DELIVERED', 'ACKED', 'DEAD_LETTER')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (sender_role_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS message_deliveries (
+    message_id TEXT NOT NULL REFERENCES messages(message_id) ON DELETE RESTRICT,
+    recipient_role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    leased_employee_id TEXT REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    attempt_token TEXT,
+    status TEXT NOT NULL CHECK (status IN ('QUEUED', 'LEASED', 'DELIVERED', 'ACKED')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    lease_until TEXT,
+    delivered_at TEXT,
+    acked_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, recipient_role_id)
+);
+
+CREATE TABLE IF NOT EXISTS consumed_messages (
+    recipient_role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    handler TEXT NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(message_id) ON DELETE RESTRICT,
+    result_json TEXT NOT NULL,
+    consumed_at TEXT NOT NULL,
+    PRIMARY KEY (recipient_role_id, handler, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS compaction_events (
+    event_id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    source_item_id TEXT,
+    provisional_key TEXT,
+    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'auto', 'unknown')),
+    status TEXT NOT NULL CHECK (status IN ('PROVISIONAL', 'CONFIRMED')),
+    created_at TEXT NOT NULL,
+    confirmed_at TEXT,
+    UNIQUE (employee_id, source_item_id),
+    UNIQUE (employee_id, provisional_key)
+);
+
+CREATE TABLE IF NOT EXISTS rotations (
+    rotation_id TEXT PRIMARY KEY,
+    role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    from_employee_id TEXT NOT NULL UNIQUE REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    successor_employee_id TEXT REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    successor_generation_no INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN (
+        'PREPARING', 'HANDOFF_READY', 'SUCCESSOR_STARTED', 'ACKED',
+        'COMMITTED', 'ARCHIVE_PENDING', 'ARCHIVED', 'FAILED'
+    )),
+    claim_token_hash TEXT NOT NULL,
+    expected_routing_epoch INTEGER NOT NULL,
+    work_revision INTEGER,
+    task_set_hash TEXT,
+    handbook_version INTEGER,
+    handbook_hash TEXT,
+    handoff_version INTEGER,
+    handoff_hash TEXT,
+    error_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (role_id, successor_generation_no)
+);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+    rotation_id TEXT NOT NULL REFERENCES rotations(rotation_id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    status TEXT NOT NULL CHECK (status IN ('STAGING', 'SEALED', 'COMMITTED')),
+    snapshot_json TEXT NOT NULL,
+    content_hash TEXT,
+    json_path TEXT NOT NULL,
+    markdown_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sealed_at TEXT,
+    PRIMARY KEY (rotation_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS handoff_tasks (
+    rotation_id TEXT NOT NULL REFERENCES rotations(rotation_id) ON DELETE RESTRICT,
+    handoff_version INTEGER NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    task_version INTEGER NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    PRIMARY KEY (rotation_id, handoff_version, task_id),
+    FOREIGN KEY (rotation_id, handoff_version)
+        REFERENCES handoffs(rotation_id, version) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS archives (
+    archive_id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL UNIQUE REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    status TEXT NOT NULL CHECK (status IN ('STAGING', 'SEALED', 'NATIVE_ARCHIVED', 'PARTIAL')),
+    manifest_json TEXT NOT NULL,
+    content_hash TEXT,
+    json_path TEXT,
+    markdown_path TEXT,
+    native_thread_id TEXT,
+    error_json TEXT,
+    created_at TEXT NOT NULL,
+    sealed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outbox_actions (
+    action_id TEXT PRIMARY KEY,
+    action_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'LEASED', 'DONE', 'FAILED')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    lease_token TEXT,
+    lease_until TEXT,
+    available_at TEXT NOT NULL,
+    last_error_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS outbox_pending
+ON outbox_actions(status, available_at);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    audit_id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    role_id TEXT REFERENCES roles(role_id) ON DELETE RESTRICT,
+    employee_id TEXT REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    task_id TEXT REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    details_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+        self.connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.connection.execute("PRAGMA busy_timeout = 5000")
+        self.connection.execute("PRAGMA journal_mode = WAL")
+        self.connection.execute("PRAGMA synchronous = FULL")
+
+    def initialize(self, now: str) -> None:
+        self.connection.executescript(SCHEMA)
+        self.connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+            (SCHEMA_VERSION, now),
+        )
+
+    @contextmanager
+    def immediate(self) -> Iterator[sqlite3.Connection]:
+        delay = 0.01
+        for attempt in range(6):
+            try:
+                self.connection.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 5:
+                    raise
+                time.sleep(delay)
+                delay *= 2
+        try:
+            yield self.connection
+        except Exception:
+            self.connection.rollback()
+            raise
+        else:
+            self.connection.commit()
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def integrity(self) -> dict[str, object]:
+        foreign_keys = [dict(row) for row in self.connection.execute("PRAGMA foreign_key_check")]
+        integrity = self.connection.execute("PRAGMA integrity_check").fetchone()[0]
+        return {"foreign_key_violations": foreign_keys, "integrity": integrity}
+
+
+def json_dumps(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
