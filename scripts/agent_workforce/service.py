@@ -7,10 +7,11 @@ import re
 import sqlite3
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .archive import PortableArchiveBuilder
 from .db import Database, SCHEMA_VERSION, json_dumps
 
 
@@ -44,6 +45,12 @@ class WorkforceError(RuntimeError):
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def utc_after(seconds: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(
+        timespec="microseconds"
+    ).replace("+00:00", "Z")
 
 
 def new_id(prefix: str) -> str:
@@ -1499,7 +1506,13 @@ class Workforce:
             )
             return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
 
-    def force_replace_for_test(self, role_id: str, *, successor_session_id: str) -> dict[str, Any]:
+    def force_replace_for_test(
+        self,
+        role_id: str,
+        *,
+        successor_session_id: str,
+        render_views: bool = True,
+    ) -> dict[str, Any]:
         database = self._db()
         now = utc_now()
         successor_id = new_id("emp")
@@ -1571,7 +1584,8 @@ class Workforce:
                 """,
                 (now, role_id),
             )
-        self.render_views()
+        if render_views:
+            self.render_views()
         return self.role_status(role_id)
 
     def count_task_rows(self, task_id: str) -> int:
@@ -1598,6 +1612,402 @@ class Workforce:
         return self._db().connection.execute(
             "SELECT COUNT(*) FROM rotations WHERE role_id = ?", (role_id,)
         ).fetchone()[0]
+
+    def seal_employee_archive(
+        self,
+        *,
+        employee_id: str,
+        native_thread_id: str,
+        thread: dict[str, Any],
+    ) -> dict[str, Any]:
+        database = self._db()
+        employee = database.connection.execute(
+            "SELECT * FROM employees WHERE employee_id = ?", (employee_id,)
+        ).fetchone()
+        if employee is None:
+            raise WorkforceError("EMPLOYEE_NOT_FOUND", f"Unknown employee: {employee_id}")
+        exported_at = utc_now()
+        archive = PortableArchiveBuilder.build(
+            thread=thread,
+            employee_id=employee_id,
+            exported_at=exported_at,
+        )
+        json_text = PortableArchiveBuilder.render_json(archive)
+        markdown_text = PortableArchiveBuilder.render_markdown(archive)
+        digest = content_hash(json_text)
+        archive_root = self.state_root / "archives" / employee_id
+        json_path = archive_root / "conversation.json"
+        markdown_path = archive_root / "conversation.md"
+        atomic_write_text(json_path, json_text)
+        atomic_write_text(markdown_path, markdown_text)
+        manifest = {
+            "schema_version": 1,
+            "employee_id": employee_id,
+            "native_thread_id": native_thread_id,
+            "json_path": str(json_path),
+            "markdown_path": str(markdown_path),
+            "message_count": archive["message_count"],
+            "tool_reference_count": archive["tool_reference_count"],
+            "content_hash": digest,
+        }
+        now = utc_now()
+        with database.immediate() as connection:
+            existing = connection.execute(
+                "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+            ).fetchone()
+            if existing is None:
+                archive_id = new_id("archive")
+                connection.execute(
+                    """
+                    INSERT INTO archives(
+                        archive_id, employee_id, status, manifest_json, content_hash,
+                        json_path, markdown_path, native_thread_id, created_at, sealed_at, updated_at
+                    ) VALUES (?, ?, 'SEALED', ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        archive_id,
+                        employee_id,
+                        json_dumps(manifest),
+                        digest,
+                        str(json_path),
+                        str(markdown_path),
+                        native_thread_id,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                archive_id = existing["archive_id"]
+                connection.execute(
+                    """
+                    UPDATE archives
+                    SET status = 'SEALED', manifest_json = ?, content_hash = ?, json_path = ?,
+                        markdown_path = ?, native_thread_id = ?, error_json = NULL,
+                        sealed_at = ?, updated_at = ?
+                    WHERE archive_id = ?
+                    """,
+                    (
+                        json_dumps(manifest),
+                        digest,
+                        str(json_path),
+                        str(markdown_path),
+                        native_thread_id,
+                        now,
+                        now,
+                        archive_id,
+                    ),
+                )
+        return {
+            "archive_id": archive_id,
+            "employee_id": employee_id,
+            "status": "SEALED",
+            "content_hash": digest,
+            "json_path": str(json_path),
+            "markdown_path": str(markdown_path),
+        }
+
+    def verify_archive(self, employee_id: str) -> dict[str, Any]:
+        row = self._db().connection.execute(
+            "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("ARCHIVE_NOT_FOUND", f"No archive exists for {employee_id}")
+        problems: list[str] = []
+        json_path = Path(row["json_path"] or "")
+        markdown_path = Path(row["markdown_path"] or "")
+        if not json_path.is_file():
+            problems.append("portable JSON is missing")
+        if not markdown_path.is_file():
+            problems.append("portable Markdown is missing")
+        if json_path.is_file():
+            text = json_path.read_text(encoding="utf-8")
+            if content_hash(text) != row["content_hash"]:
+                problems.append("portable JSON hash mismatch")
+            else:
+                try:
+                    payload = json.loads(text)
+                except json.JSONDecodeError:
+                    problems.append("portable JSON is invalid")
+                else:
+                    if payload.get("employee_id") != employee_id:
+                        problems.append("portable JSON employee mismatch")
+        return {"employee_id": employee_id, "valid": not problems, "problems": problems}
+
+    def history_show(
+        self,
+        *,
+        requester_session_id: str,
+        employee_id: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        reason = reason.strip()
+        if not reason:
+            raise WorkforceError("HISTORY_REASON_REQUIRED", "A history access reason is required")
+        database = self._db()
+        verification = self.verify_archive(employee_id)
+        if not verification["valid"]:
+            raise WorkforceError("ARCHIVE_INVALID", "Archive verification failed", details=verification)
+        now = utc_now()
+        with database.immediate() as connection:
+            requester = self._employee_for_session(connection, requester_session_id)
+            archive = connection.execute(
+                "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, details_json, created_at
+                ) VALUES (?, 'HISTORY_ACCESSED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    requester["role_id"],
+                    requester["employee_id"],
+                    json_dumps(
+                        {
+                            "archive_id": archive["archive_id"],
+                            "archived_employee_id": employee_id,
+                            "reason": reason,
+                        }
+                    ),
+                    now,
+                ),
+            )
+        return json.loads(Path(archive["json_path"]).read_text(encoding="utf-8"))
+
+    def count_audit_events(self, event_type: str) -> int:
+        return self._db().connection.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE event_type = ?", (event_type,)
+        ).fetchone()[0]
+
+    def lease_outbox(
+        self,
+        *,
+        worker_id: str,
+        limit: int = 10,
+        action_types: list[str] | None = None,
+        lease_seconds: int = 60,
+    ) -> list[dict[str, Any]]:
+        if not worker_id.strip():
+            raise WorkforceError("INVALID_WORKER", "worker_id is required")
+        if limit < 1 or limit > 100:
+            raise WorkforceError("INVALID_LIMIT", "limit must be between 1 and 100")
+        database = self._db()
+        now = utc_now()
+        lease_until = utc_after(lease_seconds)
+        leased: list[dict[str, Any]] = []
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'PENDING', lease_token = NULL, lease_until = NULL, updated_at = ?
+                WHERE status = 'LEASED' AND lease_until IS NOT NULL AND lease_until <= ?
+                """,
+                (now, now),
+            )
+            parameters: list[Any] = [now]
+            type_filter = ""
+            if action_types:
+                placeholders = ",".join("?" for _ in action_types)
+                type_filter = f" AND action_type IN ({placeholders})"
+                parameters.extend(action_types)
+            parameters.append(limit)
+            rows = connection.execute(
+                f"""
+                SELECT * FROM outbox_actions
+                WHERE status = 'PENDING' AND available_at <= ? {type_filter}
+                ORDER BY available_at, created_at, action_id
+                LIMIT ?
+                """,
+                parameters,
+            ).fetchall()
+            for row in rows:
+                lease_token = new_id("lease")
+                connection.execute(
+                    """
+                    UPDATE outbox_actions
+                    SET status = 'LEASED', attempt_count = attempt_count + 1,
+                        lease_token = ?, lease_until = ?, updated_at = ?
+                    WHERE action_id = ? AND status = 'PENDING'
+                    """,
+                    (lease_token, lease_until, now, row["action_id"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    continue
+                item = dict(row)
+                item["status"] = "LEASED"
+                item["lease_token"] = lease_token
+                item["lease_until"] = lease_until
+                item["worker_id"] = worker_id
+                item["payload"] = json.loads(item.pop("payload_json"))
+                leased.append(item)
+        return leased
+
+    def complete_outbox(self, action_id: str, *, lease_token: str) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'DONE', lease_token = NULL, lease_until = NULL, updated_at = ?
+                WHERE action_id = ? AND status = 'LEASED' AND lease_token = ?
+                  AND lease_until > ?
+                """,
+                (now, action_id, lease_token, now),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_LEASE", "The outbox lease is missing, expired, or replaced")
+            return dict(
+                connection.execute("SELECT * FROM outbox_actions WHERE action_id = ?", (action_id,)).fetchone()
+            )
+
+    def generation_stats(self, role_id: str) -> dict[str, int]:
+        row = self._db().connection.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END) AS active,
+                   SUM(CASE WHEN status = 'RETIRED' THEN 1 ELSE 0 END) AS retired,
+                   SUM(CASE WHEN status = 'DRAINING' THEN 1 ELSE 0 END) AS draining,
+                   SUM(CASE WHEN status = 'QUIESCED' THEN 1 ELSE 0 END) AS quiesced
+            FROM employees WHERE role_id = ? AND kind = 'ROOT'
+            """,
+            (role_id,),
+        ).fetchone()
+        return {key: int(row[key] or 0) for key in row.keys()}
+
+    def check_invariants(self) -> list[dict[str, Any]]:
+        connection = self._db().connection
+        violations: list[dict[str, Any]] = []
+        active_role_mismatches = connection.execute(
+            """
+            SELECT r.role_id, r.active_employee_id, r.routing_epoch,
+                   e.role_id AS employee_role_id, e.status AS employee_status,
+                   e.routing_epoch AS employee_epoch, e.kind
+            FROM roles r LEFT JOIN employees e ON e.employee_id = r.active_employee_id
+            WHERE r.status = 'ACTIVE' AND (
+                e.employee_id IS NULL OR e.role_id != r.role_id OR e.status != 'ACTIVE'
+                OR e.kind != 'ROOT' OR e.routing_epoch != r.routing_epoch
+            )
+            """
+        ).fetchall()
+        violations.extend(
+            {"code": "ACTIVE_ROLE_POINTER", **dict(row)} for row in active_role_mismatches
+        )
+        compaction_mismatches = connection.execute(
+            """
+            SELECT e.employee_id, e.compaction_count, COUNT(c.event_id) AS event_count
+            FROM employees e LEFT JOIN compaction_events c ON c.employee_id = e.employee_id
+            WHERE e.kind = 'ROOT'
+            GROUP BY e.employee_id, e.compaction_count
+            HAVING e.compaction_count != COUNT(c.event_id)
+            """
+        ).fetchall()
+        violations.extend(
+            {"code": "COMPACTION_COUNT", **dict(row)} for row in compaction_mismatches
+        )
+        task_mismatches = connection.execute(
+            """
+            SELECT t.task_id, t.owner_role_id, t.current_employee_id, r.active_employee_id
+            FROM tasks t JOIN roles r ON r.role_id = t.owner_role_id
+            WHERE r.status = 'ACTIVE' AND t.status NOT IN ('DONE', 'CANCELLED')
+              AND t.current_employee_id != r.active_employee_id
+            """
+        ).fetchall()
+        violations.extend({"code": "TASK_HOLDER", **dict(row)} for row in task_mismatches)
+        ack_mismatches = connection.execute(
+            """
+            SELECT m.message_id, COUNT(c.message_id) AS consumed_count
+            FROM messages m LEFT JOIN consumed_messages c ON c.message_id = m.message_id
+            WHERE m.status = 'ACKED'
+            GROUP BY m.message_id
+            HAVING COUNT(c.message_id) != 1
+            """
+        ).fetchall()
+        violations.extend({"code": "ACK_LEDGER", **dict(row)} for row in ack_mismatches)
+        duplicate_active = connection.execute(
+            """
+            SELECT role_id, COUNT(*) AS active_count FROM employees
+            WHERE status = 'ACTIVE' GROUP BY role_id HAVING COUNT(*) != 1
+            """
+        ).fetchall()
+        violations.extend({"code": "ACTIVE_EMPLOYEE_COUNT", **dict(row)} for row in duplicate_active)
+        return violations
+
+    def doctor(self) -> dict[str, Any]:
+        integrity = self._db().integrity()
+        violations = self.check_invariants()
+        mode_row = self._db().connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = 'mode'"
+        ).fetchone()
+        mode = json.loads(mode_row["value_json"]) if mode_row else "unknown"
+        database_status = (
+            "PASS"
+            if integrity["integrity"] == "ok"
+            and not integrity["foreign_key_violations"]
+            and not violations
+            else "FAIL"
+        )
+        return {
+            "database_status": database_status,
+            "mode": mode,
+            "integrity": integrity,
+            "invariant_violations": violations,
+            "pending_outbox": self._db().connection.execute(
+                "SELECT COUNT(*) FROM outbox_actions WHERE status IN ('PENDING', 'LEASED')"
+            ).fetchone()[0],
+        }
+
+    def reconcile(self) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'PENDING', lease_token = NULL, lease_until = NULL, updated_at = ?
+                WHERE status = 'LEASED' AND lease_until IS NOT NULL AND lease_until <= ?
+                """,
+                (now, now),
+            )
+            staging = [
+                row["rotation_id"]
+                for row in connection.execute(
+                    "SELECT rotation_id FROM handoffs WHERE status = 'STAGING' ORDER BY created_at"
+                ).fetchall()
+            ]
+        sealed: list[str] = []
+        errors: list[dict[str, Any]] = []
+        for rotation_id in staging:
+            try:
+                self._seal_handoff(rotation_id)
+                sealed.append(rotation_id)
+            except Exception as exc:
+                errors.append({"rotation_id": rotation_id, "error": str(exc)})
+
+        invalid_archives: list[str] = []
+        archive_rows = database.connection.execute(
+            "SELECT employee_id FROM archives WHERE status IN ('SEALED', 'NATIVE_ARCHIVED')"
+        ).fetchall()
+        for archive_row in archive_rows:
+            verification = self.verify_archive(archive_row["employee_id"])
+            if not verification["valid"]:
+                invalid_archives.append(archive_row["employee_id"])
+                with database.immediate() as connection:
+                    connection.execute(
+                        """
+                        UPDATE archives SET status = 'PARTIAL', error_json = ?, updated_at = ?
+                        WHERE employee_id = ?
+                        """,
+                        (json_dumps(verification), utc_now(), archive_row["employee_id"]),
+                    )
+        return {
+            "sealed_handoffs": sealed,
+            "invalid_archives": invalid_archives,
+            "errors": errors,
+            "invariant_violations": self.check_invariants(),
+        }
 
     def render_views(self) -> None:
         database = self._db()
