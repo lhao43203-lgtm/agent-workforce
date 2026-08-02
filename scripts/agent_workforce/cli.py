@@ -81,6 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_input_argument(message_send)
     message_receive = message_commands.add_parser("receive", help="Receive queued messages")
     message_receive.add_argument("--limit", type=int, default=10)
+    message_receive.add_argument(
+        "--message-id",
+        help="Lease only this canonical message ID (used by durable wake-ups)",
+    )
     message_ack = message_commands.add_parser("ack", help="Acknowledge a delivered message")
     message_ack.add_argument("message_id")
     _add_input_argument(message_ack)
@@ -372,6 +376,7 @@ def _dispatch(
         return "MESSAGES_RECEIVED", workforce.receive_messages(
             session_id=_session_identity(environ),
             limit=args.limit,
+            message_id=args.message_id,
         )
 
     if args.command == "message" and args.message_command == "ack":

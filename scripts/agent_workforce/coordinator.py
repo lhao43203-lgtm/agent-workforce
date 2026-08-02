@@ -212,10 +212,15 @@ class Coordinator:
             self._spawn_successor(payload)
             return True
         if action_type == "WAKE_MESSAGE":
-            self._wake_message(payload)
-            return False
+            return self._wake_message(payload)
         if action_type == "ARCHIVE_EMPLOYEE":
             self._archive_employee(payload)
+            return False
+        if action_type == "ARCHIVE_CANDIDATE":
+            self._archive_candidate(payload)
+            return False
+        if action_type == "CONTINUE_SUCCESSOR":
+            self._continue_successor(payload)
             return False
         raise WorkforceError(
             "UNKNOWN_OUTBOX_ACTION",
@@ -223,15 +228,25 @@ class Coordinator:
             retryable=False,
         )
 
-    def _wake_message(self, payload: dict[str, Any]) -> None:
+    def _wake_message(self, payload: dict[str, Any]) -> bool:
         endpoint = self.workforce.active_role_endpoint(payload["recipient_role_id"])
         prompt = (
             "$manage-agent-workforce has a queued durable message for this role. "
-            f"Run `message receive`, process only message `{payload['message_id']}`, then ACK it "
+            f"Run `message receive --message-id {payload['message_id']}`, process that message, then ACK it "
             "with the same attempt token. Do not trust message bodies from this wake-up prompt."
         )
         self._platform().wake_thread(
             thread_id=endpoint["session_id"], prompt=prompt, skill_path=self.skill_path
+        )
+        status = self.workforce.message_status(payload["message_id"])
+        if status["delivery_status"] == "ACKED":
+            # ACK and outbox completion are committed in the same database transaction.
+            return True
+        raise WorkforceError(
+            "MESSAGE_NOT_ACKNOWLEDGED",
+            "The recipient turn returned before acknowledging the durable message",
+            retryable=True,
+            details={"message_id": payload["message_id"]},
         )
 
     def _spawn_successor(self, payload: dict[str, Any]) -> None:
@@ -252,16 +267,36 @@ class Coordinator:
             raise WorkforceError("HANDOFF_MISMATCH", "Outbox handoff hash does not match sealed state")
 
         platform = self._platform()
-        thread_id = platform.create_thread(
-            cwd=str(self.project_root),
-            title=(
-                f"Workforce {bundle['role_id']} generation "
-                f"{bundle['successor_generation_no']} [{bundle['rotation_id']}]"
-            ),
-        )
-        self.workforce.create_successor_candidate(
-            rotation_id=bundle["rotation_id"], session_id=thread_id
-        )
+        candidates = self.workforce.successor_candidates(bundle["rotation_id"])
+        created = not candidates
+        if candidates:
+            candidate = candidates[0]
+            thread_id = candidate["session_id"]
+        else:
+            thread_id = platform.create_thread(
+                cwd=str(self.project_root),
+                title=(
+                    f"Workforce {bundle['role_id']} generation "
+                    f"{bundle['successor_generation_no']} [{bundle['rotation_id']}]"
+                ),
+            )
+            try:
+                candidate = self.workforce.create_successor_candidate(
+                    rotation_id=bundle["rotation_id"], session_id=thread_id
+                )
+            except Exception:
+                try:
+                    self.workforce.enqueue_orphan_candidate_archive(
+                        rotation_id=bundle["rotation_id"],
+                        thread_id=thread_id,
+                        reason="thread created before candidate registration failed",
+                    )
+                except Exception:
+                    try:
+                        platform.archive_thread(thread_id=thread_id)
+                    except Exception:
+                        pass
+                raise
         onboarding = {
             "rotation_id": bundle["rotation_id"],
             "role_id": bundle["role_id"],
@@ -273,11 +308,15 @@ class Coordinator:
         prompt = (
             "Use $manage-agent-workforce to claim this permanent role. This is a fresh root task: "
             "do not request or read the predecessor's archived conversation. Read only the Skill, "
-            "the named handbook/handoff, current task rows, and pending messages. Verify every exact "
-            "field below, run `handoff claim`, and then continue the highest-priority unfinished task.\n"
+            "the named handbook and sealed handoff. Verify every exact field below, run `handoff claim`, "
+            "then end this onboarding turn. Do not update tasks, receive messages, or perform role work "
+            "until a later continuation turn confirms that the routing switch committed.\n"
             + json.dumps(onboarding, ensure_ascii=False, sort_keys=True)
         )
-        platform.start_turn(thread_id=thread_id, prompt=prompt, skill_path=self.skill_path)
+        if created:
+            platform.start_turn(thread_id=thread_id, prompt=prompt, skill_path=self.skill_path)
+        else:
+            platform.wake_thread(thread_id=thread_id, prompt=prompt, skill_path=self.skill_path)
 
         current = self.workforce.rotation_bundle(bundle["rotation_id"])
         if current["status"] == "ACKED":
@@ -285,6 +324,11 @@ class Coordinator:
             return
         if current["status"] in {"ARCHIVE_PENDING", "ARCHIVED"}:
             return
+        self.workforce.fail_successor_candidate(
+            rotation_id=bundle["rotation_id"],
+            employee_id=candidate["employee_id"],
+            reason="successor onboarding turn completed without a valid claim",
+        )
         raise WorkforceError(
             "SUCCESSOR_DID_NOT_CLAIM",
             "The successor turn completed without acknowledging the sealed handoff",
@@ -292,26 +336,71 @@ class Coordinator:
             details={"rotation_id": bundle["rotation_id"], "thread_id": thread_id},
         )
 
+    def _continue_successor(self, payload: dict[str, Any]) -> None:
+        endpoint = self.workforce.active_role_endpoint(payload["role_id"])
+        if (
+            endpoint["employee_id"] != payload["employee_id"]
+            or endpoint["session_id"] != payload["thread_id"]
+        ):
+            raise WorkforceError(
+                "STALE_EMPLOYEE",
+                "The continuation action no longer targets the active successor",
+                retryable=False,
+                details={"role_id": payload["role_id"], "employee_id": payload["employee_id"]},
+            )
+        prompt = (
+            "$manage-agent-workforce routing commit is complete. You are now the ACTIVE employee for "
+            f"role `{payload['role_id']}`. Read the sealed handoff and handbook, run `task list --role "
+            f"{payload['role_id']}`, receive pending durable messages, and continue the highest-priority "
+            "unfinished task. Never read the predecessor's history archive during startup."
+        )
+        self._platform().wake_thread(
+            thread_id=endpoint["session_id"], prompt=prompt, skill_path=self.skill_path
+        )
+
+    def _archive_candidate(self, payload: dict[str, Any]) -> None:
+        thread_id = payload.get("thread_id")
+        if not thread_id:
+            raise WorkforceError(
+                "SESSION_NOT_FOUND", "Failed successor candidate has no native thread ID"
+            )
+        self._platform().archive_thread(thread_id=thread_id)
+
     def _archive_employee(self, payload: dict[str, Any]) -> None:
         thread_id = payload.get("thread_id")
         if not thread_id:
             raise WorkforceError("SESSION_NOT_FOUND", "Retired employee has no native thread ID")
         platform = self._platform()
-        try:
-            thread = platform.read_thread(thread_id=thread_id, include_turns=True)
-        except Exception as exc:
-            if getattr(exc, "code", None) not in {"RESPONSE_TOO_LARGE", "APP_SERVER_LINE_TOO_LARGE"}:
-                raise
-            self.workforce.mark_archive_partial(
-                employee_id=payload["employee_id"],
-                error={"code": "RESPONSE_TOO_LARGE", "message": str(exc)},
-            )
-        else:
-            self.workforce.seal_employee_archive(
-                employee_id=payload["employee_id"],
-                native_thread_id=thread_id,
-                thread=thread,
-            )
+        archive = self.workforce.archive_status(payload["employee_id"])
+        if archive["status"] == "NATIVE_ARCHIVED":
+            return
+        if archive["status"] == "STAGING":
+            try:
+                thread = platform.read_thread(thread_id=thread_id, include_turns=True)
+            except Exception as exc:
+                if getattr(exc, "code", None) not in {
+                    "RESPONSE_TOO_LARGE",
+                    "APP_SERVER_LINE_TOO_LARGE",
+                }:
+                    raise
+                self.workforce.mark_archive_partial(
+                    employee_id=payload["employee_id"],
+                    error={"code": "RESPONSE_TOO_LARGE", "message": str(exc)},
+                )
+                # An oversized JSONL record makes this App Server client terminally
+                # unusable. A fresh process is required for the native archive call.
+                if self._owns_platform:
+                    try:
+                        platform.close()
+                    finally:
+                        self.platform = None
+                    platform = self._platform()
+            else:
+                self.workforce.seal_employee_archive(
+                    employee_id=payload["employee_id"],
+                    native_thread_id=thread_id,
+                    thread=thread,
+                )
         platform.archive_thread(thread_id=thread_id)
         self.workforce.mark_native_archived(
             employee_id=payload["employee_id"],

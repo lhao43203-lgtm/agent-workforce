@@ -2,7 +2,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from agent_workforce.appserver import AppServerLineTooLarge
 from agent_workforce.coordinator import Coordinator
 from agent_workforce.service import Workforce, WorkforceError
 
@@ -17,6 +19,8 @@ class FakePlatform:
         self.compactions = []
         self.next_thread = 1
         self.claim_on_turn = None
+        self.ack_on_wake = None
+        self.archive_failures_remaining = 0
 
     def create_thread(self, *, cwd, title):
         thread_id = f"thread-successor-{self.next_thread}"
@@ -27,11 +31,19 @@ class FakePlatform:
     def start_turn(self, *, thread_id, prompt, skill_path):
         self.turns.append((thread_id, prompt, skill_path))
         if self.claim_on_turn is not None:
-            self.claim_on_turn(thread_id)
+            callback = self.claim_on_turn
+            self.claim_on_turn = None
+            callback(thread_id)
         return {"status": "completed"}
 
     def wake_thread(self, *, thread_id, prompt, skill_path):
         self.wakes.append((thread_id, prompt, skill_path))
+        if self.claim_on_turn is not None:
+            callback = self.claim_on_turn
+            self.claim_on_turn = None
+            callback(thread_id)
+        if self.ack_on_wake is not None:
+            self.ack_on_wake(thread_id, prompt)
         return {"status": "completed"}
 
     def read_thread(self, *, thread_id, include_turns):
@@ -63,6 +75,9 @@ class FakePlatform:
         }
 
     def archive_thread(self, *, thread_id):
+        if self.archive_failures_remaining:
+            self.archive_failures_remaining -= 1
+            raise RuntimeError("temporary native archive failure")
         self.archived.append(thread_id)
         return {"ok": True}
 
@@ -92,6 +107,36 @@ class CoordinatorTests(unittest.TestCase):
     def tearDown(self):
         self.workforce.close()
         self.temp_dir.cleanup()
+
+    def _prepare_rotation(self):
+        trigger = None
+        for number in range(1, 32):
+            trigger = self.workforce.record_compaction(
+                session_id="thread-builder",
+                source_item_id=f"compact-{number}",
+                trigger="auto",
+            )
+        self.workforce.prepare_handoff(
+            session_id="thread-builder", rotation_id=trigger["rotation_id"]
+        )
+        return trigger
+
+    def _outbox_rows(self, action_type):
+        rows = self.workforce._db().connection.execute(
+            """
+            SELECT * FROM outbox_actions
+            WHERE action_type = ? ORDER BY created_at, action_id
+            """,
+            (action_type,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _make_outbox_due(self, action_id):
+        with self.workforce._db().immediate() as connection:
+            connection.execute(
+                "UPDATE outbox_actions SET available_at = ? WHERE action_id = ?",
+                ("1970-01-01T00:00:00.000000Z", action_id),
+            )
 
     def test_worker_drains_full_rotation_saga_and_native_archive(self):
         trigger = None
@@ -149,6 +194,22 @@ class CoordinatorTests(unittest.TestCase):
             idempotency_key="review-1",
         )
         platform = FakePlatform(self.workforce)
+
+        def acknowledge(thread_id, prompt):
+            self.assertEqual(thread_id, "thread-reviewer")
+            delivered = self.workforce.receive_messages(
+                session_id=thread_id,
+                message_id=message["message_id"],
+            )[0]
+            self.workforce.ack_message(
+                session_id=thread_id,
+                message_id=message["message_id"],
+                attempt_token=delivered["attempt_token"],
+                handler="worker-test",
+                result={"handled": True},
+            )
+
+        platform.ack_on_wake = acknowledge
         result = Coordinator(
             self.project,
             platform=platform,
@@ -159,6 +220,37 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(len(platform.wakes), 1)
         self.assertEqual(platform.wakes[0][0], "thread-reviewer")
         self.assertIn(message["message_id"], platform.wakes[0][1])
+        self.assertIn("--message-id", platform.wakes[0][1])
+        self.assertEqual(self.workforce.message_status(message["message_id"])["delivery_status"], "ACKED")
+
+    def test_worker_keeps_wake_pending_until_the_message_is_acked(self):
+        reviewer = self.workforce.register_role(
+            alias="reviewer-no-ack",
+            display_name="Reviewer no ack",
+            handbook={"duties": ["Review"]},
+            session_id="thread-reviewer-no-ack",
+        )
+        message = self.workforce.send_message(
+            session_id="thread-builder",
+            recipient=reviewer["role_id"],
+            body="Please acknowledge",
+            idempotency_key="review-no-ack",
+        )
+        platform = FakePlatform(self.workforce)
+
+        result = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-wake-no-ack",
+        ).run_until_idle(max_actions=1)
+
+        action = self.workforce._db().connection.execute(
+            "SELECT * FROM outbox_actions WHERE action_type = 'WAKE_MESSAGE' AND aggregate_id = ?",
+            (message["message_id"],),
+        ).fetchone()
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(action["status"], "PENDING")
+        self.assertEqual(self.workforce.message_status(message["message_id"])["delivery_status"], "QUEUED")
 
     def test_worker_reconciles_stable_app_server_compaction_ids(self):
         platform = FakePlatform(self.workforce)
@@ -175,6 +267,229 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status["compaction_count"], 31)
         self.assertEqual(status["status"], "ROTATING")
         self.assertEqual(self.workforce.count_rotations(self.builder["role_id"]), 1)
+
+    def test_unclaimed_successor_is_failed_and_candidate_archive_retries(self):
+        trigger = self._prepare_rotation()
+        platform = FakePlatform(self.workforce)
+
+        first = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-unclaimed-successor",
+        ).run_until_idle(max_actions=1)
+
+        self.assertEqual(first["failed"], 1)
+        candidate = self.workforce._db().connection.execute(
+            """
+            SELECT e.*, s.session_id, s.status AS session_status
+            FROM employees e
+            JOIN employee_sessions s ON s.employee_id = e.employee_id
+            WHERE e.role_id = ? AND e.generation_no = 2
+            """,
+            (self.builder["role_id"],),
+        ).fetchone()
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate["status"], "FAILED")
+        self.assertEqual(candidate["session_status"], "FAILED")
+
+        archive_actions = self._outbox_rows("ARCHIVE_CANDIDATE")
+        self.assertEqual(len(archive_actions), 1)
+        archive_payload = json.loads(archive_actions[0]["payload_json"])
+        self.assertEqual(archive_payload["rotation_id"], trigger["rotation_id"])
+        self.assertEqual(archive_payload["employee_id"], candidate["employee_id"])
+        self.assertEqual(archive_payload["thread_id"], candidate["session_id"])
+        self.assertEqual(archive_actions[0]["status"], "PENDING")
+
+        platform.archive_failures_remaining = 1
+        self._make_outbox_due(archive_actions[0]["action_id"])
+        failed_archive = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-candidate-archive-fails",
+        ).run_until_idle(max_actions=1)
+        self.assertEqual(failed_archive["failed"], 1)
+        after_failure = self._outbox_rows("ARCHIVE_CANDIDATE")[0]
+        self.assertEqual(after_failure["status"], "PENDING")
+        self.assertEqual(after_failure["attempt_count"], 1)
+
+        self._make_outbox_due(after_failure["action_id"])
+        recovered = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-candidate-archive-recovers",
+        ).run_until_idle(max_actions=1)
+        self.assertEqual(recovered["failed"], 0)
+        completed = self._outbox_rows("ARCHIVE_CANDIDATE")[0]
+        self.assertEqual(completed["status"], "DONE")
+        self.assertEqual(completed["attempt_count"], 2)
+        self.assertEqual(platform.archived, [candidate["session_id"]])
+
+    def test_spawn_retry_reuses_existing_provisioning_candidate_thread(self):
+        trigger = self._prepare_rotation()
+        candidate_session = "thread-existing-candidate"
+        candidate = self.workforce.create_successor_candidate(
+            rotation_id=trigger["rotation_id"], session_id=candidate_session
+        )
+        platform = FakePlatform(self.workforce)
+
+        def claim(thread_id):
+            self.assertEqual(thread_id, candidate_session)
+            bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+            self.workforce.claim_handoff(
+                session_id=thread_id,
+                rotation_id=trigger["rotation_id"],
+                claim_token=trigger["claim_token"],
+                acceptance=bundle["acceptance"],
+            )
+
+        platform.claim_on_turn = claim
+        result = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-reuse-provisioning",
+        ).run_until_idle(max_actions=1)
+
+        continued_threads = [turn[0] for turn in platform.turns] + [
+            wake[0] for wake in platform.wakes
+        ]
+        role = self.workforce.role_status(self.builder["role_id"])
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(platform.created, [])
+        self.assertEqual(continued_threads, [candidate_session])
+        self.assertEqual(role["active_employee_id"], candidate["employee_id"])
+        self.assertEqual(role["routing_epoch"], 2)
+
+    def test_commit_fails_and_archives_all_losing_successor_candidates(self):
+        trigger = self._prepare_rotation()
+        candidate_sessions = [f"thread-candidate-{index}" for index in range(1, 4)]
+        candidates = [
+            self.workforce.create_successor_candidate(
+                rotation_id=trigger["rotation_id"], session_id=session_id
+            )
+            for session_id in candidate_sessions
+        ]
+        platform = FakePlatform(self.workforce)
+
+        def claim(thread_id):
+            bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+            self.workforce.claim_handoff(
+                session_id=thread_id,
+                rotation_id=trigger["rotation_id"],
+                claim_token=trigger["claim_token"],
+                acceptance=bundle["acceptance"],
+            )
+
+        platform.claim_on_turn = claim
+        result = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-clean-losing-candidates",
+        ).run_until_idle()
+
+        role = self.workforce.role_status(self.builder["role_id"])
+        winner_id = role["active_employee_id"]
+        candidate_ids = {candidate["employee_id"] for candidate in candidates}
+        loser_ids = candidate_ids - {winner_id}
+        self.assertEqual(result["failed"], 0)
+        self.assertIn(winner_id, candidate_ids)
+        self.assertEqual(len(loser_ids), 2)
+        self.assertEqual(role["routing_epoch"], 2)
+        self.assertEqual(platform.created, [])
+
+        rows = self.workforce._db().connection.execute(
+            """
+            SELECT e.employee_id, e.status, s.session_id, s.status AS session_status
+            FROM employees e
+            JOIN employee_sessions s ON s.employee_id = e.employee_id
+            WHERE e.role_id = ? AND e.generation_no = 2
+            ORDER BY e.attempt_no
+            """,
+            (self.builder["role_id"],),
+        ).fetchall()
+        for row in rows:
+            if row["employee_id"] == winner_id:
+                self.assertEqual(row["status"], "ACTIVE")
+                self.assertEqual(row["session_status"], "ACTIVE")
+            else:
+                self.assertEqual(row["status"], "FAILED")
+                self.assertEqual(row["session_status"], "FAILED")
+
+        archive_actions = self._outbox_rows("ARCHIVE_CANDIDATE")
+        self.assertEqual(len(archive_actions), len(loser_ids))
+        self.assertTrue(all(row["status"] == "DONE" for row in archive_actions))
+        archived_loser_ids = {
+            json.loads(row["payload_json"])["employee_id"] for row in archive_actions
+        }
+        self.assertEqual(archived_loser_ids, loser_ids)
+        archived_loser_threads = {
+            json.loads(row["payload_json"])["thread_id"] for row in archive_actions
+        }
+        expected_loser_threads = {
+            row["session_id"] for row in rows if row["employee_id"] in loser_ids
+        }
+        self.assertEqual(archived_loser_threads, expected_loser_threads)
+        self.assertTrue(expected_loser_threads.issubset(set(platform.archived)))
+
+    def test_oversized_archive_restarts_poisoned_app_server_before_native_archive(self):
+        trigger = self._prepare_rotation()
+        candidate = self.workforce.create_successor_candidate(
+            rotation_id=trigger["rotation_id"], session_id="thread-successor-oversized"
+        )
+        bundle = self.workforce.rotation_bundle(trigger["rotation_id"])
+        self.workforce.claim_handoff(
+            session_id="thread-successor-oversized",
+            rotation_id=trigger["rotation_id"],
+            claim_token=trigger["claim_token"],
+            acceptance=bundle["acceptance"],
+        )
+        self.workforce.commit_handoff(trigger["rotation_id"])
+        self.workforce.set_auto_gate("READY", {"test": True})
+        with self.workforce._db().immediate() as connection:
+            connection.execute(
+                "UPDATE outbox_actions SET available_at = '2099-01-01T00:00:00.000000Z' WHERE action_type != 'ARCHIVE_EMPLOYEE' AND status = 'PENDING'"
+            )
+
+        archived = []
+
+        class OversizedPlatform:
+            def __init__(self):
+                self.poisoned = False
+                self.closed = False
+
+            def read_thread(self, *, thread_id, include_turns):
+                if thread_id == "thread-builder":
+                    self.poisoned = True
+                    raise AppServerLineTooLarge(1024)
+                return {"id": thread_id, "turns": []}
+
+            def archive_thread(self, *, thread_id):
+                if self.poisoned:
+                    raise RuntimeError("poisoned client reused")
+                archived.append(thread_id)
+                return {"ok": True}
+
+            def close(self):
+                self.closed = True
+
+        first = OversizedPlatform()
+        second = OversizedPlatform()
+        with mock.patch(
+            "agent_workforce.appserver.CodexAppServerPlatform.from_environment",
+            side_effect=[first, second],
+        ) as factory:
+            result = Coordinator(
+                self.project, worker_id="worker-oversized-archive"
+            ).run_until_idle(max_actions=1)
+
+        archive = self.workforce.archive_status(self.builder["employee_id"])
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(factory.call_count, 2)
+        self.assertTrue(first.closed)
+        self.assertTrue(second.closed)
+        self.assertEqual(archive["status"], "PARTIAL")
+        self.assertEqual(self.workforce.rotation_bundle(trigger["rotation_id"])["status"], "ARCHIVED")
+        self.assertEqual(archived, ["thread-builder"])
+        self.assertEqual(candidate["employee_id"], self.workforce.role_status(self.builder["role_id"])["active_employee_id"])
 
     def test_real_platform_worker_refuses_unverified_automatic_mode(self):
         with self.assertRaises(WorkforceError) as raised:

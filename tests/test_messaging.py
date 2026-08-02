@@ -57,6 +57,36 @@ class WorkforceMessagingTests(unittest.TestCase):
         self.assertEqual(duplicate["status"], "ACKED")
         self.assertEqual(self.workforce.count_consumptions(sent["message_id"]), 1)
 
+    def test_exact_receive_leases_only_the_requested_message(self):
+        first = self.workforce.send_message(
+            session_id="thread-sender",
+            recipient="recipient",
+            body="First",
+            idempotency_key="exact-first",
+        )
+        second = self.workforce.send_message(
+            session_id="thread-sender",
+            recipient="recipient",
+            body="Second",
+            idempotency_key="exact-second",
+        )
+
+        received_second = self.workforce.receive_messages(
+            session_id="thread-recipient",
+            message_id=second["message_id"],
+        )
+        first_status = self.workforce.message_status(first["message_id"])
+
+        self.assertEqual([item["message_id"] for item in received_second], [second["message_id"]])
+        self.assertEqual(first_status["delivery_status"], "QUEUED")
+        self.assertIsNone(first_status["attempt_token"])
+
+        repeated = self.workforce.receive_messages(
+            session_id="thread-recipient",
+            message_id=second["message_id"],
+        )
+        self.assertEqual(repeated[0]["attempt_token"], received_second[0]["attempt_token"])
+
     def test_wrong_or_retired_attempt_cannot_ack(self):
         sent = self.workforce.send_message(
             session_id="thread-sender",

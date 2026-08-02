@@ -208,8 +208,8 @@ class WorkforceCliTests(unittest.TestCase):
         receive_code, received, _ = self.run_cli(
             "message",
             "receive",
-            "--limit",
-            "5",
+            "--message-id",
+            sent["data"]["message_id"],
             environment={"CODEX_THREAD_ID": "thread-reviewer"},
         )
         delivery = received["data"][0]

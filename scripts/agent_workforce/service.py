@@ -1702,6 +1702,137 @@ class Workforce:
             "status": "PROVISIONING",
         }
 
+    def successor_candidates(self, rotation_id: str) -> list[dict[str, Any]]:
+        rotation = self._db().connection.execute(
+            "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
+        ).fetchone()
+        if rotation is None:
+            raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+        rows = self._db().connection.execute(
+            """
+            SELECT e.*, s.session_id, s.status AS session_status
+            FROM employees e
+            JOIN employee_sessions s ON s.employee_id = e.employee_id
+            WHERE e.role_id = ? AND e.generation_no = ? AND e.kind = 'ROOT'
+              AND e.status = 'PROVISIONING' AND s.status = 'STARTING'
+            ORDER BY e.attempt_no, e.created_at, e.employee_id
+            """,
+            (rotation["role_id"], rotation["successor_generation_no"]),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _enqueue_candidate_archive(
+        connection: Any,
+        *,
+        rotation_id: str,
+        employee_id: str | None,
+        thread_id: str,
+        reason: str,
+        now: str,
+    ) -> None:
+        identity = employee_id or content_hash({"thread_id": thread_id})
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO outbox_actions(
+                action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                status, available_at, created_at, updated_at
+            ) VALUES (?, 'ARCHIVE_CANDIDATE', ?, ?, ?, 'PENDING', ?, ?, ?)
+            """,
+            (
+                new_id("action"),
+                identity,
+                f"archive-candidate:{identity}",
+                json_dumps(
+                    {
+                        "rotation_id": rotation_id,
+                        "employee_id": employee_id,
+                        "thread_id": thread_id,
+                        "reason": reason,
+                    }
+                ),
+                now,
+                now,
+                now,
+            ),
+        )
+
+    def fail_successor_candidate(
+        self,
+        *,
+        rotation_id: str,
+        employee_id: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            rotation = connection.execute(
+                "SELECT * FROM rotations WHERE rotation_id = ?", (rotation_id,)
+            ).fetchone()
+            if rotation is None:
+                raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            candidate = connection.execute(
+                """
+                SELECT e.*, s.session_id, s.status AS session_status
+                FROM employees e JOIN employee_sessions s ON s.employee_id = e.employee_id
+                WHERE e.employee_id = ?
+                ORDER BY s.created_at LIMIT 1
+                """,
+                (employee_id,),
+            ).fetchone()
+            if candidate is None:
+                raise WorkforceError("EMPLOYEE_NOT_FOUND", f"Unknown employee: {employee_id}")
+            if (
+                candidate["role_id"] != rotation["role_id"]
+                or candidate["generation_no"] != rotation["successor_generation_no"]
+            ):
+                raise WorkforceError("INVALID_SUCCESSOR", "Employee is not a candidate for this rotation")
+            if candidate["status"] == "PROVISIONING":
+                connection.execute(
+                    "UPDATE employees SET status = 'FAILED', updated_at = ? WHERE employee_id = ? AND status = 'PROVISIONING'",
+                    (now, employee_id),
+                )
+                connection.execute(
+                    "UPDATE employee_sessions SET status = 'FAILED', updated_at = ? WHERE employee_id = ? AND status = 'STARTING'",
+                    (now, employee_id),
+                )
+            elif candidate["status"] != "FAILED":
+                raise WorkforceError(
+                    "INVALID_SUCCESSOR",
+                    f"Cannot fail a candidate in state {candidate['status']}",
+                )
+            self._enqueue_candidate_archive(
+                connection,
+                rotation_id=rotation_id,
+                employee_id=employee_id,
+                thread_id=candidate["session_id"],
+                reason=reason[:2000],
+                now=now,
+            )
+            row = connection.execute(
+                "SELECT * FROM employees WHERE employee_id = ?", (employee_id,)
+            ).fetchone()
+            return dict(row)
+
+    def enqueue_orphan_candidate_archive(
+        self, *, rotation_id: str, thread_id: str, reason: str
+    ) -> None:
+        now = utc_now()
+        with self._db().immediate() as connection:
+            if connection.execute(
+                "SELECT 1 FROM rotations WHERE rotation_id = ?", (rotation_id,)
+            ).fetchone() is None:
+                raise WorkforceError("ROTATION_NOT_FOUND", f"Unknown rotation: {rotation_id}")
+            self._enqueue_candidate_archive(
+                connection,
+                rotation_id=rotation_id,
+                employee_id=None,
+                thread_id=thread_id,
+                reason=reason[:2000],
+                now=now,
+            )
+
     def rotation_bundle(self, rotation_id: str) -> dict[str, Any]:
         connection = self._db().connection
         rotation = connection.execute(
@@ -1875,6 +2006,10 @@ class Workforce:
             successor = connection.execute(
                 "SELECT * FROM employees WHERE employee_id = ?", (rotation["successor_employee_id"],)
             ).fetchone()
+            successor_session = connection.execute(
+                "SELECT session_id FROM employee_sessions WHERE employee_id = ? AND status = 'STARTING' ORDER BY created_at LIMIT 1",
+                (rotation["successor_employee_id"],),
+            ).fetchone()
             handoff = connection.execute(
                 "SELECT * FROM handoffs WHERE rotation_id = ? AND version = ?",
                 (rotation_id, rotation["handoff_version"]),
@@ -1888,6 +2023,7 @@ class Workforce:
                 and role["handbook_hash"] == rotation["handbook_hash"]
                 and old["status"] == "QUIESCED"
                 and successor["status"] == "PROVISIONING"
+                and successor_session is not None
                 and handoff["status"] == "SEALED"
                 and handoff["content_hash"] == rotation["handoff_hash"]
             ):
@@ -2009,6 +2145,38 @@ class Workforce:
                 "UPDATE messages SET status = 'QUEUED', updated_at = ? WHERE recipient_role_id = ? AND status != 'ACKED'",
                 (now, role["role_id"]),
             )
+            losing_candidates = connection.execute(
+                """
+                SELECT e.employee_id, s.session_id
+                FROM employees e JOIN employee_sessions s ON s.employee_id = e.employee_id
+                WHERE e.role_id = ? AND e.generation_no = ? AND e.kind = 'ROOT'
+                  AND e.employee_id != ? AND e.status = 'PROVISIONING'
+                  AND s.status = 'STARTING'
+                ORDER BY e.attempt_no, e.employee_id
+                """,
+                (
+                    role["role_id"],
+                    rotation["successor_generation_no"],
+                    successor["employee_id"],
+                ),
+            ).fetchall()
+            for loser in losing_candidates:
+                connection.execute(
+                    "UPDATE employees SET status = 'FAILED', updated_at = ? WHERE employee_id = ? AND status = 'PROVISIONING'",
+                    (now, loser["employee_id"]),
+                )
+                connection.execute(
+                    "UPDATE employee_sessions SET status = 'FAILED', updated_at = ? WHERE employee_id = ? AND status = 'STARTING'",
+                    (now, loser["employee_id"]),
+                )
+                self._enqueue_candidate_archive(
+                    connection,
+                    rotation_id=rotation_id,
+                    employee_id=loser["employee_id"],
+                    thread_id=loser["session_id"],
+                    reason="lost successor claim",
+                    now=now,
+                )
             connection.execute(
                 "UPDATE handoffs SET status = 'COMMITTED' WHERE rotation_id = ? AND version = ? AND status = 'SEALED'",
                 (rotation_id, handoff["version"]),
@@ -2048,6 +2216,30 @@ class Workforce:
                             "rotation_id": rotation_id,
                             "employee_id": old["employee_id"],
                             "thread_id": old_session["session_id"] if old_session else None,
+                        }
+                    ),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO outbox_actions(
+                    action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                    status, available_at, created_at, updated_at
+                ) VALUES (?, 'CONTINUE_SUCCESSOR', ?, ?, ?, 'PENDING', ?, ?, ?)
+                """,
+                (
+                    new_id("action"),
+                    rotation_id,
+                    f"continue-successor:{rotation_id}",
+                    json_dumps(
+                        {
+                            "rotation_id": rotation_id,
+                            "role_id": role["role_id"],
+                            "employee_id": successor["employee_id"],
+                            "thread_id": successor_session["session_id"],
                         }
                     ),
                     now,
@@ -2191,11 +2383,31 @@ class Workforce:
                 """,
                 (now,),
             )
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'PENDING', lease_token = NULL, lease_until = NULL,
+                    available_at = ?, last_error_json = NULL, updated_at = ?
+                WHERE action_type = 'WAKE_MESSAGE' AND status IN ('DONE', 'FAILED')
+                  AND aggregate_id IN (
+                      SELECT message_id FROM message_deliveries WHERE status = 'QUEUED'
+                  )
+                """,
+                (now, now),
+            )
         return int(requeued)
 
-    def receive_messages(self, *, session_id: str, limit: int = 10) -> list[dict[str, Any]]:
+    def receive_messages(
+        self,
+        *,
+        session_id: str,
+        limit: int = 10,
+        message_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         if limit < 1 or limit > 100:
             raise WorkforceError("INVALID_LIMIT", "limit must be between 1 and 100")
+        if message_id is not None and not re.fullmatch(r"msg_[0-9a-f]{32}", message_id):
+            raise WorkforceError("INVALID_MESSAGE", "message_id must be canonical")
         database = self._db()
         now = utc_now()
         received: list[dict[str, Any]] = []
@@ -2204,6 +2416,34 @@ class Workforce:
             self._requeue_expired_message_deliveries(
                 connection, now=now, recipient_role_id=recipient["role_id"]
             )
+            if message_id is not None:
+                existing = connection.execute(
+                    """
+                    SELECT m.*, d.attempt_token, d.lease_until,
+                           d.leased_employee_id, d.status AS delivery_status
+                    FROM messages m JOIN message_deliveries d
+                      ON d.message_id = m.message_id
+                     AND d.recipient_role_id = m.recipient_role_id
+                    WHERE m.message_id = ? AND m.recipient_role_id = ?
+                    """,
+                    (message_id, recipient["role_id"]),
+                ).fetchone()
+                if existing is None:
+                    raise WorkforceError(
+                        "MESSAGE_NOT_FOUND", f"Unknown inbox message: {message_id}"
+                    )
+                if (
+                    existing["delivery_status"] == "DELIVERED"
+                    and existing["leased_employee_id"] == recipient["employee_id"]
+                    and existing["lease_until"] is not None
+                    and existing["lease_until"] > now
+                ):
+                    item = dict(existing)
+                    item["status"] = "DELIVERED"
+                    item.pop("delivery_status", None)
+                    return [item]
+                if existing["delivery_status"] == "ACKED":
+                    return []
             rows = connection.execute(
                 """
                 SELECT m.*
@@ -2211,10 +2451,16 @@ class Workforce:
                 JOIN message_deliveries d
                   ON d.message_id = m.message_id AND d.recipient_role_id = m.recipient_role_id
                 WHERE m.recipient_role_id = ? AND d.status = 'QUEUED'
+                  AND (? IS NULL OR m.message_id = ?)
                 ORDER BY m.created_at, m.message_id
                 LIMIT ?
                 """,
-                (recipient["role_id"], limit),
+                (
+                    recipient["role_id"],
+                    message_id,
+                    message_id,
+                    1 if message_id is not None else limit,
+                ),
             ).fetchall()
             for message in rows:
                 attempt_token = new_id("attempt")
@@ -2335,7 +2581,31 @@ class Workforce:
                 "UPDATE messages SET status = 'ACKED', updated_at = ? WHERE message_id = ?",
                 (now, message_id),
             )
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'DONE', lease_token = NULL, lease_until = NULL, updated_at = ?
+                WHERE action_type = 'WAKE_MESSAGE' AND aggregate_id = ?
+                  AND status IN ('PENDING', 'LEASED', 'DONE')
+                """,
+                (now, message_id),
+            )
             return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
+
+    def message_status(self, message_id: str) -> dict[str, Any]:
+        row = self._db().connection.execute(
+            """
+            SELECT m.*, d.status AS delivery_status, d.attempt_count,
+                   d.leased_employee_id, d.attempt_token, d.lease_until
+            FROM messages m JOIN message_deliveries d
+              ON d.message_id = m.message_id AND d.recipient_role_id = m.recipient_role_id
+            WHERE m.message_id = ?
+            """,
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("MESSAGE_NOT_FOUND", f"Unknown message: {message_id}")
+        return dict(row)
 
     def force_replace_for_test(
         self,
@@ -2556,6 +2826,14 @@ class Workforce:
             return dict(
                 connection.execute("SELECT * FROM archives WHERE employee_id = ?", (employee_id,)).fetchone()
             )
+
+    def archive_status(self, employee_id: str) -> dict[str, Any]:
+        row = self._db().connection.execute(
+            "SELECT * FROM archives WHERE employee_id = ?", (employee_id,)
+        ).fetchone()
+        if row is None:
+            raise WorkforceError("ARCHIVE_NOT_FOUND", f"No archive exists for {employee_id}")
+        return dict(row)
 
     def mark_native_archived(
         self,
@@ -3031,6 +3309,9 @@ class Workforce:
             "invariant_violations": violations,
             "pending_outbox": self._db().connection.execute(
                 "SELECT COUNT(*) FROM outbox_actions WHERE status IN ('PENDING', 'LEASED')"
+            ).fetchone()[0],
+            "failed_outbox": self._db().connection.execute(
+                "SELECT COUNT(*) FROM outbox_actions WHERE status = 'FAILED'"
             ).fetchone()[0],
         }
 
