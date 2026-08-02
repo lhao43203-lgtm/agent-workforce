@@ -1,0 +1,141 @@
+﻿AGENT WORKFORCE：新设备 + 全新项目启动说明
+==========================================
+
+给新设备上的 Codex：
+
+只有在用户明确要求你读取并执行本文件时，才按下面步骤操作。请先完整读取本文件，再行动。
+
+适用范围
+--------
+
+这是“新设备 + 全新项目”安装包，不包含旧项目业务状态。
+
+- 不要执行 device prepare。
+- 不要执行 device claim。
+- 不要复制或伪造旧项目的 .agent-workforce 目录。
+- 新项目将生成新的 role_id、employee_id 和 task_id。
+- 如果用户实际需要延续旧项目，停止本流程，改用 Skill 中的离线设备迁移协议。
+
+包内结构
+--------
+
+ZIP 必须解压为唯一顶层目录 `agent-workforce`。不得把文件平铺到 ZIP 根目录，
+也不得把目录改名为 agent-workforce-kit 或其他名称；发布器会校验目录名。
+
+本文件所在的 `agent-workforce` 目录就是 <plugin-root>，其中必须存在：
+
+- .codex-plugin/plugin.json
+- hooks/hooks.json
+- skills/manage-agent-workforce/SKILL.md
+- scripts/publish_plugin.py
+- scripts/workforce.py
+- portable/NEW_PROJECT_AGENTS.md
+- portable/marketplace-template.json
+
+阶段 A：安装插件
+----------------
+
+1. 读取 .codex-plugin/plugin.json，确认插件名为 agent-workforce。
+2. 检查 `python --version`。必须是 Python 3.11 或更高版本。
+3. 如果 Python 不存在或版本过低，停止并告诉用户；不要下载、复制或静默安装运行时。
+4. 从 <plugin-root> 执行：
+
+   python scripts\publish_plugin.py
+   python scripts\publish_plugin.py --verify-only
+
+5. 发布目标应为当前用户的：
+
+   %USERPROFILE%\plugins\agent-workforce
+
+6. 如果发布器报告 UNMANAGED_TARGET、UNMANAGED_FILES、MIRROR_MODIFIED、
+   PUBLISH_RECOVERY_CONFLICT 或任何校验错误，停止。不得删除、覆盖或手工修补目标。
+7. 配置个人 marketplace：
+
+   %USERPROFILE%\.agents\plugins\marketplace.json
+
+   - 文件不存在时，可以以 portable/marketplace-template.json 为初始内容。
+   - 文件已经存在时，只合并 agent-workforce 插件项，保留所有其他字段、未知字段和插件。
+   - 不得用模板覆盖已有 marketplace.json。
+   - 如果现有 JSON 结构无效、存在多个同名项，或已有 agent-workforce 指向不同的
+     source/path，停止并请求用户确认；不得猜测、删除或静默改写。
+8. 确认 marketplace 中的本地路径是：
+
+   ./plugins/agent-workforce
+
+9. 告诉用户完成以下人工安全步骤，然后停止安装阶段：
+
+   - 重启或刷新 Codex Desktop。
+   - 从 Personal 插件源安装或刷新 Agent Workforce。
+   - 新建一个 Codex 任务。
+   - 打开 /hooks，审查并信任 Agent Workforce Hooks。
+
+不要自动操作 Codex Desktop UI，也不要代替用户批准 Hook 信任。
+
+阶段 B：初始化全新项目
+----------------------
+
+阶段 A 和人工安全步骤完成后，用户应在目标项目中打开一个全新的独立根任务，
+再次让 Codex 读取本文件。用户必须同时给出本 TXT 的绝对路径和目标项目根目录；
+不要根据当前工作目录或同名文件猜测路径。
+
+1. 确认当前目录就是用户指定的项目根目录。
+2. 检查项目根的 AGENTS.md：
+
+   - 不存在时，将 portable/NEW_PROJECT_AGENTS.md 复制为项目根 AGENTS.md。
+   - 已存在时，只合并其中的 “Agent Workforce” 章节，不得覆盖原有说明。
+
+3. 明确调用 `$manage-agent-workforce`，并完整读取它要求的 CLI protocol。
+4. 确认这是全新项目；不要调用任何 device 子命令。
+5. 如果 .agent-workforce 不存在，执行 init，默认 mode=auto。
+6. init 后立即运行 doctor。只有 doctor 将自动模式确认到 READY 时，才宣称自动模式可用；
+   否则按 Skill 的 DEGRADED/fallback 流程报告真实状态。
+7. 不要自作主张预置岗位。向用户取得当前永久岗位的：
+
+   - alias
+   - display_name
+   - 职责/边界（岗位手册内容）
+   - 第一个任务的目标和验收条件（如果需要创建任务）
+
+8. 当前独立根任务最多注册并承载一个永久岗位。注册成功后：
+
+   - 向用户返回 role_id、employee_id，以及创建出的 task_id。
+   - 不要向用户回显 session_capability。
+   - session_capability 只能留在当前根任务，并按 Skill 要求用于后续受保护写入。
+9. 每个额外永久岗位必须由用户新建另一个独立根任务；禁止用 fork 或临时 subagent 承载永久岗位。
+10. 所有跨岗位通信按 role_id 发送；任务进展必须写入统一任务表和追加式事件历史。
+11. 不得直接编辑 workforce.sqlite3、生成视图、交接文件、档案或发布 manifest。
+
+建议用户发送给“第一个岗位根任务”的提示词
+----------------------------------------
+
+请读取并遵循 START_HERE_NEW_DEVICE.txt，然后使用 $manage-agent-workforce。
+这是新设备上的全新项目，不是迁移项目，禁止执行 device prepare/device claim。
+
+请在当前项目：
+1. 初始化 Agent Workforce（auto 模式）。
+2. 运行 doctor 并报告真实状态。
+3. 在向我确认岗位 alias、名称和职责后，只把当前独立根任务注册为一个永久岗位。
+4. 在向我确认目标和验收条件后创建第一个任务。
+5. 返回 role_id、employee_id、task_id 和 doctor 状态；不要回显任何 capability/token。
+
+日常使用约束
+------------
+
+- 每次实质工作前读取岗位状态、未完成任务和待收消息。
+- 用稳定 command_id/idempotency key 创建任务、更新任务和发送消息。
+- 用任务版本做条件更新；遇到 VERSION_CONFLICT 时先重读再合并。
+- 收到 STALE_EMPLOYEE 后立即停止写入。
+- 对话档案仅用于带理由的 history show 审计，不能作为新人启动上下文。
+- 第 31 个唯一根任务压缩事件会进入自动轮岗；不要手工复用旧 employee_id。
+
+完成标准
+--------
+
+只有同时满足以下条件，才向用户报告“新项目已就绪”：
+
+- 插件发布校验通过。
+- 用户已在 Codex Desktop 安装/刷新插件并信任 Hooks。
+- 项目 init 成功。
+- doctor 已运行并报告真实状态。
+- 至少一个永久岗位在独立根任务中注册成功。
+- 用户已收到规范 role_id 和 employee_id。

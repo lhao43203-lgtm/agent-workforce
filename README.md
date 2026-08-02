@@ -11,6 +11,8 @@ The plugin provides:
 
 It does not add an MCP server.
 
+For a new-device/new-project installation, unpack the portable bundle and ask Codex to read `START_HERE_NEW_DEVICE.txt`. That guide publishes the plugin safely, preserves any existing personal marketplace entries, stops for manual Hook trust, and bootstraps a new project without invoking the old-project device-transfer protocol.
+
 ## Publish and install locally
 
 Prerequisites on every device are Codex Desktop and Python 3.11 or newer available as `python` on `PATH`; the plugin uses only the Python standard library and never installs or copies runtimes silently.
