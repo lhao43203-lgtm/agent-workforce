@@ -17,6 +17,10 @@ from .db import Database, SCHEMA_VERSION, json_dumps
 
 TASK_STATUSES = {"BACKLOG", "READY", "IN_PROGRESS", "BLOCKED", "DONE", "CANCELLED"}
 TERMINAL_TASK_STATUSES = {"DONE", "CANCELLED"}
+MAX_HANDBOOK_BYTES = 1_048_576
+MAX_OBJECTIVE_CHARS = 20_000
+MAX_BODY_CHARS = 100_000
+MAX_STATE_JSON_BYTES = 1_048_576
 
 
 class WorkforceError(RuntimeError):
@@ -196,8 +200,8 @@ class Workforce:
         database = self._db()
         alias = self._validate_alias(alias)
         display_name = display_name.strip()
-        if not display_name:
-            raise WorkforceError("INVALID_DISPLAY_NAME", "display_name is required")
+        if not display_name or len(display_name) > 256:
+            raise WorkforceError("INVALID_DISPLAY_NAME", "display_name must be 1-256 characters")
         if not isinstance(handbook, dict) or not handbook:
             raise WorkforceError("INVALID_HANDBOOK", "handbook must be a non-empty object")
 
@@ -205,6 +209,8 @@ class Workforce:
         employee_id = new_id("emp")
         now = utc_now()
         handbook_body = json_dumps(handbook)
+        if len(handbook_body.encode("utf-8")) > MAX_HANDBOOK_BYTES:
+            raise WorkforceError("INPUT_TOO_LARGE", "handbook exceeds 1 MiB")
         handbook_digest = content_hash(handbook_body)
         handbook_path = self.state_root / "handbooks" / role_id / "v1.json"
         atomic_write_text(handbook_path, json.dumps(handbook, ensure_ascii=False, indent=2) + "\n")
@@ -289,6 +295,148 @@ class Workforce:
         if row is None:
             raise WorkforceError("EMPLOYEE_NOT_FOUND", f"Unknown employee: {employee_id}")
         return dict(row)
+
+    def register_temporary_employee(
+        self,
+        *,
+        parent_session_id: str,
+        subagent_id: str,
+        task_id: str,
+    ) -> dict[str, Any]:
+        """Register a bounded subagent behind its parent's root-task gateway."""
+
+        subagent_id = subagent_id.strip()
+        if not subagent_id or len(subagent_id) > 256 or re.search(r"[\x00-\x1f]", subagent_id):
+            raise WorkforceError("INVALID_SUBAGENT_ID", "subagent_id must be 1-256 printable characters")
+        session_id = f"subagent:{subagent_id}"
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            existing = connection.execute(
+                """
+                SELECT e.*, s.session_id FROM employee_sessions s
+                JOIN employees e ON e.employee_id = s.employee_id
+                WHERE s.session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["status"] == "ACTIVE":
+                    result = dict(existing)
+                    result["task_id"] = task_id
+                    return result
+                raise WorkforceError("SUBAGENT_EXISTS", f"Subagent is already registered: {subagent_id}")
+
+            parent = self._employee_for_session(connection, parent_session_id)
+            task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task is None:
+                raise WorkforceError("TASK_NOT_FOUND", f"Unknown task: {task_id}")
+            if task["owner_role_id"] != parent["role_id"] or task["current_employee_id"] != parent["employee_id"]:
+                raise WorkforceError("UNAUTHORIZED_ROLE", "The parent employee does not hold this task")
+            attempt_no = connection.execute(
+                """
+                SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM employees
+                WHERE role_id = ? AND generation_no = ?
+                """,
+                (parent["role_id"], parent["generation_no"]),
+            ).fetchone()[0]
+            employee_id = new_id("emp")
+            connection.execute(
+                """
+                INSERT INTO employees(
+                    employee_id, role_id, generation_no, attempt_no, kind, status,
+                    routing_epoch, compaction_count, started_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'TEMP_SUBAGENT', 'ACTIVE', ?, 0, ?, ?, ?)
+                """,
+                (
+                    employee_id,
+                    parent["role_id"],
+                    parent["generation_no"],
+                    attempt_no,
+                    parent["routing_epoch"],
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO employee_sessions(
+                    session_id, employee_id, endpoint_kind, parent_session_id, status,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'TEMP_SUBAGENT', ?, 'ACTIVE', ?, ?)
+                """,
+                (session_id, employee_id, parent_session_id, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO employee_task_assignments(employee_id, task_id, assigned_at)
+                VALUES (?, ?, ?)
+                """,
+                (employee_id, task_id, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, task_id, details_json, created_at
+                ) VALUES (?, 'TEMP_EMPLOYEE_REGISTERED', ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    parent["role_id"],
+                    employee_id,
+                    task_id,
+                    json_dumps({"subagent_id": subagent_id, "parent_session_id": parent_session_id}),
+                    now,
+                ),
+            )
+        self.render_views()
+        return {
+            "employee_id": employee_id,
+            "role_id": parent["role_id"],
+            "task_id": task_id,
+            "kind": "TEMP_SUBAGENT",
+            "status": "ACTIVE",
+            "routing_epoch": parent["routing_epoch"],
+            "session_id": session_id,
+            "parent_session_id": parent_session_id,
+        }
+
+    def retire_temporary_employee(self, *, subagent_id: str) -> dict[str, Any]:
+        session_id = f"subagent:{subagent_id.strip()}"
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            row = connection.execute(
+                """
+                SELECT e.* FROM employee_sessions s
+                JOIN employees e ON e.employee_id = s.employee_id
+                WHERE s.session_id = ? AND e.kind = 'TEMP_SUBAGENT'
+                """,
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkforceError("EMPLOYEE_NOT_FOUND", f"Unknown temporary employee: {subagent_id}")
+            if row["status"] == "ACTIVE":
+                connection.execute(
+                    """
+                    UPDATE employees SET status = 'RETIRED', retired_at = ?, updated_at = ?
+                    WHERE employee_id = ? AND status = 'ACTIVE'
+                    """,
+                    (now, now, row["employee_id"]),
+                )
+                connection.execute(
+                    "UPDATE employee_sessions SET status = 'CLOSED', updated_at = ? WHERE session_id = ?",
+                    (now, session_id),
+                )
+                connection.execute(
+                    "UPDATE employee_task_assignments SET released_at = ? WHERE employee_id = ? AND released_at IS NULL",
+                    (now, row["employee_id"]),
+                )
+            result = dict(row)
+            result["status"] = "RETIRED"
+        self.render_views()
+        return result
 
     def record_compaction(
         self,
@@ -480,10 +628,12 @@ class Workforce:
         if status not in TASK_STATUSES:
             raise WorkforceError("INVALID_TASK_STATUS", f"Unsupported task status: {status}")
         objective = objective.strip()
-        if not objective:
-            raise WorkforceError("INVALID_TASK", "objective is required")
+        if not objective or len(objective) > MAX_OBJECTIVE_CHARS:
+            raise WorkforceError("INVALID_TASK", "objective must be 1-20000 characters")
         if not isinstance(acceptance_criteria, list) or not acceptance_criteria:
             raise WorkforceError("INVALID_TASK", "acceptance_criteria must be a non-empty list")
+        if len(json_dumps(acceptance_criteria).encode("utf-8")) > MAX_STATE_JSON_BYTES:
+            raise WorkforceError("INPUT_TOO_LARGE", "acceptance criteria exceed 1 MiB")
 
         database = self._db()
         task_id = new_id("task")
@@ -563,6 +713,11 @@ class Workforce:
     ) -> dict[str, Any]:
         if status is not None and status not in TASK_STATUSES:
             raise WorkforceError("INVALID_TASK_STATUS", f"Unsupported task status: {status}")
+        if checkpoint is not None and len(checkpoint) > MAX_BODY_CHARS:
+            raise WorkforceError("INPUT_TOO_LARGE", "checkpoint exceeds 100000 characters")
+        for label, value in (("artifacts", artifacts), ("verification", verification)):
+            if value is not None and len(json_dumps(value).encode("utf-8")) > MAX_STATE_JSON_BYTES:
+                raise WorkforceError("INPUT_TOO_LARGE", f"{label} exceed 1 MiB")
         database = self._db()
         command_id = command_id or new_id("cmd")
         now = utc_now()
@@ -1300,6 +1455,8 @@ class Workforce:
         idempotency_key = idempotency_key.strip()
         if not body or not idempotency_key:
             raise WorkforceError("INVALID_MESSAGE", "body and idempotency_key are required")
+        if len(body) > MAX_BODY_CHARS or len(idempotency_key) > 256:
+            raise WorkforceError("INPUT_TOO_LARGE", "message body or idempotency key exceeds its limit")
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
@@ -1744,6 +1901,8 @@ class Workforce:
         reason = reason.strip()
         if not reason:
             raise WorkforceError("HISTORY_REASON_REQUIRED", "A history access reason is required")
+        if len(reason) > 2000:
+            raise WorkforceError("INPUT_TOO_LARGE", "history access reason exceeds 2000 characters")
         database = self._db()
         verification = self.verify_archive(employee_id)
         if not verification["valid"]:
@@ -1863,6 +2022,156 @@ class Workforce:
                 connection.execute("SELECT * FROM outbox_actions WHERE action_id = ?", (action_id,)).fetchone()
             )
 
+    def fail_outbox(
+        self,
+        action_id: str,
+        *,
+        lease_token: str,
+        error: dict[str, Any],
+        retry_delay_seconds: int = 5,
+        permanent: bool = False,
+    ) -> dict[str, Any]:
+        if retry_delay_seconds < 0 or retry_delay_seconds > 86_400:
+            raise WorkforceError("INVALID_RETRY_DELAY", "retry delay must be between 0 and 86400 seconds")
+        database = self._db()
+        now = utc_now()
+        available_at = utc_after(retry_delay_seconds)
+        next_status = "FAILED" if permanent else "PENDING"
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = ?, lease_token = NULL, lease_until = NULL,
+                    available_at = ?, last_error_json = ?, updated_at = ?
+                WHERE action_id = ? AND status = 'LEASED' AND lease_token = ?
+                  AND lease_until > ?
+                """,
+                (
+                    next_status,
+                    available_at,
+                    json_dumps(error),
+                    now,
+                    action_id,
+                    lease_token,
+                    now,
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_LEASE", "The outbox lease is missing, expired, or replaced")
+            return dict(
+                connection.execute("SELECT * FROM outbox_actions WHERE action_id = ?", (action_id,)).fetchone()
+            )
+
+    def acquire_coordinator_lease(
+        self,
+        *,
+        lease_name: str,
+        owner_id: str,
+        lease_seconds: int = 60,
+    ) -> dict[str, Any] | None:
+        lease_name = lease_name.strip()
+        owner_id = owner_id.strip()
+        if not lease_name or not owner_id:
+            raise WorkforceError("INVALID_LEASE", "lease_name and owner_id are required")
+        if lease_seconds < 1 or lease_seconds > 3600:
+            raise WorkforceError("INVALID_LEASE", "lease_seconds must be between 1 and 3600")
+        database = self._db()
+        now = utc_now()
+        expires_at = utc_after(lease_seconds)
+        lease_token = new_id("lease")
+        token_hash = content_hash(lease_token)
+        with database.immediate() as connection:
+            row = connection.execute(
+                "SELECT * FROM coordinator_leases WHERE lease_name = ?", (lease_name,)
+            ).fetchone()
+            if row is None:
+                epoch = 1
+                connection.execute(
+                    """
+                    INSERT INTO coordinator_leases(
+                        lease_name, owner_id, lease_token_hash, lease_epoch, expires_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (lease_name, owner_id, token_hash, epoch, expires_at, now),
+                )
+            elif row["expires_at"] <= now:
+                epoch = row["lease_epoch"] + 1
+                connection.execute(
+                    """
+                    UPDATE coordinator_leases
+                    SET owner_id = ?, lease_token_hash = ?, lease_epoch = ?,
+                        expires_at = ?, updated_at = ?
+                    WHERE lease_name = ? AND lease_epoch = ? AND expires_at <= ?
+                    """,
+                    (
+                        owner_id,
+                        token_hash,
+                        epoch,
+                        expires_at,
+                        now,
+                        lease_name,
+                        row["lease_epoch"],
+                        now,
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    return None
+            else:
+                return None
+        return {
+            "lease_name": lease_name,
+            "owner_id": owner_id,
+            "lease_token": lease_token,
+            "lease_epoch": epoch,
+            "expires_at": expires_at,
+        }
+
+    def renew_coordinator_lease(
+        self,
+        *,
+        lease_name: str,
+        lease_token: str,
+        lease_seconds: int = 60,
+    ) -> dict[str, Any]:
+        if lease_seconds < 1 or lease_seconds > 3600:
+            raise WorkforceError("INVALID_LEASE", "lease_seconds must be between 1 and 3600")
+        database = self._db()
+        now = utc_now()
+        expires_at = utc_after(lease_seconds)
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE coordinator_leases SET expires_at = ?, updated_at = ?
+                WHERE lease_name = ? AND lease_token_hash = ? AND expires_at > ?
+                """,
+                (expires_at, now, lease_name, content_hash(lease_token), now),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_LEASE", "The coordinator lease is missing, expired, or replaced")
+            row = connection.execute(
+                "SELECT * FROM coordinator_leases WHERE lease_name = ?", (lease_name,)
+            ).fetchone()
+            return {
+                "lease_name": row["lease_name"],
+                "owner_id": row["owner_id"],
+                "lease_epoch": row["lease_epoch"],
+                "expires_at": row["expires_at"],
+            }
+
+    def release_coordinator_lease(self, *, lease_name: str, lease_token: str) -> None:
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE coordinator_leases SET expires_at = ?, updated_at = ?
+                WHERE lease_name = ? AND lease_token_hash = ? AND expires_at > ?
+                """,
+                (now, now, lease_name, content_hash(lease_token), now),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_LEASE", "The coordinator lease is missing, expired, or replaced")
+
     def generation_stats(self, role_id: str) -> dict[str, int]:
         row = self._db().connection.execute(
             """
@@ -1929,7 +2238,8 @@ class Workforce:
         duplicate_active = connection.execute(
             """
             SELECT role_id, COUNT(*) AS active_count FROM employees
-            WHERE status = 'ACTIVE' GROUP BY role_id HAVING COUNT(*) != 1
+            WHERE status = 'ACTIVE' AND kind = 'ROOT'
+            GROUP BY role_id HAVING COUNT(*) != 1
             """
         ).fetchall()
         violations.extend({"code": "ACTIVE_EMPLOYEE_COUNT", **dict(row)} for row in duplicate_active)

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 SCHEMA = """
@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS employees (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_employee_per_role
-ON employees(role_id) WHERE status = 'ACTIVE';
+ON employees(role_id) WHERE status = 'ACTIVE' AND kind = 'ROOT';
 
 CREATE TABLE IF NOT EXISTS employee_sessions (
     session_id TEXT PRIMARY KEY,
@@ -99,6 +99,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     verification_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS employee_task_assignments (
+    employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    assigned_at TEXT NOT NULL,
+    released_at TEXT,
+    PRIMARY KEY (employee_id, task_id)
 );
 
 CREATE TABLE IF NOT EXISTS task_events (
@@ -247,6 +255,15 @@ CREATE TABLE IF NOT EXISTS outbox_actions (
 CREATE INDEX IF NOT EXISTS outbox_pending
 ON outbox_actions(status, available_at);
 
+CREATE TABLE IF NOT EXISTS coordinator_leases (
+    lease_name TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    lease_token_hash TEXT NOT NULL,
+    lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 1),
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_events (
     audit_id TEXT PRIMARY KEY,
     event_type TEXT NOT NULL,
@@ -271,6 +288,17 @@ class Database:
 
     def initialize(self, now: str) -> None:
         self.connection.executescript(SCHEMA)
+        # Version 1 used an index predicate that also included temporary
+        # subagents. Rebuild it deterministically so existing projects can
+        # register temporary employees without weakening the one-root-holder
+        # invariant.
+        self.connection.execute("DROP INDEX IF EXISTS one_active_employee_per_role")
+        self.connection.execute(
+            """
+            CREATE UNIQUE INDEX one_active_employee_per_role
+            ON employees(role_id) WHERE status = 'ACTIVE' AND kind = 'ROOT'
+            """
+        )
         self.connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
             (SCHEMA_VERSION, now),
