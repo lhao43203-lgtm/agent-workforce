@@ -25,7 +25,6 @@ def main() -> int:
     except Exception as exc:
         print(f"agent-workforce hook deferred: {type(exc).__name__}", file=sys.stderr)
         result = {
-            "continue": True,
             "systemMessage": "Agent Workforce hook input could not be processed; run doctor and reconcile.",
         }
     sys.stdout.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n")

@@ -21,6 +21,7 @@ MAX_HANDBOOK_BYTES = 1_048_576
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_BODY_CHARS = 100_000
 MAX_STATE_JSON_BYTES = 1_048_576
+MESSAGE_LEASE_SECONDS = 300
 AUTO_GATE_STATUSES = {"UNVERIFIED", "READY", "DEGRADED", "DISABLED"}
 
 
@@ -350,6 +351,221 @@ class Workforce:
             raise WorkforceError("EMPLOYEE_NOT_FOUND", f"Unknown employee: {employee_id}")
         return dict(row)
 
+    def authorize_subagent_delegation(
+        self,
+        *,
+        parent_session_id: str,
+        turn_id: str,
+        tool_use_id: str,
+        task_id: str,
+    ) -> dict[str, Any]:
+        for label, value in (("turn_id", turn_id), ("tool_use_id", tool_use_id)):
+            if not isinstance(value, str) or not value.strip() or len(value) > 256:
+                raise WorkforceError("INVALID_SUBAGENT_RUN", f"{label} must be 1-256 characters")
+        if not re.fullmatch(r"task_[0-9a-f]{32}", task_id):
+            raise WorkforceError("INVALID_TASK", "A canonical task_id is required for delegation")
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            parent = self._employee_for_session(connection, parent_session_id)
+            task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task is None:
+                raise WorkforceError("TASK_NOT_FOUND", f"Unknown task: {task_id}")
+            if (
+                task["owner_role_id"] != parent["role_id"]
+                or task["current_employee_id"] != parent["employee_id"]
+                or task["status"] in TERMINAL_TASK_STATUSES
+            ):
+                raise WorkforceError(
+                    "UNAUTHORIZED_ROLE", "The current employee does not hold this active task"
+                )
+            existing = connection.execute(
+                "SELECT * FROM subagent_runs WHERE tool_use_id = ?", (tool_use_id,)
+            ).fetchone()
+            if existing is not None:
+                if not (
+                    existing["parent_session_id"] == parent_session_id
+                    and existing["turn_id"] == turn_id
+                    and existing["task_id"] == task_id
+                ):
+                    raise WorkforceError(
+                        "IDEMPOTENCY_CONFLICT",
+                        "The subagent tool call was already authorized for different work",
+                    )
+                return dict(existing)
+            conflicting_task = connection.execute(
+                """
+                SELECT task_id FROM subagent_runs
+                WHERE parent_session_id = ? AND turn_id = ? AND status = 'AUTHORIZED'
+                  AND task_id != ?
+                LIMIT 1
+                """,
+                (parent_session_id, turn_id, task_id),
+            ).fetchone()
+            if conflicting_task is not None:
+                raise WorkforceError(
+                    "SUBAGENT_TASK_CONFLICT",
+                    "Parallel subagents in one parent turn must share one durable task gateway",
+                    details={"existing_task_id": conflicting_task["task_id"], "task_id": task_id},
+                )
+            run_id = new_id("subrun")
+            connection.execute(
+                """
+                INSERT INTO subagent_runs(
+                    run_id, parent_session_id, turn_id, tool_use_id, task_id,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'AUTHORIZED', ?, ?)
+                """,
+                (run_id, parent_session_id, turn_id, tool_use_id, task_id, now, now),
+            )
+            return dict(
+                connection.execute("SELECT * FROM subagent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            )
+
+    def start_subagent_run(
+        self,
+        *,
+        parent_session_id: str,
+        turn_id: str,
+        agent_id: str,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        agent_id = agent_id.strip()
+        if not agent_id or len(agent_id) > 256 or re.search(r"[\x00-\x1f]", agent_id):
+            raise WorkforceError("INVALID_SUBAGENT_ID", "agent_id must be 1-256 printable characters")
+        if not isinstance(turn_id, str) or not turn_id.strip() or len(turn_id) > 256:
+            raise WorkforceError("INVALID_SUBAGENT_RUN", "turn_id must be 1-256 characters")
+        database = self._db()
+        now = utc_now()
+        with database.immediate() as connection:
+            parent = self._employee_for_session(connection, parent_session_id)
+            existing = connection.execute(
+                "SELECT * FROM subagent_runs WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if existing is not None:
+                return dict(existing)
+            if task_id is not None:
+                task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+                if task is None:
+                    raise WorkforceError("TASK_NOT_FOUND", f"Unknown task: {task_id}")
+                if (
+                    task["owner_role_id"] != parent["role_id"]
+                    or task["current_employee_id"] != parent["employee_id"]
+                    or task["status"] in TERMINAL_TASK_STATUSES
+                ):
+                    raise WorkforceError(
+                        "UNAUTHORIZED_ROLE", "The parent employee does not hold this active task"
+                    )
+                run_id = new_id("subrun")
+                connection.execute(
+                    """
+                    INSERT INTO subagent_runs(
+                        run_id, parent_session_id, turn_id, tool_use_id, agent_id,
+                        task_id, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                    """,
+                    (
+                        run_id,
+                        parent_session_id,
+                        turn_id,
+                        f"legacy-hook:{agent_id}",
+                        agent_id,
+                        task_id,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                authorized = connection.execute(
+                    """
+                    SELECT * FROM subagent_runs
+                    WHERE parent_session_id = ? AND turn_id = ? AND status = 'AUTHORIZED'
+                    ORDER BY created_at, run_id LIMIT 1
+                    """,
+                    (parent_session_id, turn_id),
+                ).fetchone()
+                if authorized is None:
+                    run_id = new_id("subrun")
+                    connection.execute(
+                        """
+                        INSERT INTO subagent_runs(
+                            run_id, parent_session_id, turn_id, agent_id,
+                            status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?)
+                        """,
+                        (run_id, parent_session_id, turn_id, agent_id, now, now),
+                    )
+                else:
+                    run_id = authorized["run_id"]
+                    connection.execute(
+                        """
+                        UPDATE subagent_runs SET agent_id = ?, status = 'ACTIVE', updated_at = ?
+                        WHERE run_id = ? AND status = 'AUTHORIZED' AND agent_id IS NULL
+                        """,
+                        (agent_id, now, run_id),
+                    )
+                    if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                        raise WorkforceError(
+                            "SUBAGENT_RUN_CONFLICT", "Another subagent consumed this authorization"
+                        )
+            return dict(
+                connection.execute("SELECT * FROM subagent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            )
+
+    def attach_subagent_employee(self, *, run_id: str, employee_id: str) -> dict[str, Any]:
+        database = self._db()
+        with database.immediate() as connection:
+            employee = connection.execute(
+                "SELECT * FROM employees WHERE employee_id = ? AND kind = 'TEMP_SUBAGENT'",
+                (employee_id,),
+            ).fetchone()
+            run = connection.execute("SELECT * FROM subagent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if employee is None or run is None or run["status"] != "ACTIVE":
+                raise WorkforceError("INVALID_SUBAGENT_RUN", "Subagent run or employee is invalid")
+            if run["employee_id"] not in {None, employee_id}:
+                raise WorkforceError("SUBAGENT_RUN_CONFLICT", "Run is attached to another employee")
+            assignment = connection.execute(
+                """
+                SELECT 1 FROM employee_task_assignments
+                WHERE employee_id = ? AND task_id = ? AND released_at IS NULL
+                """,
+                (employee_id, run["task_id"]),
+            ).fetchone()
+            if assignment is None:
+                raise WorkforceError(
+                    "SUBAGENT_RUN_CONFLICT", "Temporary employee does not hold the authorized task"
+                )
+            connection.execute(
+                "UPDATE subagent_runs SET employee_id = ?, updated_at = ? WHERE run_id = ?",
+                (employee_id, utc_now(), run_id),
+            )
+            return dict(
+                connection.execute("SELECT * FROM subagent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            )
+
+    def close_subagent_run(self, *, agent_id: str) -> None:
+        with self._db().immediate() as connection:
+            connection.execute(
+                """
+                UPDATE subagent_runs SET status = 'CLOSED', updated_at = ?
+                WHERE agent_id = ? AND status = 'ACTIVE'
+                """,
+                (utc_now(), agent_id),
+            )
+
+    def is_subagent_turn(self, *, parent_session_id: str, turn_id: str) -> bool:
+        return (
+            self._db().connection.execute(
+                """
+                SELECT 1 FROM subagent_runs
+                WHERE parent_session_id = ? AND turn_id = ?
+                LIMIT 1
+                """,
+                (parent_session_id, turn_id),
+            ).fetchone()
+            is not None
+        )
+
     def register_temporary_employee(
         self,
         *,
@@ -368,16 +584,28 @@ class Workforce:
         with database.immediate() as connection:
             existing = connection.execute(
                 """
-                SELECT e.*, s.session_id FROM employee_sessions s
+                SELECT e.*, s.session_id, s.parent_session_id,
+                       a.task_id AS assigned_task_id
+                FROM employee_sessions s
                 JOIN employees e ON e.employee_id = s.employee_id
+                LEFT JOIN employee_task_assignments a
+                  ON a.employee_id = e.employee_id AND a.released_at IS NULL
                 WHERE s.session_id = ?
                 """,
                 (session_id,),
             ).fetchone()
             if existing is not None:
                 if existing["status"] == "ACTIVE":
+                    if (
+                        existing["assigned_task_id"] != task_id
+                        or existing["parent_session_id"] != parent_session_id
+                    ):
+                        raise WorkforceError(
+                            "IDEMPOTENCY_CONFLICT",
+                            "The subagent is already registered to a different task gateway",
+                        )
                     result = dict(existing)
-                    result["task_id"] = task_id
+                    result["task_id"] = existing["assigned_task_id"]
                     return result
                 raise WorkforceError("SUBAGENT_EXISTS", f"Subagent is already registered: {subagent_id}")
 
@@ -926,7 +1154,23 @@ class Workforce:
         command_id = command_id or new_id("cmd")
         now = utc_now()
         with database.immediate() as connection:
-            actor = self._employee_for_session(connection, session_id)
+            actor = self._employee_for_session(connection, session_id, require_active=False)
+            active_holder = (
+                actor["session_status"] == "ACTIVE"
+                and actor["status"] == "ACTIVE"
+                and actor["role_status"] == "ACTIVE"
+                and actor["active_employee_id"] == actor["employee_id"]
+                and actor["role_routing_epoch"] == actor["routing_epoch"]
+            )
+            draining_holder = (
+                actor["session_status"] == "ACTIVE"
+                and actor["status"] == "DRAINING"
+                and actor["role_status"] == "ROTATING"
+                and actor["active_employee_id"] == actor["employee_id"]
+                and actor["role_routing_epoch"] == actor["routing_epoch"]
+            )
+            if not active_holder and not draining_holder:
+                raise WorkforceError("STALE_EMPLOYEE", "This employee no longer holds the role")
             task = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task is None:
                 raise WorkforceError("TASK_NOT_FOUND", f"Unknown task: {task_id}")
@@ -938,6 +1182,13 @@ class Workforce:
                     "Task version changed",
                     details={"expected": expected_version, "actual": task["version"]},
                 )
+            if draining_holder:
+                allowed_statuses = {task["status"], "BLOCKED", "DONE", "CANCELLED"}
+                if status is not None and status not in allowed_statuses:
+                    raise WorkforceError(
+                        "DRAINING_RESTRICTION",
+                        "A draining employee may only checkpoint, block, finish, or cancel current work",
+                    )
             next_version = expected_version + 1
             next_status = status if status is not None else task["status"]
             next_checkpoint = checkpoint if checkpoint is not None else task["checkpoint"]
@@ -947,9 +1198,15 @@ class Workforce:
             connection.execute(
                 """
                 UPDATE roles SET work_revision = work_revision + 1, updated_at = ?
-                WHERE role_id = ? AND active_employee_id = ? AND routing_epoch = ? AND status = 'ACTIVE'
+                WHERE role_id = ? AND active_employee_id = ? AND routing_epoch = ? AND status = ?
                 """,
-                (now, actor["role_id"], actor["employee_id"], actor["routing_epoch"]),
+                (
+                    now,
+                    actor["role_id"],
+                    actor["employee_id"],
+                    actor["routing_epoch"],
+                    "ROTATING" if draining_holder else "ACTIVE",
+                ),
             )
             if connection.execute("SELECT changes()").fetchone()[0] != 1:
                 raise WorkforceError("STALE_EMPLOYEE", "Role changed while updating the task")
@@ -1899,6 +2156,43 @@ class Workforce:
             )
             return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
 
+    @staticmethod
+    def _requeue_expired_message_deliveries(
+        connection: sqlite3.Connection,
+        *,
+        now: str,
+        recipient_role_id: str | None = None,
+    ) -> int:
+        role_clause = " AND recipient_role_id = ?" if recipient_role_id else ""
+        parameters: list[Any] = [now, now]
+        if recipient_role_id:
+            parameters.append(recipient_role_id)
+        connection.execute(
+            f"""
+            UPDATE message_deliveries
+            SET leased_employee_id = NULL, attempt_token = NULL, status = 'QUEUED',
+                lease_until = NULL, delivered_at = NULL, updated_at = ?
+            WHERE status = 'DELIVERED' AND (lease_until IS NULL OR lease_until <= ?)
+            {role_clause}
+            """,
+            parameters,
+        )
+        requeued = connection.execute("SELECT changes()").fetchone()[0]
+        if requeued:
+            connection.execute(
+                """
+                UPDATE messages SET status = 'QUEUED', updated_at = ?
+                WHERE status = 'DELIVERED' AND EXISTS (
+                    SELECT 1 FROM message_deliveries d
+                    WHERE d.message_id = messages.message_id
+                      AND d.recipient_role_id = messages.recipient_role_id
+                      AND d.status = 'QUEUED'
+                )
+                """,
+                (now,),
+            )
+        return int(requeued)
+
     def receive_messages(self, *, session_id: str, limit: int = 10) -> list[dict[str, Any]]:
         if limit < 1 or limit > 100:
             raise WorkforceError("INVALID_LIMIT", "limit must be between 1 and 100")
@@ -1907,6 +2201,9 @@ class Workforce:
         received: list[dict[str, Any]] = []
         with database.immediate() as connection:
             recipient = self._employee_for_session(connection, session_id)
+            self._requeue_expired_message_deliveries(
+                connection, now=now, recipient_role_id=recipient["role_id"]
+            )
             rows = connection.execute(
                 """
                 SELECT m.*
@@ -1921,16 +2218,19 @@ class Workforce:
             ).fetchall()
             for message in rows:
                 attempt_token = new_id("attempt")
+                lease_until = utc_after(MESSAGE_LEASE_SECONDS)
                 connection.execute(
                     """
                     UPDATE message_deliveries
                     SET leased_employee_id = ?, attempt_token = ?, status = 'DELIVERED',
-                        attempt_count = attempt_count + 1, delivered_at = ?, updated_at = ?
+                        attempt_count = attempt_count + 1, lease_until = ?,
+                        delivered_at = ?, updated_at = ?
                     WHERE message_id = ? AND recipient_role_id = ? AND status = 'QUEUED'
                     """,
                     (
                         recipient["employee_id"],
                         attempt_token,
+                        lease_until,
                         now,
                         now,
                         message["message_id"],
@@ -1946,6 +2246,7 @@ class Workforce:
                 item = dict(message)
                 item["status"] = "DELIVERED"
                 item["attempt_token"] = attempt_token
+                item["lease_until"] = lease_until
                 received.append(item)
         return received
 
@@ -1997,6 +2298,10 @@ class Workforce:
                 return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
             if delivery["status"] != "DELIVERED":
                 raise WorkforceError("INVALID_DELIVERY_STATE", "The message is not awaiting acknowledgement")
+            if delivery["lease_until"] is None or delivery["lease_until"] <= now:
+                raise WorkforceError(
+                    "STALE_ATTEMPT", "The delivery attempt expired before acknowledgement"
+                )
 
             connection.execute(
                 """
@@ -2008,9 +2313,11 @@ class Workforce:
             )
             connection.execute(
                 """
-                UPDATE message_deliveries SET status = 'ACKED', acked_at = ?, updated_at = ?
+                UPDATE message_deliveries
+                SET status = 'ACKED', lease_until = NULL, acked_at = ?, updated_at = ?
                 WHERE message_id = ? AND recipient_role_id = ?
                   AND leased_employee_id = ? AND attempt_token = ? AND status = 'DELIVERED'
+                  AND lease_until > ?
                 """,
                 (
                     now,
@@ -2019,6 +2326,7 @@ class Workforce:
                     recipient["role_id"],
                     recipient["employee_id"],
                     attempt_token,
+                    now,
                 ),
             )
             if connection.execute("SELECT changes()").fetchone()[0] != 1:
@@ -2730,6 +3038,9 @@ class Workforce:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            requeued_messages = self._requeue_expired_message_deliveries(
+                connection, now=now
+            )
             connection.execute(
                 """
                 UPDATE outbox_actions
@@ -2796,6 +3107,7 @@ class Workforce:
             "repaired_handoffs": repaired_handoffs,
             "invalid_handoffs": invalid_handoffs,
             "invalid_archives": invalid_archives,
+            "requeued_messages": requeued_messages,
             "errors": errors,
             "invariant_violations": self.check_invariants(),
         }

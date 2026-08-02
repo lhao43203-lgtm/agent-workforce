@@ -13,6 +13,7 @@ from .service import Workforce, WorkforceError
 
 WorkerLauncher = Callable[[Path], bool]
 _CANONICAL_TASK_ID = re.compile(r"^task_[0-9a-f]{32}$")
+_CANONICAL_TASK_REF = re.compile(r"(?<![0-9a-f])task_[0-9a-f]{32}(?![0-9a-f])")
 
 
 def find_project_root(start: str | Path) -> Path | None:
@@ -219,11 +220,16 @@ def _postcompact(
     payload: dict[str, Any],
     binding: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    if not binding or binding["kind"] != "ROOT" or not _is_current_root(binding):
-        return {"continue": True}
     trigger = payload.get("trigger")
     turn_id = payload.get("turn_id")
     if trigger not in {"manual", "auto"} or not isinstance(turn_id, str) or not turn_id:
+        return {"continue": True}
+    session_id = _session_id(payload)
+    if session_id and workforce.is_subagent_turn(
+        parent_session_id=session_id, turn_id=turn_id
+    ):
+        return {"continue": True}
+    if not binding or binding["kind"] != "ROOT" or not _is_current_root(binding):
         return {"continue": True}
     workforce.record_compaction(
         session_id=binding["session_id"],
@@ -234,7 +240,50 @@ def _postcompact(
 
 
 def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, Any] | None) -> dict[str, Any]:
-    if binding is None or binding["kind"] == "TEMP_SUBAGENT" or _is_current_root(binding):
+    if binding is None or binding["kind"] == "TEMP_SUBAGENT":
+        return {}
+    tool_name = payload.get("tool_name")
+    if _is_current_root(binding):
+        if isinstance(tool_name, str) and tool_name.casefold() in {"agent", "spawn_agent"}:
+            tool_input = payload.get("tool_input")
+            encoded = json.dumps(tool_input, ensure_ascii=False) if isinstance(tool_input, dict) else ""
+            task_ids = sorted(set(_CANONICAL_TASK_REF.findall(encoded)))
+            if len(task_ids) != 1:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": (
+                            "Agent Workforce requires exactly one canonical task_id in every "
+                            "spawn_agent request so the temporary employee can use the parent task gateway."
+                        ),
+                    }
+                }
+            turn_id = payload.get("turn_id")
+            tool_use_id = payload.get("tool_use_id")
+            if not isinstance(turn_id, str) or not isinstance(tool_use_id, str):
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": "Agent Workforce cannot authorize a subagent without turn/tool IDs.",
+                    }
+                }
+            try:
+                workforce.authorize_subagent_delegation(
+                    parent_session_id=binding["session_id"],
+                    turn_id=turn_id,
+                    tool_use_id=tool_use_id,
+                    task_id=task_ids[0],
+                )
+            except WorkforceError as exc:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": f"Agent Workforce delegation rejected: {exc.code}.",
+                    }
+                }
         return {}
     command = ""
     tool_input = payload.get("tool_input")
@@ -243,8 +292,10 @@ def _pretool(workforce: Workforce, payload: dict[str, Any], binding: dict[str, A
     if (
         binding["employee_status"] == "DRAINING"
         and "workforce" in command
-        and "handoff" in command
-        and "prepare" in command
+        and (
+            ("handoff" in command and "prepare" in command)
+            or ("task" in command and "update" in command)
+        )
     ):
         return {}
     return {
@@ -279,20 +330,35 @@ def _stop(workforce: Workforce, payload: dict[str, Any], binding: dict[str, Any]
 def _subagent_start(workforce: Workforce, payload: dict[str, Any]) -> dict[str, Any]:
     parent_session_id = _session_id(payload)
     subagent_id = payload.get("agent_id")
-    task_id = payload.get("task_id")
     if not isinstance(subagent_id, str) or not subagent_id.strip():
         return {"continue": True}
-    if not isinstance(task_id, str) or not _CANONICAL_TASK_ID.fullmatch(task_id):
+    turn_id = payload.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id:
+        turn_id = f"legacy:{subagent_id}"
+    legacy_task_id = payload.get("task_id")
+    if not isinstance(legacy_task_id, str) or not _CANONICAL_TASK_ID.fullmatch(legacy_task_id):
+        legacy_task_id = None
+    run = workforce.start_subagent_run(
+        parent_session_id=parent_session_id or "",
+        turn_id=turn_id,
+        agent_id=subagent_id,
+        task_id=legacy_task_id,
+    )
+    task_id = run.get("task_id")
+    if not task_id:
         return _context_output(
             "SubagentStart",
-            "Agent Workforce: no canonical task_id was supplied for this temporary subagent. "
-            "Do not invent one or inherit the permanent role. Work through the parent task gateway "
-            "and have the parent register this agent against an existing task before durable work.",
+            "Agent Workforce recorded this subagent as unbound because its parent spawn was not "
+            "authorized with one canonical task_id. Do not perform durable work or inherit the "
+            "permanent role; return control to the parent task gateway.",
         )
     registered = workforce.register_temporary_employee(
         parent_session_id=parent_session_id or "",
         subagent_id=subagent_id,
         task_id=task_id,
+    )
+    workforce.attach_subagent_employee(
+        run_id=run["run_id"], employee_id=registered["employee_id"]
     )
     return _context_output(
         "SubagentStart",
@@ -305,6 +371,7 @@ def _subagent_start(workforce: Workforce, payload: dict[str, Any]) -> dict[str, 
 def _subagent_stop(workforce: Workforce, payload: dict[str, Any]) -> dict[str, Any]:
     subagent_id = payload.get("agent_id")
     if isinstance(subagent_id, str) and subagent_id.strip():
+        workforce.close_subagent_run(agent_id=subagent_id)
         try:
             workforce.retire_temporary_employee(subagent_id=subagent_id)
         except WorkforceError as exc:
@@ -327,7 +394,9 @@ def handle_hook(
     start = cwd if cwd is not None else payload.get("cwd", os.getcwd())
     root = find_project_root(start)
     if root is None:
-        return {"continue": True} if event != "SessionEnd" else {}
+        if event in {"SessionEnd", "PreToolUse"}:
+            return {}
+        return {"continue": True}
 
     workforce = Workforce(root)
     launcher = worker_launcher or launch_worker
@@ -338,7 +407,9 @@ def handle_hook(
 
         if event == "PostCompact":
             result = _postcompact(workforce, payload, binding)
-            _kick(mode, root, launcher)
+            binding = _binding(workforce, session_id)
+            if not binding or binding["employee_status"] != "DRAINING":
+                _kick(mode, root, launcher)
             return result
         if event == "PreToolUse":
             return _pretool(workforce, payload, binding)
@@ -357,9 +428,12 @@ def handle_hook(
         if event in {"SessionStart", "UserPromptSubmit", "Stop"}:
             workforce.reconcile()
             binding = _binding(workforce, session_id)
-            worker_started = _kick(mode, root, launcher)
             if event == "Stop":
-                return _stop(workforce, payload, binding)
+                result = _stop(workforce, payload, binding)
+                if result.get("decision") != "block":
+                    _kick(mode, root, launcher)
+                return result
+            worker_started = _kick(mode, root, launcher)
             context = _context(
                 workforce,
                 binding,
@@ -369,15 +443,19 @@ def handle_hook(
         return {}
     except WorkforceError as exc:
         if exc.code in {"UNBOUND_SESSION", "STALE_EMPLOYEE", "EMPLOYEE_NOT_FOUND"}:
-            return {"continue": True}
-        return {
-            "continue": True,
-            "systemMessage": f"Agent Workforce hook deferred: {exc.code}. Run doctor and reconcile.",
+            return {} if event == "PreToolUse" else {"continue": True}
+        result = {
+            "systemMessage": f"Agent Workforce hook deferred: {exc.code}. Run doctor and reconcile."
         }
+        if event != "PreToolUse":
+            result["continue"] = True
+        return result
     except Exception:
-        return {
-            "continue": True,
-            "systemMessage": "Agent Workforce hook deferred unexpectedly. Run doctor and reconcile.",
+        result = {
+            "systemMessage": "Agent Workforce hook deferred unexpectedly. Run doctor and reconcile."
         }
+        if event != "PreToolUse":
+            result["continue"] = True
+        return result
     finally:
         workforce.close()

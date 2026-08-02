@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 SCHEMA = """
@@ -108,6 +108,22 @@ CREATE TABLE IF NOT EXISTS employee_task_assignments (
     released_at TEXT,
     PRIMARY KEY (employee_id, task_id)
 );
+
+CREATE TABLE IF NOT EXISTS subagent_runs (
+    run_id TEXT PRIMARY KEY,
+    parent_session_id TEXT NOT NULL REFERENCES employee_sessions(session_id) ON DELETE RESTRICT,
+    turn_id TEXT NOT NULL,
+    tool_use_id TEXT UNIQUE,
+    agent_id TEXT UNIQUE,
+    task_id TEXT REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    employee_id TEXT UNIQUE REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    status TEXT NOT NULL CHECK (status IN ('AUTHORIZED', 'ACTIVE', 'CLOSED')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS subagent_runs_parent_turn
+ON subagent_runs(parent_session_id, turn_id, status, created_at);
 
 CREATE TABLE IF NOT EXISTS task_events (
     event_id TEXT PRIMARY KEY,

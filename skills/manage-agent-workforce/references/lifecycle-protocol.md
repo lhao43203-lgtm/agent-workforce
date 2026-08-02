@@ -2,7 +2,7 @@
 
 ## Normal event flow
 
-1. `PostCompact` stores a provisional root-thread event and starts the short-lived project worker in auto mode.
+1. `PostCompact` stores a provisional root-thread event. At the threshold it defers the worker until the one allowed Stop continuation has recorded final checkpoints; earlier compactions may start the short-lived project worker in auto mode.
 2. The worker reads visible App Server history, associates stable `contextCompaction.id` values, and deduplicates callbacks.
 3. At count 31, one transaction fences the current employee, marks the role rotating, creates one rotation, and writes `PREPARE_HANDOFF` to the outbox.
 4. Freeze captures the exact role work revision, handbook version/hash, unfinished task set and versions, pending messages, artifacts, next actions, and verification.
@@ -17,7 +17,7 @@
 - `SessionStart(source=compact)` reconciles and injects context; it does not add a second count.
 - `Stop` may request one continuation for a draining employee. It never loops indefinitely.
 - `PreToolUse` is only an advisory fence. SQLite routing-epoch and row/token comparisons are the authority.
-- Temporary subagents require an existing canonical `task_id`, communicate through the parent, never hold the role pointer, and never count compactions.
+- Temporary subagents require an existing canonical `task_id` in the parent `spawn_agent` request. PreToolUse persists the gateway before the official task-ID-less SubagentStart callback. They communicate through the parent, never hold the role pointer, and same-turn compactions never count.
 - Hook installation or modification requires user trust again. Disabled or untrusted Hooks cause degraded mode, not data loss.
 
 ## Durable recovery
@@ -25,6 +25,7 @@
 Run `reconcile` after process interruption. It:
 
 - expires abandoned outbox leases;
+- expires abandoned message delivery leases and requeues them with a fresh one-time attempt token;
 - regenerates staging handoff files from the database snapshot;
 - verifies sealed handoff files, deterministically repairs pre-claim file loss, and refuses a claimant if hashes still differ;
 - verifies sealed archives and marks corrupt/incomplete ones partial;

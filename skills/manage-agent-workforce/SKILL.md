@@ -26,6 +26,7 @@ Read [CLI protocol](references/cli-protocol.md) before constructing a command. F
 - Address messages to a canonical `role_id`. Aliases are input conveniences only.
 - Keep one row per task in the unified task table. Use append-only task events and monotonic versions.
 - A temporary subagent is an employee behind its parent's task gateway. It cannot hold a permanent role and its compactions never count toward retirement.
+- Before calling `spawn_agent`, include exactly one canonical `task_id` in the delegated message. The PreToolUse Hook records that gateway authorization; the official SubagentStart payload does not contain a task ID and is matched to this authorization by parent turn.
 
 ## Start or resume work
 
@@ -48,7 +49,7 @@ Read [CLI protocol](references/cli-protocol.md) before constructing a command. F
 1. Send to `role_id` with a stable idempotency key for the logical message and optional `task_id`.
 2. The system persists the message and wake action before attempting delivery.
 3. Receive returns an `attempt_token`. Process the message once, keeping external effects in a transactional outbox where applicable.
-4. ACK with the same message ID, attempt token, handler, and result. Retry the identical ACK after uncertainty.
+4. ACK promptly with the same message ID, attempt token, handler, and result. Delivery attempts have a recoverable lease; after expiry, the old token is stale and the message may be redelivered. Retry the identical ACK after uncertainty only while its lease is current.
 5. Treat `STALE_EMPLOYEE`, `STALE_ATTEMPT`, and a replaced routing epoch as final fencing signals; do not retry from the retired task.
 
 ## Rotate a permanent role
@@ -56,6 +57,7 @@ Read [CLI protocol](references/cli-protocol.md) before constructing a command. F
 - Count only stable root-thread `contextCompaction.id` values when App Server is available. Hook-only evidence is provisional and later reconciled.
 - Compactions 1–30 do not rotate. The 31st unique event changes the employee to `DRAINING` and creates one durable rotation job.
 - Prepare the handoff when instructed. Ensure every unfinished task has a current checkpoint, next action, artifacts, and verification evidence.
+- At the threshold, use the single Stop continuation to update existing task checkpoints. Do not create or receive new work while `DRAINING`; after that continuation, the durable worker may freeze the snapshot if the employee did not prepare it explicitly.
 - A successor must be a fresh independent root task. It reads only this Skill, the versioned handbook, sealed handoff, current task rows, and queued messages—never the predecessor archive.
 - Claim only after the six exact acceptance fields match: handoff version/hash, handbook version/hash, work revision, and task-set hash.
 - The coordinator commits the first valid claimant atomically. Duplicate candidates must stop; retired employees can never reclaim the role.

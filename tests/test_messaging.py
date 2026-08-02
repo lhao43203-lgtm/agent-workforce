@@ -94,6 +94,56 @@ class WorkforceMessagingTests(unittest.TestCase):
         self.assertEqual(redelivered[0]["message_id"], sent["message_id"])
         self.assertNotEqual(redelivered[0]["attempt_token"], received[0]["attempt_token"])
 
+    def test_expired_delivery_is_requeued_with_a_fresh_attempt_token(self):
+        sent = self.workforce.send_message(
+            session_id="thread-sender",
+            recipient="recipient",
+            body="Retry after the receiver disappears",
+            idempotency_key="expired-delivery",
+        )
+        first_delivery = self.workforce.receive_messages(
+            session_id="thread-recipient", limit=1
+        )[0]
+        with self.workforce.database.immediate() as connection:
+            connection.execute(
+                """
+                UPDATE message_deliveries
+                SET lease_until = '2000-01-01T00:00:00.000000Z'
+                WHERE message_id = ? AND recipient_role_id = ?
+                """,
+                (sent["message_id"], self.recipient["role_id"]),
+            )
+
+        self.workforce.reconcile()
+        redelivered = self.workforce.receive_messages(
+            session_id="thread-recipient", limit=1
+        )
+
+        self.assertEqual(len(redelivered), 1)
+        self.assertEqual(redelivered[0]["message_id"], sent["message_id"])
+        self.assertNotEqual(
+            redelivered[0]["attempt_token"], first_delivery["attempt_token"]
+        )
+        with self.assertRaises(WorkforceError) as stale_attempt:
+            self.workforce.ack_message(
+                session_id="thread-recipient",
+                message_id=sent["message_id"],
+                attempt_token=first_delivery["attempt_token"],
+                handler="default",
+                result={"handled": True},
+            )
+        self.assertEqual(stale_attempt.exception.code, "INVALID_ATTEMPT_TOKEN")
+
+        acked = self.workforce.ack_message(
+            session_id="thread-recipient",
+            message_id=sent["message_id"],
+            attempt_token=redelivered[0]["attempt_token"],
+            handler="default",
+            result={"handled": True},
+        )
+        self.assertEqual(acked["status"], "ACKED")
+        self.assertEqual(self.workforce.count_consumptions(sent["message_id"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

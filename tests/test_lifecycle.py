@@ -61,6 +61,61 @@ class WorkforceLifecycleTests(unittest.TestCase):
         self.assertEqual(self.workforce.count_rotations(self.role["role_id"]), 1)
         self.assertEqual(self.workforce.count_outbox("PREPARE_HANDOFF"), 1)
 
+    def test_draining_employee_can_checkpoint_existing_work_but_cannot_take_new_work(self):
+        task = self.workforce.create_task(
+            session_id="thread-old",
+            objective="Finish the current unit before retirement",
+            acceptance_criteria=["Handoff contains the final checkpoint"],
+            status="IN_PROGRESS",
+        )
+        queued_message = self.workforce.send_message(
+            session_id="thread-old",
+            recipient=self.role["role_id"],
+            body="This must wait for the successor",
+            idempotency_key="draining-inbox",
+        )
+        self.record_compactions(31)
+
+        checkpointed = self.workforce.update_task(
+            session_id="thread-old",
+            task_id=task["task_id"],
+            expected_version=1,
+            checkpoint="Implementation is complete; only successor review remains.",
+            artifacts=[{"path": "artifacts/build-output.txt", "sha256": "abc123"}],
+            verification={"command": "python -m unittest", "passed": True},
+        )
+
+        self.assertEqual(checkpointed["version"], 2)
+        self.assertEqual(checkpointed["status"], "IN_PROGRESS")
+        self.assertEqual(
+            checkpointed["checkpoint"],
+            "Implementation is complete; only successor review remains.",
+        )
+        self.assertEqual(
+            checkpointed["artifacts"],
+            [{"path": "artifacts/build-output.txt", "sha256": "abc123"}],
+        )
+        self.assertEqual(
+            checkpointed["verification"],
+            {"command": "python -m unittest", "passed": True},
+        )
+
+        with self.assertRaises(WorkforceError):
+            self.workforce.create_task(
+                session_id="thread-old",
+                objective="Start forbidden work while draining",
+                acceptance_criteria=["This task must never be created"],
+            )
+        with self.assertRaises(WorkforceError):
+            self.workforce.receive_messages(session_id="thread-old", limit=1)
+
+        self.assertEqual(self.workforce.count_task_rows(task["task_id"]), 1)
+        delivery = self.workforce.database.connection.execute(
+            "SELECT status FROM message_deliveries WHERE message_id = ?",
+            (queued_message["message_id"],),
+        ).fetchone()
+        self.assertEqual(delivery["status"], "QUEUED")
+
     def test_handoff_freezes_snapshot_and_successor_atomically_takes_role(self):
         task = self.workforce.create_task(
             session_id="thread-old",

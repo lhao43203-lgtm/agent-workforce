@@ -57,6 +57,18 @@ class WorkforceHookTests(unittest.TestCase):
         self.assertFalse((self.project / ".agent-workforce").exists())
         self.assertEqual(launches, [])
 
+        pretool = handle_hook(
+            {
+                "session_id": "unknown",
+                "cwd": str(nested),
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_use_id": "tool-1",
+                "tool_input": {"command": "echo safe"},
+            }
+        )
+        self.assertEqual(pretool, {})
+
     def test_postcompact_is_provisional_deduplicated_and_sessionstart_does_not_recount(self):
         workforce, role = self.initialize()
         post = self.payload("PostCompact", turn_id="turn-7", trigger="manual")
@@ -140,6 +152,41 @@ class WorkforceHookTests(unittest.TestCase):
         self.assertIn("STALE_EMPLOYEE", specific["permissionDecisionReason"])
         workforce.close()
 
+    def test_rotation_worker_starts_only_after_the_single_stop_continuation(self):
+        workforce, role = self.initialize(mode="auto")
+        for number in range(1, 31):
+            workforce.record_compaction(
+                session_id="thread-root",
+                source_item_id=f"compact-{number}",
+                trigger="auto",
+            )
+        launches = []
+
+        postcompact = handle_hook(
+            self.payload("PostCompact", turn_id="turn-31", trigger="auto"),
+            worker_launcher=lambda root: launches.append(root) or True,
+        )
+        launches_after_postcompact = list(launches)
+        first_stop = handle_hook(
+            self.payload("Stop", stop_hook_active=False),
+            worker_launcher=lambda root: launches.append(root) or True,
+        )
+        launches_after_first_stop = list(launches)
+        second_stop = handle_hook(
+            self.payload("Stop", stop_hook_active=True),
+            worker_launcher=lambda root: launches.append(root) or True,
+        )
+        employee_status = workforce.employee_status(role["employee_id"])["status"]
+        workforce.close()
+
+        self.assertEqual(postcompact, {"continue": True})
+        self.assertEqual(employee_status, "DRAINING")
+        self.assertEqual(launches_after_postcompact, [])
+        self.assertEqual(first_stop["decision"], "block")
+        self.assertEqual(launches_after_first_stop, [])
+        self.assertEqual(second_stop, {"continue": True})
+        self.assertEqual(launches, [self.project.resolve()])
+
     def test_auto_mode_launches_worker_and_fallback_injects_actionable_context(self):
         workforce, _ = self.initialize(mode="auto")
         launches = []
@@ -221,6 +268,71 @@ class WorkforceHookTests(unittest.TestCase):
         self.assertEqual(row["kind"], "TEMP_SUBAGENT")
         self.assertEqual(stopped, {"continue": True})
         self.assertEqual(workforce.employee_status(row["employee_id"])["status"], "RETIRED")
+        workforce.close()
+
+    def test_official_subagent_payload_uses_pretool_task_gateway_and_never_counts_parent(self):
+        workforce, role = self.initialize()
+        task = workforce.create_task(
+            session_id="thread-root",
+            objective="Delegate a bounded review",
+            acceptance_criteria=["Subagent reports through the parent"],
+        )
+        missing = handle_hook(
+            self.payload(
+                "PreToolUse",
+                turn_id="turn-delegate",
+                tool_name="Agent",
+                tool_use_id="call-missing-task",
+                tool_input={"message": "Review this without a gateway"},
+            )
+        )
+        authorized = handle_hook(
+            self.payload(
+                "PreToolUse",
+                turn_id="turn-delegate",
+                tool_name="Agent",
+                tool_use_id="call-with-task",
+                tool_input={"message": f"For {task['task_id']}, review the tests"},
+            )
+        )
+        started = handle_hook(
+            self.payload(
+                "SubagentStart",
+                turn_id="turn-delegate",
+                agent_id="agent-official",
+                agent_type="worker",
+            )
+        )
+        compacted = handle_hook(
+            self.payload(
+                "PostCompact",
+                turn_id="turn-delegate",
+                trigger="auto",
+            )
+        )
+        stopped = handle_hook(
+            self.payload(
+                "SubagentStop",
+                turn_id="turn-delegate",
+                agent_id="agent-official",
+                agent_type="worker",
+            )
+        )
+
+        self.assertEqual(
+            missing["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
+        self.assertEqual(authorized, {})
+        self.assertIn(task["task_id"], started["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(compacted, {"continue": True})
+        self.assertEqual(stopped, {"continue": True})
+        self.assertEqual(workforce.role_status(role["role_id"])["compaction_count"], 0)
+        run = workforce.database.connection.execute(
+            "SELECT * FROM subagent_runs WHERE agent_id = 'agent-official'"
+        ).fetchone()
+        self.assertEqual(run["task_id"], task["task_id"])
+        self.assertEqual(run["status"], "CLOSED")
+        self.assertEqual(workforce.employee_status(run["employee_id"])["status"], "RETIRED")
         workforce.close()
 
     def test_sessionend_is_advisory_and_kicks_auto_worker(self):
