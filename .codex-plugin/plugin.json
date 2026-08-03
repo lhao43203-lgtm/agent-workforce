@@ -1,6 +1,6 @@
 {
   "name": "agent-workforce",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Durable local roles, tasks, messaging, successor rotation, and fenced offline device moves for Codex.",
   "author": {
     "name": "Local developer"
@@ -17,8 +17,8 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Use $manage-agent-workforce to initialize this project and register my first permanent role.",
-      "Use $manage-agent-workforce to inspect the current workforce and continue pending work."
+      "Use $agent-workforce:manage-agent-workforce to initialize this project and register my first permanent role.",
+      "Use $agent-workforce:manage-agent-workforce to inspect the current workforce and continue pending work."
     ]
   }
 }

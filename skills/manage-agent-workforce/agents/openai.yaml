@@ -1,7 +1,7 @@
 interface:
   display_name: "Manage Agent Workforce"
   short_description: "Manage durable agent roles and handoffs"
-  default_prompt: "Use $manage-agent-workforce to register roles, track tasks, route messages, and continue a pending handoff."
+  default_prompt: "Use $agent-workforce:manage-agent-workforce to register roles, track tasks, route messages, and continue a pending handoff."
 
 policy:
   allow_implicit_invocation: true

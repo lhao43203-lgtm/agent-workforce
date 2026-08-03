@@ -176,18 +176,18 @@ def _context(
     lines = ["Agent Workforce lifecycle check:"]
     if degraded:
         lines.append(
-            "- Mode is DEGRADED (Skill/Hook fallback). Call $manage-agent-workforce reconcile; "
+            "- Mode is DEGRADED (Skill/Hook fallback). Call $agent-workforce:manage-agent-workforce reconcile; "
             "persist every action and do not assume another task was awakened."
         )
     else:
         lines.append(
-            "- The coordinator was requested. Use $manage-agent-workforce for all durable "
+            "- The coordinator was requested. Use $agent-workforce:manage-agent-workforce for all durable "
             "task, message, and handoff state."
         )
     if binding is None:
         lines.append(
             "- This task is not bound to an employee. Register or claim its role with "
-            "$manage-agent-workforce before durable work."
+            "$agent-workforce:manage-agent-workforce before durable work."
         )
         return "\n".join(lines)
 
@@ -231,13 +231,13 @@ def _context(
     ).fetchone()[0]
     if pending_count:
         lines.append(
-            f"- {pending_count} message(s) are queued. Run $manage-agent-workforce message receive."
+            f"- {pending_count} message(s) are queued. Run $agent-workforce:manage-agent-workforce message receive."
         )
     rotation = _rotation(workforce, binding)
     if binding["employee_status"] == "DRAINING" and rotation:
         lines.append(
             f"- Rotation {rotation['rotation_id']} is {rotation['status']}. Stop new work and run "
-            f"$manage-agent-workforce handoff prepare {rotation['rotation_id']}."
+            f"$agent-workforce:manage-agent-workforce handoff prepare {rotation['rotation_id']}."
         )
     elif not _is_current_root(binding):
         active_session = workforce.database.connection.execute(
@@ -784,19 +784,20 @@ def _ownership_context(ownership: dict[str, Any]) -> str:
     if ownership["state"] == "EXPORTED" and ownership["device_matches"]:
         return (
             "Agent Workforce PROJECT_MOVED: this source is permanently read-only. Copy the "
-            "project only from the sealed export, or rerun $manage-agent-workforce device prepare "
+            "project only from the sealed export, or rerun "
+            "$agent-workforce:manage-agent-workforce device prepare "
             "solely to recover its manifest/capability."
         )
     if ownership["state"] == "MOVING" and ownership["device_matches"]:
         return (
             "Agent Workforce device export is incomplete. Run only "
-            "$manage-agent-workforce device prepare from an unbound migration controller task "
+            "$agent-workforce:manage-agent-workforce device prepare from an unbound migration controller task "
             "to resume sealing."
         )
     if ownership["state"] in {"EXPORTED", "IMPORTING"}:
         return (
             "Agent Workforce target import is fenced. Create one fresh root task per remaining role "
-            "and run its exact $manage-agent-workforce device claim <role_id> command. Normal role "
+            "and run its exact $agent-workforce:manage-agent-workforce device claim <role_id> command. Normal role "
             "work resumes only after project_state becomes ACTIVE."
         )
     return (
@@ -975,7 +976,7 @@ def _stop(workforce: Workforce, payload: dict[str, Any], binding: dict[str, Any]
                     f"{binding['role_id']} --limit 1000` to obtain exact task IDs and versions; if a "
                     "page contains 1000 rows, repeat it with `--after <last_task_id>` until the page "
                     "is shorter; then call "
-                    f"$manage-agent-workforce handoff prepare {rotation['rotation_id']} with "
+                    f"$agent-workforce:manage-agent-workforce handoff prepare {rotation['rotation_id']} with "
                     "structured decisions, assumptions, blockers, and risks. Preserve the returned "
                     "fallback_onboarding bundle only for a fresh successor root task if auto mode is "
                     "unavailable. Allow the turn to end after that; do not start new work."

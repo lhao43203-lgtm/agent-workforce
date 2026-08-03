@@ -62,11 +62,19 @@ ZIP 必须解压为唯一顶层目录 `agent-workforce`。不得把文件平铺�
 
    ./plugins/agent-workforce
 
-9. 告诉用户完成以下人工安全步骤，然后停止安装阶段：
+9. 从 <plugin-root> 安装并核验个人插件：
 
-   - 重启或刷新 Codex Desktop。
-   - 从 Personal 插件源安装或刷新 Agent Workforce。
-   - 新建一个 Codex 任务。
+   codex plugin add agent-workforce@personal --json
+   codex plugin list
+
+   - `plugin add` 必须成功返回 agent-workforce、personal 和清单中的版本。
+   - `plugin list` 必须显示 `agent-workforce@personal` 为 `installed, enabled`。
+   - 如果 `codex` 不可用或安装失败，停止并告诉用户从 Personal 插件源安装或刷新
+     Agent Workforce；不得硬编码其他设备上的 codex.exe 路径，也不得手工复制插件缓存。
+10. 告诉用户完成以下人工安全步骤，然后停止安装阶段：
+
+   - 完全退出并重新打开 Codex Desktop。
+   - 新建一个 Codex 任务；旧任务不会重新加载刚安装的 Skill。
    - 打开 /hooks，审查并信任 Agent Workforce Hooks。
 
 不要自动操作 Codex Desktop UI，也不要代替用户批准 Hook 信任。
@@ -84,7 +92,7 @@ ZIP 必须解压为唯一顶层目录 `agent-workforce`。不得把文件平铺�
    - 不存在时，将 portable/NEW_PROJECT_AGENTS.md 复制为项目根 AGENTS.md。
    - 已存在时，只合并其中的 “Agent Workforce” 章节，不得覆盖原有说明。
 
-3. 明确调用 `$manage-agent-workforce`，并完整读取它要求的 CLI protocol。
+3. 明确调用 `$agent-workforce:manage-agent-workforce`，并完整读取它要求的 CLI protocol。
 4. 确认这是全新项目；不要调用任何 device 子命令。
 5. 如果 .agent-workforce 不存在，执行 init，默认 mode=auto。
 6. init 后立即运行 doctor。只有 doctor 将自动模式确认到 READY 时，才宣称自动模式可用；
@@ -108,7 +116,7 @@ ZIP 必须解压为唯一顶层目录 `agent-workforce`。不得把文件平铺�
 建议用户发送给“第一个岗位根任务”的提示词
 ----------------------------------------
 
-请读取并遵循 START_HERE_NEW_DEVICE.txt，然后使用 $manage-agent-workforce。
+请读取并遵循 START_HERE_NEW_DEVICE.txt，然后使用 $agent-workforce:manage-agent-workforce。
 这是新设备上的全新项目，不是迁移项目，禁止执行 device prepare/device claim。
 
 请在当前项目：

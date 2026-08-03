@@ -130,7 +130,7 @@ class WorkforceHookTests(unittest.TestCase):
         self.assertEqual(event["status"], "PROVISIONAL")
         self.assertEqual(event["trigger"], "manual")
         context = compact_start["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("$manage-agent-workforce", context)
+        self.assertIn("$agent-workforce:manage-agent-workforce", context)
         self.assertIn(role["role_id"], context)
         workforce.close()
 
@@ -676,7 +676,7 @@ class WorkforceHookTests(unittest.TestCase):
         self.assertIn("hookSpecificOutput", auto)
         context = fallback["hookSpecificOutput"]["additionalContext"]
         self.assertIn("DEGRADED", context)
-        self.assertIn("$manage-agent-workforce", context)
+        self.assertIn("$agent-workforce:manage-agent-workforce", context)
         workforce.close()
 
     def test_auto_successor_hook_allows_only_its_exact_claim_until_worker_commits(self):

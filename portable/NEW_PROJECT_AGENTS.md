@@ -1,8 +1,8 @@
 # Agent Workforce
 
-本项目使用 `$manage-agent-workforce` 管理长期职能 Agent。这是全新项目，不是旧设备迁移项目。
+本项目使用 `$agent-workforce:manage-agent-workforce` 管理长期职能 Agent。这是全新项目，不是旧设备迁移项目。
 
-- 永久岗位根任务在实质工作前必须调用 `$manage-agent-workforce`。
+- 永久岗位根任务在实质工作前必须调用 `$agent-workforce:manage-agent-workforce`。
 - 如果 `.agent-workforce/` 不存在，先以 `auto` 模式执行 `init`，随后立即运行 `doctor`。
 - 本项目不得执行 `device prepare` 或 `device claim`，除非用户以后明确启动旧项目离线迁移。
 - 每个永久岗位只能由一个独立根任务承载；不得使用 fork 或临时 subagent 承载永久岗位。

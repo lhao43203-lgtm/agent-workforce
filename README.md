@@ -4,7 +4,7 @@
 
 The plugin provides:
 
-- `$manage-agent-workforce`, the only supported mutation workflow;
+- `$agent-workforce:manage-agent-workforce`, the only supported mutation workflow;
 - project lifecycle Hooks for compaction counting, fencing, recovery, and temporary-subagent accounting;
 - a short-lived App Server coordinator backed by transactional outbox and leases;
 - safe one-way publishing from the development source to a personal read-only mirror.
@@ -26,7 +26,7 @@ python scripts\publish_plugin.py --verify-only
 
 The default mirror is `%USERPROFILE%\plugins\agent-workforce`. The publisher inventories and hashes managed files, stages the copy, atomically replaces a clean managed mirror, and marks published files read-only. It refuses an unmanaged target or a mirror changed since its last manifest. Never edit the mirror or synchronize it back to the development checkout.
 
-Expose the mirror from the personal marketplace at `%USERPROFILE%\.agents\plugins\marketplace.json`, with the local plugin path resolved from the user-profile marketplace root (for this layout, `./plugins/agent-workforce`). Restart the ChatGPT desktop app, open the Plugins Directory, select the personal source, and install or refresh Agent Workforce. Local plugins are installed and tested from the desktop app, not by copying files into its cache manually. See the official [plugin packaging and local marketplace guide](https://developers.openai.com/plugins/build/plugins).
+Expose the mirror from the personal marketplace at `%USERPROFILE%\.agents\plugins\marketplace.json`, with the local plugin path resolved from the user-profile marketplace root (for this layout, `./plugins/agent-workforce`). Install or refresh it with `codex plugin add agent-workforce@personal --json`, verify `codex plugin list` reports `installed, enabled`, then completely restart Codex Desktop and use a new task. Never copy files into the plugin cache manually. See the official [plugin packaging and local marketplace guide](https://developers.openai.com/plugins/build/plugins).
 
 Installing or enabling the plugin does not trust its command Hooks. Start a new Codex task, open `/hooks`, review the exact bundled definitions, and trust them explicitly. Any Hook change has a new hash and requires another review. Do not bypass Hook trust for normal operation. See the official [Codex Hooks guide](https://learn.chatgpt.com/docs/hooks).
 
@@ -35,7 +35,7 @@ Installing or enabling the plugin does not trust its command Hooks. Start a new 
 In the project to manage, ask Codex:
 
 ```text
-Use $manage-agent-workforce to initialize this project in auto mode, run doctor, and register the first permanent role.
+Use $agent-workforce:manage-agent-workforce to initialize this project in auto mode, run doctor, and register the first permanent role.
 ```
 
 Initialization creates `.agent-workforce/workforce.sqlite3`, immutable handbook/handoff/archive files, and generated employee/task views. `init` in `auto` mode deliberately leaves the automatic gate `UNVERIFIED`; a successful post-initialization `doctor` App Server probe changes it to `READY`. If App Server, authentication, executable access, or trusted Hooks are unavailable, use `fallback` mode or follow the Skill's degraded recovery flow. Durable work remains pending rather than being reported as delivered.
@@ -49,7 +49,7 @@ The first App Server history sync establishes a per-session compaction baseline,
 This plugin supports a strict offline move, not simultaneous multi-device synchronization:
 
 1. On the source device, checkpoint every unfinished task and finish active subagents, rotations, leases, and machine-bound outbox work.
-2. Create a fresh migration-controller task that is not registered as an employee. From that task, use `$manage-agent-workforce` to run `device prepare`. The command reads and seals every role task's visible history, natively archives those source tasks, freezes the source, checkpoints/truncates WAL, and returns `copy_ready=true`, a transfer ID, a one-time transfer token, and a manifest hash.
+2. Create a fresh migration-controller task that is not registered as an employee. From that task, use `$agent-workforce:manage-agent-workforce` to run `device prepare`. The command reads and seals every role task's visible history, natively archives those source tasks, freezes the source, checkpoints/truncates WAL, and returns `copy_ready=true`, a transfer ID, a one-time transfer token, and a manifest hash.
 3. Review any `portability_warnings`. Task checkpoints, artifacts, and verification fields are business data: absolute paths in them are reported but never rewritten. Use project-relative paths for project artifacts and separately migrate external files.
 4. Only after `copy_ready=true`, close every project process so no `workforce.sqlite3-wal` or `-shm` sidecar remains, then copy the whole project directory, including `.agent-workforce/`, to the new device. The old source remains `PROJECT_MOVED` and read-only.
 5. Copy this self-contained plugin directory (or fetch the exact same revision), run its publisher on the new device, install the exact plugin/schema version that created the export, and trust its Hooks. Upgrade only after the import is ACTIVE. Open one fresh independent root task per role. In each task, run `device claim <role_id>` with the exact transfer ID, token, and manifest hash.

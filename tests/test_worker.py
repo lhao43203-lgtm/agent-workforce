@@ -209,7 +209,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.workforce.doctor()["pending_outbox"], 0)
 
         prompt = platform.turns[0][1]
-        self.assertIn("$manage-agent-workforce", prompt)
+        self.assertIn("$agent-workforce:manage-agent-workforce", prompt)
         self.assertIn(trigger["rotation_id"], prompt)
         self.assertIn("handoff_hash", prompt)
         self.assertIn("stdin JSON", prompt)
