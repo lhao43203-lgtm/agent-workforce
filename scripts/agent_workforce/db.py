@@ -549,6 +549,17 @@ BEGIN
     SELECT RAISE(ABORT, 'cannot delete current organization version');
 END;
 
+CREATE TRIGGER IF NOT EXISTS organization_version_identity_update_guard
+BEFORE UPDATE OF organization_id, organization_version ON organization_versions
+WHEN EXISTS (
+    SELECT 1 FROM organizations AS organization
+    WHERE organization.organization_id = OLD.organization_id
+      AND organization.current_organization_version = OLD.organization_version
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot move current organization version');
+END;
+
 CREATE TRIGGER IF NOT EXISTS organization_ownership_delete_guard
 BEFORE DELETE ON organization_ownership_policies
 WHEN EXISTS (
@@ -560,6 +571,17 @@ BEGIN
     SELECT RAISE(ABORT, 'cannot delete current organization ownership revision');
 END;
 
+CREATE TRIGGER IF NOT EXISTS organization_ownership_identity_update_guard
+BEFORE UPDATE OF organization_id, revision ON organization_ownership_policies
+WHEN EXISTS (
+    SELECT 1 FROM organizations AS organization
+    WHERE organization.organization_id = OLD.organization_id
+      AND organization.ownership_revision = OLD.revision
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot move current organization ownership revision');
+END;
+
 CREATE TRIGGER IF NOT EXISTS organization_upgrade_delete_guard
 BEFORE DELETE ON organization_upgrades
 WHEN EXISTS (
@@ -569,6 +591,17 @@ WHEN EXISTS (
 )
 BEGIN
     SELECT RAISE(ABORT, 'cannot delete pending organization upgrade');
+END;
+
+CREATE TRIGGER IF NOT EXISTS organization_upgrade_identity_update_guard
+BEFORE UPDATE OF organization_id, upgrade_id ON organization_upgrades
+WHEN EXISTS (
+    SELECT 1 FROM organizations AS organization
+    WHERE organization.organization_id = OLD.organization_id
+      AND organization.pending_upgrade_id = OLD.upgrade_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot move pending organization upgrade');
 END;
 
 CREATE TRIGGER IF NOT EXISTS organization_slot_identity_insert_guard
@@ -619,6 +652,17 @@ WHEN (
 )
 BEGIN
     SELECT RAISE(ABORT, 'organization slot current employee mismatch');
+END;
+
+CREATE TRIGGER IF NOT EXISTS organization_slot_job_update_guard
+BEFORE UPDATE OF organization_id, batch_no ON organization_slots
+WHEN EXISTS (
+    SELECT 1 FROM organization_onboarding_jobs AS job
+    WHERE job.slot_id = OLD.slot_id
+      AND (job.organization_id != NEW.organization_id OR job.batch_no != NEW.batch_no)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'organization slot and onboarding job mismatch');
 END;
 
 CREATE TRIGGER IF NOT EXISTS organization_role_alias_update_guard
@@ -801,6 +845,17 @@ WHEN EXISTS (
 )
 BEGIN
     SELECT RAISE(ABORT, 'cannot invalidate organization approval delivery');
+END;
+
+CREATE TRIGGER IF NOT EXISTS organization_approval_delivery_delete_guard
+BEFORE DELETE ON message_deliveries
+WHEN EXISTS (
+    SELECT 1 FROM organization_approval_evidence AS approval
+    WHERE approval.message_id = OLD.message_id
+      AND approval.approver_role_id = OLD.recipient_role_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot delete organization approval delivery');
 END;
 
 CREATE TRIGGER IF NOT EXISTS organization_approval_employee_update_guard

@@ -58,6 +58,15 @@ class OrganizationTemplateError(RuntimeError):
         self.details = details or {}
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
 @dataclass(frozen=True)
 class LoadedTemplate:
     template_id: str
@@ -181,9 +190,15 @@ def validate_template(snapshot: Any, *, expected_id: str, expected_version: int)
         )
 
     roles = snapshot["roles"]
-    if not isinstance(roles, list) or len(roles) != 14:
+    minimum_roles = 14
+    if (
+        not isinstance(roles, list)
+        or len(roles) < minimum_roles
+        or (expected_version == 1 and len(roles) != minimum_roles)
+    ):
         raise OrganizationTemplateError(
-            "ORGANIZATION_TEMPLATE_INVALID", "enterprise-web-saas-14 must contain exactly 14 roles"
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "enterprise-web-saas-14 v1 must contain exactly 14 roles; later versions may only add roles",
         )
     aliases: list[str] = []
     for index, role in enumerate(roles):
@@ -217,7 +232,7 @@ def validate_template(snapshot: Any, *, expected_id: str, expected_version: int)
             raise OrganizationTemplateError(
                 "ORGANIZATION_TEMPLATE_INVALID", f"roles[{index}] references an unknown quality gate"
             )
-    if len(set(aliases)) != 14:
+    if len(set(aliases)) != len(aliases):
         raise OrganizationTemplateError(
             "ORGANIZATION_TEMPLATE_INVALID", "Role aliases must be unique"
         )
@@ -246,7 +261,7 @@ def validate_template(snapshot: Any, *, expected_id: str, expected_version: int)
                     "ORGANIZATION_TEMPLATE_INVALID", f"Batch contains an unknown or misplaced role: {alias}"
                 )
         flattened.extend(batch_aliases)
-    if flattened != aliases or len(set(flattened)) != 14:
+    if flattened != aliases or len(set(flattened)) != len(aliases):
         raise OrganizationTemplateError(
             "ORGANIZATION_TEMPLATE_INVALID", "Batch aliases must match role order exactly"
         )
@@ -310,7 +325,11 @@ class TemplateRepository:
         try:
             raw = path.read_bytes()
             text = raw.decode("utf-8")
-            snapshot = json.loads(text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+            snapshot = json.loads(
+                text,
+                parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
+                object_pairs_hook=_unique_json_object,
+            )
         except FileNotFoundError as exc:
             raise OrganizationTemplateError(
                 "ORGANIZATION_TEMPLATE_NOT_FOUND",
@@ -380,7 +399,12 @@ def render_shared_policy_section(template: LoadedTemplate) -> tuple[str, str]:
 
 
 def merge_shared_policy(
-    existing: str, template: LoadedTemplate, *, expected_previous_hash: str | None
+    existing: str,
+    template: LoadedTemplate,
+    *,
+    expected_previous_hash: str | None,
+    expected_previous_template_id: str | None = None,
+    expected_previous_template_version: int | None = None,
 ) -> tuple[str, str]:
     matches = list(AGENTS_SECTION_PATTERN.finditer(existing.rstrip("\n")))
     if len(matches) > 1:
@@ -398,6 +422,17 @@ def merge_shared_policy(
     match = matches[0]
     observed_hash = hashlib.sha256(match.group("body").encode("utf-8")).hexdigest()
     declared_hash = match.group("hash")
+    if (
+        expected_previous_template_id is not None
+        and match.group("template") != expected_previous_template_id
+    ) or (
+        expected_previous_template_version is not None
+        and int(match.group("version")) != expected_previous_template_version
+    ):
+        raise OrganizationTemplateError(
+            "AGENTS_POLICY_MODIFIED",
+            "The managed AGENTS.md policy provenance was edited manually",
+        )
     if observed_hash != declared_hash or (
         expected_previous_hash is not None and observed_hash != expected_previous_hash
     ):

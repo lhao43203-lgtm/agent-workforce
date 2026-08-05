@@ -21,6 +21,7 @@ EXPECTED_ALIASES = {
     "release-manager",
     "technical-writer",
 }
+EXPECTED_V1_HASH = "77e2e51de495074d3bb556b4c0e3e39f5eab5015cf44288fdac7bd2abdf9d5e4"
 
 
 class EnterpriseTemplateContractTests(unittest.TestCase):
@@ -31,6 +32,7 @@ class EnterpriseTemplateContractTests(unittest.TestCase):
         second = repository.load("enterprise-web-saas-14", 1)
 
         self.assertEqual(first.template_hash, second.template_hash)
+        self.assertEqual(first.template_hash, EXPECTED_V1_HASH)
         self.assertRegex(first.template_hash, r"^[0-9a-f]{64}$")
         self.assertEqual(first.snapshot["template_id"], "enterprise-web-saas-14")
         self.assertEqual(first.snapshot["version"], 1)

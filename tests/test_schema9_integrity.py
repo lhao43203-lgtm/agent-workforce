@@ -150,7 +150,23 @@ class OrganizationRelationshipGuardTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.connection.execute(
                 """
+                UPDATE organization_versions SET organization_version = 2
+                WHERE organization_id = ? AND organization_version = 1
+                """,
+                (self.organization_id,),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                """
                 DELETE FROM organization_ownership_policies
+                WHERE organization_id = ? AND revision = 1
+                """,
+                (self.organization_id,),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                """
+                UPDATE organization_ownership_policies SET revision = 2
                 WHERE organization_id = ? AND revision = 1
                 """,
                 (self.organization_id,),
@@ -179,6 +195,11 @@ class OrganizationRelationshipGuardTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.connection.execute(
                 "UPDATE organization_onboarding_jobs SET batch_no = 2 WHERE slot_id = ?",
+                (product_slot,),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "UPDATE organization_slots SET batch_no = 2 WHERE slot_id = ?",
                 (product_slot,),
             )
 
@@ -270,6 +291,14 @@ class OrganizationRelationshipGuardTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.connection.execute(
                 "UPDATE messages SET status = 'DELIVERED' WHERE message_id = 'msg_guard'"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                """
+                DELETE FROM message_deliveries
+                WHERE message_id = 'msg_guard' AND recipient_role_id = ?
+                """,
+                (platform_role,),
             )
 
 

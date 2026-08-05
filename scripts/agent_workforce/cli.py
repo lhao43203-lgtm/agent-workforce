@@ -418,6 +418,76 @@ def _dispatch(
 
     if (
         args.command == "organization"
+        and args.organization_command == "ownership"
+        and args.organization_ownership_command == "finalize"
+    ):
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={
+                "command_id",
+                "request_id",
+                "adr_task_id",
+                "ownership",
+                "approval_message_ids",
+            },
+        )
+        ownership = body["ownership"]
+        approval_message_ids = body["approval_message_ids"]
+        if not isinstance(ownership, list) or not isinstance(approval_message_ids, list):
+            raise CliError(
+                "INVALID_JSON_BODY",
+                "ownership and approval_message_ids must be arrays",
+            )
+        return "ORGANIZATION_OWNERSHIP_FINALIZED", workforce.organization_ownership_finalize(
+            session_id=_session_identity(environ),
+            command_id=_required_string(body, "command_id"),
+            request_id=_required_string(body, "request_id"),
+            adr_task_id=_required_string(body, "adr_task_id"),
+            ownership=ownership,
+            approval_message_ids=approval_message_ids,
+        )
+
+    if args.command == "organization" and args.organization_command == "upgrade":
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={
+                "command_id",
+                "request_id",
+                "source_task_id",
+                "approval_message_ids",
+            },
+        )
+        approval_message_ids = body["approval_message_ids"]
+        if not isinstance(approval_message_ids, list):
+            raise CliError(
+                "INVALID_JSON_BODY", "approval_message_ids must be an array"
+            )
+        return "ORGANIZATION_UPGRADE_STAGED", workforce.organization_upgrade(
+            session_id=_session_identity(environ),
+            template_id=args.template_id,
+            template_version=args.version,
+            command_id=_required_string(body, "command_id"),
+            request_id=_required_string(body, "request_id"),
+            source_task_id=_required_string(body, "source_task_id"),
+            approval_message_ids=approval_message_ids,
+        )
+
+    if (
+        args.command == "role"
+        and args.role_command == "handbook"
+        and args.role_handbook_command == "sync-template"
+    ):
+        body = _json_body(args, stdin)
+        _validate_fields(body, required={"command_id"})
+        return "ROLE_HANDBOOK_TEMPLATE_SYNCED", workforce.role_handbook_sync_template(
+            session_id=_session_identity(environ),
+            command_id=_required_string(body, "command_id"),
+        )
+
+    if (
+        args.command == "organization"
         and args.organization_command == "onboarding"
         and args.organization_onboarding_command == "ticket"
     ):

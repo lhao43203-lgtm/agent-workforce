@@ -20,6 +20,7 @@ from .organization import (
     OrganizationTemplateError,
     TemplateRepository,
     merge_shared_policy,
+    validate_ownership_entries,
 )
 
 
@@ -2815,6 +2816,1042 @@ class Workforce:
             "upgrade": dict(upgrade) if upgrade is not None else None,
             "slots": rendered_slots,
         }
+
+    @staticmethod
+    def _validate_organization_approval_messages(
+        connection: sqlite3.Connection,
+        *,
+        organization_id: str,
+        approval_kind: str,
+        request_id: str,
+        source_task_id: str,
+        target_hash: str,
+        requester_role_id: str,
+        requester_employee_id: str,
+        required_approver_aliases: set[str],
+        message_ids: list[str],
+        now: str,
+    ) -> list[dict[str, Any]]:
+        if not isinstance(message_ids, list) or any(
+            not isinstance(item, str) or re.fullmatch(r"msg_[0-9a-f]{32}", item) is None
+            for item in message_ids
+        ):
+            raise WorkforceError(
+                "ORGANIZATION_APPROVAL_INVALID",
+                "approval_message_ids must contain canonical message IDs",
+            )
+        if len(message_ids) != len(set(message_ids)):
+            raise WorkforceError(
+                "ORGANIZATION_APPROVAL_INVALID", "Approval message IDs must be unique"
+            )
+        approvals: dict[str, dict[str, Any]] = {}
+        for message_id in message_ids:
+            row = connection.execute(
+                """
+                SELECT message.*, delivery.status AS delivery_status,
+                       delivery.leased_employee_id, consumed.result_json,
+                       recipient.alias AS approver_alias,
+                       recipient.active_employee_id AS current_approver_employee_id,
+                       recipient.status AS approver_role_status,
+                       employee.role_id AS approver_employee_role_id,
+                       employee.status AS approver_employee_status,
+                       employee.routing_epoch AS approver_employee_epoch,
+                       recipient.routing_epoch AS approver_role_epoch
+                FROM messages AS message
+                JOIN message_deliveries AS delivery
+                  ON delivery.message_id = message.message_id
+                 AND delivery.recipient_role_id = message.recipient_role_id
+                JOIN consumed_messages AS consumed
+                  ON consumed.message_id = message.message_id
+                 AND consumed.recipient_role_id = message.recipient_role_id
+                JOIN roles AS recipient ON recipient.role_id = message.recipient_role_id
+                JOIN employees AS employee ON employee.employee_id = delivery.leased_employee_id
+                WHERE message.message_id = ?
+                ORDER BY consumed.consumed_at DESC LIMIT 1
+                """,
+                (message_id,),
+            ).fetchone()
+            if row is None or row["delivery_status"] != "ACKED":
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Every approval message must be durably ACKed",
+                    details={"message_id": message_id},
+                )
+            if (
+                row["sender_role_id"] != requester_role_id
+                or row["sender_employee_id"] != requester_employee_id
+                or row["task_id"] != source_task_id
+            ):
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Approval request identity or source task does not match the current requester",
+                    details={"message_id": message_id},
+                )
+            approver_alias = row["approver_alias"]
+            if approver_alias not in required_approver_aliases or approver_alias in approvals:
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Approval came from an unexpected or duplicated role",
+                    details={"message_id": message_id, "approver": approver_alias},
+                )
+            if row["recipient_role_id"] == requester_role_id:
+                raise WorkforceError(
+                    "SELF_APPROVAL_FORBIDDEN", "An organization role cannot approve itself"
+                )
+            if not (
+                row["approver_role_status"] == "ACTIVE"
+                and row["approver_employee_status"] == "ACTIVE"
+                and row["leased_employee_id"] == row["current_approver_employee_id"]
+                and row["approver_employee_role_id"] == row["recipient_role_id"]
+                and row["approver_employee_epoch"] == row["approver_role_epoch"]
+            ):
+                raise WorkforceError(
+                    "STALE_EMPLOYEE",
+                    "The approval was not ACKed by the current employee for that role",
+                    details={"message_id": message_id, "approver": approver_alias},
+                )
+            try:
+                body = json.loads(row["body"])
+                result = json.loads(row["result_json"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Approval body and ACK result must be JSON objects",
+                    details={"message_id": message_id},
+                ) from exc
+            required_fields = {
+                "request_id", "source_task_id", "target_hash", "decision", "evidence"
+            }
+            if not isinstance(body, dict) or not isinstance(result, dict):
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Approval body and ACK result must be JSON objects",
+                    details={"message_id": message_id},
+                )
+            if not required_fields.issubset(body) or not required_fields.issubset(result):
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Approval evidence is missing required protocol fields",
+                    details={"message_id": message_id},
+                )
+            expected = {
+                "request_id": request_id,
+                "source_task_id": source_task_id,
+                "target_hash": target_hash,
+                "decision": "APPROVED",
+            }
+            if any(body.get(key) != value or result.get(key) != value for key, value in expected.items()):
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Approval request and ACK do not bind the exact request, task, hash, and decision",
+                    details={"message_id": message_id},
+                )
+            if body.get("evidence") != result.get("evidence") or not isinstance(result["evidence"], list):
+                raise WorkforceError(
+                    "ORGANIZATION_APPROVAL_INVALID",
+                    "Approval evidence must match between the message body and ACK result",
+                    details={"message_id": message_id},
+                )
+            approval = {
+                "message_id": message_id,
+                "approver_role_id": row["recipient_role_id"],
+                "approver_alias": approver_alias,
+                "approver_employee_id": row["leased_employee_id"],
+                "evidence": result["evidence"],
+            }
+            approvals[approver_alias] = approval
+
+        missing = sorted(required_approver_aliases - approvals.keys())
+        if missing:
+            raise WorkforceError(
+                "ORGANIZATION_APPROVAL_MISSING",
+                "Required organization approvals are missing",
+                details={"missing": missing},
+            )
+        for approval in approvals.values():
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO organization_approval_evidence(
+                    approval_id, organization_id, approval_kind, request_id,
+                    target_hash, message_id, approver_role_id, approver_employee_id,
+                    evidence_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("approval"),
+                    organization_id,
+                    approval_kind,
+                    request_id,
+                    target_hash,
+                    approval["message_id"],
+                    approval["approver_role_id"],
+                    approval["approver_employee_id"],
+                    json_dumps(approval["evidence"]),
+                    now,
+                ),
+            )
+        return [approvals[alias] for alias in sorted(approvals)]
+
+    def organization_ownership_finalize(
+        self,
+        *,
+        session_id: str,
+        command_id: str,
+        request_id: str,
+        adr_task_id: str,
+        ownership: list[dict[str, Any]],
+        approval_message_ids: list[str],
+    ) -> dict[str, Any]:
+        command_id = self._normalize_command_id(command_id)
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+            raise WorkforceError("INVALID_REQUEST_ID", "request_id must be 1-256 characters")
+        connection = self._db().connection
+        aliases = {row["alias"] for row in connection.execute("SELECT alias FROM roles")}
+        try:
+            normalized = validate_ownership_entries(
+                ownership, role_aliases=aliases, require_every_role=True
+            )
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+        target_hash = content_hash(normalized)
+        payload_hash = content_hash(
+            {
+                "request_id": request_id,
+                "adr_task_id": adr_task_id,
+                "ownership": normalized,
+                "approval_message_ids": approval_message_ids,
+            }
+        )
+        now = utc_now()
+        database = self._db()
+        with database.immediate() as connection:
+            actor = self._employee_for_session(connection, session_id)
+            actor_role = connection.execute(
+                "SELECT alias FROM roles WHERE role_id = ?", (actor["role_id"],)
+            ).fetchone()
+            if actor_role is None or actor_role["alias"] != "solution-architect":
+                raise WorkforceError(
+                    "UNAUTHORIZED_ROLE", "Only solution-architect may finalize ownership"
+                )
+            organization = connection.execute(
+                """
+                SELECT organization.* FROM project_organization AS project
+                JOIN organizations AS organization
+                  ON organization.organization_id = project.organization_id
+                WHERE project.singleton_id = 1
+                """
+            ).fetchone()
+            if organization is None:
+                raise WorkforceError(
+                    "ORGANIZATION_NOT_CONFIGURED", "No organization template is configured"
+                )
+            replay = self._replay_organization_command(
+                connection,
+                scope_id=organization["organization_id"],
+                command_id=command_id,
+                command_type="ORG_OWNERSHIP_FINALIZE",
+                payload_hash=payload_hash,
+            )
+            if replay is not None:
+                return replay
+            if organization["ownership_status"] == "FINAL":
+                raise WorkforceError(
+                    "ORGANIZATION_OWNERSHIP_ALREADY_FINAL",
+                    "Organization ownership was already finalized",
+                )
+            task = connection.execute(
+                "SELECT owner_role_id, status FROM tasks WHERE task_id = ?", (adr_task_id,)
+            ).fetchone()
+            if task is None:
+                raise WorkforceError("TASK_NOT_FOUND", f"Unknown ADR task: {adr_task_id}")
+            if task["owner_role_id"] != actor["role_id"] or task["status"] == "CANCELLED":
+                raise WorkforceError(
+                    "UNAUTHORIZED_ROLE", "The ADR task must be owned by solution-architect"
+                )
+            approvals = self._validate_organization_approval_messages(
+                connection,
+                organization_id=organization["organization_id"],
+                approval_kind="OWNERSHIP",
+                request_id=request_id,
+                source_task_id=adr_task_id,
+                target_hash=target_hash,
+                requester_role_id=actor["role_id"],
+                requester_employee_id=actor["employee_id"],
+                required_approver_aliases={"platform-engineer", "security-engineer"},
+                message_ids=approval_message_ids,
+                now=now,
+            )
+            current = connection.execute(
+                """
+                SELECT * FROM organization_ownership_policies
+                WHERE organization_id = ? AND revision = ?
+                """,
+                (organization["organization_id"], organization["ownership_revision"]),
+            ).fetchone()
+            if current is not None and current["content_hash"] == target_hash:
+                revision = current["revision"]
+                connection.execute(
+                    """
+                    UPDATE organization_ownership_policies
+                    SET status = 'FINAL', adr_task_id = ?, approvals_json = ?, finalized_at = ?
+                    WHERE organization_id = ? AND revision = ? AND status = 'DRAFT'
+                    """,
+                    (
+                        adr_task_id,
+                        json_dumps(approvals),
+                        now,
+                        organization["organization_id"],
+                        revision,
+                    ),
+                )
+            else:
+                revision = int(organization["ownership_revision"]) + 1
+                connection.execute(
+                    """
+                    INSERT INTO organization_ownership_policies(
+                        organization_id, revision, status, body_json, content_hash,
+                        adr_task_id, approvals_json, created_at, finalized_at
+                    ) VALUES (?, ?, 'FINAL', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        organization["organization_id"],
+                        revision,
+                        json_dumps(normalized),
+                        target_hash,
+                        adr_task_id,
+                        json_dumps(approvals),
+                        now,
+                        now,
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE organizations
+                SET ownership_status = 'FINAL', ownership_revision = ?, updated_at = ?
+                WHERE organization_id = ? AND ownership_status = 'DRAFT'
+                """,
+                (revision, now, organization["organization_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_EMPLOYEE", "Organization ownership changed concurrently")
+            result = {
+                "organization_id": organization["organization_id"],
+                "status": "FINAL",
+                "revision": revision,
+                "ownership_hash": target_hash,
+                "adr_task_id": adr_task_id,
+                "request_id": request_id,
+                "approved_by": sorted(item["approver_alias"] for item in approvals),
+            }
+            self._store_organization_command(
+                connection,
+                scope_id=organization["organization_id"],
+                command_id=command_id,
+                command_type="ORG_OWNERSHIP_FINALIZE",
+                payload_hash=payload_hash,
+                result=result,
+                created_at=now,
+            )
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, task_id, details_json, created_at
+                ) VALUES (?, 'ORGANIZATION_OWNERSHIP_FINALIZED', ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    actor["role_id"],
+                    actor["employee_id"],
+                    adr_task_id,
+                    json_dumps(result),
+                    now,
+                ),
+            )
+        self.render_views()
+        return result
+
+    @staticmethod
+    def _validate_organization_upgrade_compatibility(
+        *, current_snapshot: dict[str, Any], target_snapshot: dict[str, Any]
+    ) -> None:
+        if not isinstance(current_snapshot, dict) or not isinstance(target_snapshot, dict):
+            raise WorkforceError(
+                "ORGANIZATION_UPGRADE_INCOMPATIBLE", "Organization snapshots must be objects"
+            )
+        current_aliases = [role.get("alias") for role in current_snapshot.get("roles", [])]
+        target_aliases = [role.get("alias") for role in target_snapshot.get("roles", [])]
+        missing = sorted(set(current_aliases) - set(target_aliases))
+        if missing:
+            raise WorkforceError(
+                "ORGANIZATION_UPGRADE_INCOMPATIBLE",
+                "Organization template upgrades cannot remove or rename existing role aliases",
+                details={"missing_aliases": missing},
+            )
+        if target_aliases[: len(current_aliases)] != current_aliases:
+            raise WorkforceError(
+                "ORGANIZATION_UPGRADE_INCOMPATIBLE",
+                "Existing role aliases must retain their stable order; additions are append-only",
+            )
+
+    def organization_upgrade(
+        self,
+        *,
+        session_id: str,
+        template_id: str,
+        template_version: int,
+        command_id: str,
+        request_id: str,
+        source_task_id: str,
+        approval_message_ids: list[str],
+    ) -> dict[str, Any]:
+        command_id = self._normalize_command_id(command_id)
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+            raise WorkforceError("INVALID_REQUEST_ID", "request_id must be 1-256 characters")
+        try:
+            target = self.template_repository.load(template_id, template_version)
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+        now = utc_now()
+        database = self._db()
+        with database.immediate() as connection:
+            actor = self._employee_for_session(connection, session_id)
+            actor_role = connection.execute(
+                "SELECT alias FROM roles WHERE role_id = ?", (actor["role_id"],)
+            ).fetchone()
+            if actor_role is None or actor_role["alias"] != "delivery-manager":
+                raise WorkforceError(
+                    "UNAUTHORIZED_ROLE", "Only delivery-manager may initiate a template upgrade"
+                )
+            organization = connection.execute(
+                """
+                SELECT organization.*, version.template_id AS current_template_id,
+                       version.template_version AS current_template_version,
+                       version.template_hash AS current_template_hash,
+                       version.snapshot_json AS current_snapshot_json
+                FROM project_organization AS project
+                JOIN organizations AS organization
+                  ON organization.organization_id = project.organization_id
+                JOIN organization_versions AS version
+                  ON version.organization_id = organization.organization_id
+                 AND version.organization_version = organization.current_organization_version
+                WHERE project.singleton_id = 1
+                """
+            ).fetchone()
+            if organization is None:
+                raise WorkforceError(
+                    "ORGANIZATION_NOT_CONFIGURED", "No organization template is configured"
+                )
+            payload_hash = content_hash(
+                {
+                    "template_id": template_id,
+                    "template_version": template_version,
+                    "template_hash": target.template_hash,
+                    "request_id": request_id,
+                    "source_task_id": source_task_id,
+                    "approval_message_ids": approval_message_ids,
+                }
+            )
+            replay = self._replay_organization_command(
+                connection,
+                scope_id=organization["organization_id"],
+                command_id=command_id,
+                command_type="ORG_TEMPLATE_UPGRADE",
+                payload_hash=payload_hash,
+            )
+            if replay is not None:
+                return replay
+            if organization["pending_upgrade_id"] is not None:
+                raise WorkforceError(
+                    "ORGANIZATION_UPGRADE_IN_PROGRESS", "Another organization upgrade is syncing"
+                )
+            if organization["status"] != "ACTIVE":
+                raise WorkforceError(
+                    "ORGANIZATION_NOT_READY",
+                    "Every existing organization slot must be ACTIVE before an upgrade",
+                )
+            if template_id != organization["current_template_id"]:
+                raise WorkforceError(
+                    "ORGANIZATION_TEMPLATE_CONFLICT", "An organization cannot switch template IDs"
+                )
+            if template_version <= organization["current_template_version"]:
+                raise WorkforceError(
+                    "ORGANIZATION_UPGRADE_INVALID_VERSION",
+                    "The target template version must be newer than the active version",
+                )
+            current_snapshot = json.loads(organization["current_snapshot_json"])
+            self._validate_organization_upgrade_compatibility(
+                current_snapshot=current_snapshot, target_snapshot=target.snapshot
+            )
+            task = connection.execute(
+                "SELECT owner_role_id, status FROM tasks WHERE task_id = ?", (source_task_id,)
+            ).fetchone()
+            if task is None:
+                raise WorkforceError("TASK_NOT_FOUND", f"Unknown upgrade task: {source_task_id}")
+            if task["owner_role_id"] != actor["role_id"] or task["status"] == "CANCELLED":
+                raise WorkforceError(
+                    "UNAUTHORIZED_ROLE", "The upgrade task must be owned by delivery-manager"
+                )
+            approvals = self._validate_organization_approval_messages(
+                connection,
+                organization_id=organization["organization_id"],
+                approval_kind="TEMPLATE_UPGRADE",
+                request_id=request_id,
+                source_task_id=source_task_id,
+                target_hash=target.template_hash,
+                requester_role_id=actor["role_id"],
+                requester_employee_id=actor["employee_id"],
+                required_approver_aliases={
+                    "product-manager", "solution-architect", "compliance-auditor"
+                },
+                message_ids=approval_message_ids,
+                now=now,
+            )
+            upgrade_id = new_id("upgrade")
+            next_organization_version = int(organization["current_organization_version"]) + 1
+            connection.execute(
+                """
+                INSERT INTO organization_versions(
+                    organization_id, organization_version, template_id, template_version,
+                    template_hash, snapshot_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'STAGED', ?)
+                """,
+                (
+                    organization["organization_id"],
+                    next_organization_version,
+                    template_id,
+                    template_version,
+                    target.template_hash,
+                    json_dumps(target.snapshot),
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO organization_upgrades(
+                    upgrade_id, organization_id, from_organization_version,
+                    to_organization_version, template_id, template_version, template_hash,
+                    status, request_id, source_task_id, initiated_by_employee_id,
+                    approvals_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'SYNCING', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    upgrade_id,
+                    organization["organization_id"],
+                    organization["current_organization_version"],
+                    next_organization_version,
+                    template_id,
+                    template_version,
+                    target.template_hash,
+                    request_id,
+                    source_task_id,
+                    actor["employee_id"],
+                    json_dumps(approvals),
+                    now,
+                    now,
+                ),
+            )
+            target_roles = {role["alias"]: role for role in target.snapshot["roles"]}
+            incumbent_rows = connection.execute(
+                """
+                SELECT role.*, slot.slot_id FROM organization_slots AS slot
+                JOIN roles AS role ON role.role_id = slot.role_id
+                WHERE slot.organization_id = ?
+                ORDER BY role.created_at, role.role_id
+                """,
+                (organization["organization_id"],),
+            ).fetchall()
+            for role in incumbent_rows:
+                target_handbook = self._template_handbook(
+                    target_roles[role["alias"]],
+                    template_id=template_id,
+                    template_version=template_version,
+                    template_hash=target.template_hash,
+                )
+                body_json = json_dumps(target_handbook)
+                handbook_hash = content_hash(body_json)
+                handbook_version = (
+                    role["handbook_version"]
+                    if handbook_hash == role["handbook_hash"]
+                    else int(role["handbook_version"]) + 1
+                )
+                file_path = f"handbooks/{role['role_id']}/v{handbook_version}.json"
+                connection.execute(
+                    """
+                    INSERT INTO organization_handbook_staging(
+                        upgrade_id, role_id, target_handbook_version, handbook_hash,
+                        body_json, file_path, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+                    """,
+                    (
+                        upgrade_id,
+                        role["role_id"],
+                        handbook_version,
+                        handbook_hash,
+                        body_json,
+                        file_path,
+                        now,
+                        now,
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE organizations
+                SET status = 'UPGRADING', pending_upgrade_id = ?, updated_at = ?
+                WHERE organization_id = ? AND status = 'ACTIVE' AND pending_upgrade_id IS NULL
+                """,
+                (upgrade_id, now, organization["organization_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_EMPLOYEE", "Organization changed during upgrade staging")
+            result = {
+                "organization_id": organization["organization_id"],
+                "upgrade_id": upgrade_id,
+                "template_id": template_id,
+                "template_version": template_version,
+                "template_hash": target.template_hash,
+                "status": "SYNCING",
+                "required_confirmations": len(incumbent_rows),
+                "confirmed": 0,
+                "approved_by": sorted(item["approver_alias"] for item in approvals),
+            }
+            self._store_organization_command(
+                connection,
+                scope_id=organization["organization_id"],
+                command_id=command_id,
+                command_type="ORG_TEMPLATE_UPGRADE",
+                payload_hash=payload_hash,
+                result=result,
+                created_at=now,
+            )
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, task_id, details_json, created_at
+                ) VALUES (?, 'ORGANIZATION_UPGRADE_STAGED', ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    actor["role_id"],
+                    actor["employee_id"],
+                    source_task_id,
+                    json_dumps(result),
+                    now,
+                ),
+            )
+        self.render_views()
+        return result
+
+    def _commit_organization_upgrade(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        organization: sqlite3.Row,
+        upgrade: sqlite3.Row,
+        now: str,
+    ) -> bool:
+        confirmations = connection.execute(
+            """
+            SELECT staging.*, role.alias, role.active_employee_id, role.routing_epoch,
+                   role.handbook_version AS current_handbook_version,
+                   role.handbook_hash AS current_handbook_hash,
+                   employee.status AS current_employee_status
+            FROM organization_handbook_staging AS staging
+            JOIN roles AS role ON role.role_id = staging.role_id
+            LEFT JOIN employees AS employee ON employee.employee_id = role.active_employee_id
+            WHERE staging.upgrade_id = ?
+            ORDER BY role.created_at, role.role_id
+            """,
+            (upgrade["upgrade_id"],),
+        ).fetchall()
+        if not confirmations or any(
+            row["status"] != "CONFIRMED"
+            or row["confirmed_employee_id"] != row["active_employee_id"]
+            or row["confirmed_routing_epoch"] != row["routing_epoch"]
+            or row["current_employee_status"] != "ACTIVE"
+            for row in confirmations
+        ):
+            return False
+        version = connection.execute(
+            """
+            SELECT * FROM organization_versions
+            WHERE organization_id = ? AND organization_version = ? AND status = 'STAGED'
+            """,
+            (organization["organization_id"], upgrade["to_organization_version"]),
+        ).fetchone()
+        if version is None:
+            raise WorkforceError("ORGANIZATION_UPGRADE_CORRUPT", "Staged organization version is missing")
+        active_version = connection.execute(
+            """
+            SELECT template_id, template_version FROM organization_versions
+            WHERE organization_id = ? AND organization_version = ? AND status = 'ACTIVE'
+            """,
+            (organization["organization_id"], organization["current_organization_version"]),
+        ).fetchone()
+        if active_version is None:
+            raise WorkforceError("ORGANIZATION_UPGRADE_CORRUPT", "Active organization version is missing")
+        snapshot = json.loads(version["snapshot_json"])
+        role_templates = {role["alias"]: role for role in snapshot["roles"]}
+        agents_path = self.project_root / "AGENTS.md"
+        try:
+            existing_agents = agents_path.read_text(encoding="utf-8")
+            loaded_template = self.template_repository.load(
+                version["template_id"], version["template_version"]
+            )
+            merged_agents, agents_hash = merge_shared_policy(
+                existing_agents,
+                loaded_template,
+                expected_previous_hash=organization["agents_section_hash"],
+                expected_previous_template_id=active_version["template_id"],
+                expected_previous_template_version=active_version["template_version"],
+            )
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+        except (OSError, UnicodeError) as exc:
+            raise WorkforceError("AGENTS_POLICY_UNREADABLE", "AGENTS.md could not be read") from exc
+
+        for row in confirmations:
+            if row["handbook_hash"] != row["current_handbook_hash"]:
+                connection.execute(
+                    """
+                    INSERT INTO handbook_versions(
+                        role_id, version, body_json, content_hash, file_path, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        row["role_id"],
+                        row["target_handbook_version"],
+                        row["body_json"],
+                        row["handbook_hash"],
+                        row["file_path"],
+                        now,
+                    ),
+                )
+                atomic_write_text(
+                    self._managed_path(row["file_path"], label="handbook"),
+                    json.dumps(json.loads(row["body_json"]), ensure_ascii=False, indent=2) + "\n",
+                )
+                connection.execute(
+                    """
+                    UPDATE roles SET handbook_version = ?, handbook_hash = ?, updated_at = ?
+                    WHERE role_id = ? AND active_employee_id = ? AND routing_epoch = ?
+                    """,
+                    (
+                        row["target_handbook_version"],
+                        row["handbook_hash"],
+                        now,
+                        row["role_id"],
+                        row["confirmed_employee_id"],
+                        row["confirmed_routing_epoch"],
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("STALE_EMPLOYEE", "Role changed during handbook cutover")
+            connection.execute(
+                """
+                UPDATE organization_slots
+                SET expected_template_version = ?, expected_handbook_hash = ?,
+                    row_version = row_version + 1, updated_at = ?
+                WHERE organization_id = ? AND role_id = ? AND status = 'ACTIVE'
+                """,
+                (
+                    version["template_version"],
+                    row["handbook_hash"],
+                    now,
+                    organization["organization_id"],
+                    row["role_id"],
+                ),
+            )
+
+        existing_aliases = {row["alias"] for row in confirmations}
+        added_roles = [role for role in snapshot["roles"] if role["alias"] not in existing_aliases]
+        for role_template in added_roles:
+            role_id = new_id("role")
+            slot_id = new_id("slot")
+            handbook = self._template_handbook(
+                role_template,
+                template_id=version["template_id"],
+                template_version=version["template_version"],
+                template_hash=version["template_hash"],
+            )
+            handbook_body = json_dumps(handbook)
+            handbook_hash = content_hash(handbook_body)
+            handbook_path = f"handbooks/{role_id}/v1.json"
+            connection.execute(
+                """
+                INSERT INTO roles(
+                    role_id, alias, display_name, status, active_employee_id,
+                    routing_epoch, work_revision, handbook_version, handbook_hash,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, 'PAUSED', NULL, 1, 0, 1, ?, ?, ?)
+                """,
+                (role_id, role_template["alias"], role_template["display_name"], handbook_hash, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO handbook_versions(
+                    role_id, version, body_json, content_hash, file_path, created_at
+                ) VALUES (?, 1, ?, ?, ?, ?)
+                """,
+                (role_id, handbook_body, handbook_hash, handbook_path, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO organization_slots(
+                    slot_id, organization_id, alias, role_id, batch_no, status,
+                    expected_template_version, expected_handbook_hash,
+                    row_version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'MISSING', ?, ?, 1, ?, ?)
+                """,
+                (
+                    slot_id,
+                    organization["organization_id"],
+                    role_template["alias"],
+                    role_id,
+                    role_template["batch"],
+                    version["template_version"],
+                    handbook_hash,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO organization_onboarding_jobs(
+                    onboarding_job_id, organization_id, slot_id, batch_no,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'BLOCKED', ?, ?)
+                """,
+                (new_id("job"), organization["organization_id"], slot_id, role_template["batch"], now, now),
+            )
+            atomic_write_text(
+                self._managed_path(handbook_path, label="handbook"),
+                json.dumps(handbook, ensure_ascii=False, indent=2) + "\n",
+            )
+
+        target_ownership = snapshot["default_ownership"]
+        target_ownership_hash = content_hash(target_ownership)
+        ownership_status = organization["ownership_status"]
+        ownership_revision = organization["ownership_revision"]
+        current_ownership = connection.execute(
+            """
+            SELECT content_hash FROM organization_ownership_policies
+            WHERE organization_id = ? AND revision = ?
+            """,
+            (organization["organization_id"], ownership_revision),
+        ).fetchone()
+        if current_ownership is None or current_ownership["content_hash"] != target_ownership_hash:
+            ownership_revision = int(ownership_revision) + 1
+            ownership_status = "DRAFT"
+            connection.execute(
+                """
+                INSERT INTO organization_ownership_policies(
+                    organization_id, revision, status, body_json, content_hash,
+                    approvals_json, created_at
+                ) VALUES (?, ?, 'DRAFT', ?, ?, '[]', ?)
+                """,
+                (
+                    organization["organization_id"],
+                    ownership_revision,
+                    json_dumps(target_ownership),
+                    target_ownership_hash,
+                    now,
+                ),
+            )
+
+        atomic_write_text(agents_path, merged_agents)
+        connection.execute(
+            """
+            UPDATE organization_versions SET status = 'SUPERSEDED'
+            WHERE organization_id = ? AND organization_version = ? AND status = 'ACTIVE'
+            """,
+            (organization["organization_id"], organization["current_organization_version"]),
+        )
+        connection.execute(
+            """
+            UPDATE organization_versions SET status = 'ACTIVE', activated_at = ?
+            WHERE organization_id = ? AND organization_version = ? AND status = 'STAGED'
+            """,
+            (now, organization["organization_id"], upgrade["to_organization_version"]),
+        )
+        connection.execute(
+            """
+            UPDATE organization_handbook_staging SET status = 'COMMITTED', updated_at = ?
+            WHERE upgrade_id = ? AND status = 'CONFIRMED'
+            """,
+            (now, upgrade["upgrade_id"]),
+        )
+        connection.execute(
+            """
+            UPDATE organization_upgrades
+            SET status = 'COMMITTED', committed_at = ?, updated_at = ?
+            WHERE upgrade_id = ? AND status = 'SYNCING'
+            """,
+            (now, now, upgrade["upgrade_id"]),
+        )
+        connection.execute(
+            """
+            UPDATE organizations
+            SET status = ?, current_organization_version = ?, pending_upgrade_id = NULL,
+                ownership_status = ?, ownership_revision = ?, agents_section_hash = ?, updated_at = ?
+            WHERE organization_id = ? AND pending_upgrade_id = ? AND status = 'UPGRADING'
+            """,
+            (
+                "ONBOARDING" if added_roles else "ACTIVE",
+                upgrade["to_organization_version"],
+                ownership_status,
+                ownership_revision,
+                agents_hash,
+                now,
+                organization["organization_id"],
+                upgrade["upgrade_id"],
+            ),
+        )
+        if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            raise WorkforceError("STALE_EMPLOYEE", "Organization changed during upgrade cutover")
+        if added_roles:
+            self._unlock_next_organization_batch(
+                connection, organization_id=organization["organization_id"], now=now
+            )
+        return True
+
+    def role_handbook_sync_template(
+        self, *, session_id: str, command_id: str
+    ) -> dict[str, Any]:
+        command_id = self._normalize_command_id(command_id)
+        now = utc_now()
+        database = self._db()
+        with database.immediate() as connection:
+            actor = self._employee_for_session(connection, session_id)
+            organization = connection.execute(
+                """
+                SELECT organization.* FROM project_organization AS project
+                JOIN organizations AS organization
+                  ON organization.organization_id = project.organization_id
+                WHERE project.singleton_id = 1
+                """
+            ).fetchone()
+            if organization is None:
+                raise WorkforceError(
+                    "ORGANIZATION_NOT_CONFIGURED", "No organization template is configured"
+                )
+            if organization["pending_upgrade_id"] is None:
+                existing = connection.execute(
+                    """
+                    SELECT command_type, result_json FROM organization_command_results
+                    WHERE scope_id = ? AND command_id = ?
+                    """,
+                    (organization["organization_id"], command_id),
+                ).fetchone()
+                if existing is not None and existing["command_type"] == "ROLE_HANDBOOK_SYNC":
+                    result = json.loads(existing["result_json"])
+                    if result.get("employee_id") == actor["employee_id"]:
+                        return result
+                raise WorkforceError(
+                    "ORGANIZATION_UPGRADE_NOT_FOUND", "No organization upgrade is awaiting confirmation"
+                )
+            upgrade = connection.execute(
+                "SELECT * FROM organization_upgrades WHERE upgrade_id = ? AND status = 'SYNCING'",
+                (organization["pending_upgrade_id"],),
+            ).fetchone()
+            if upgrade is None:
+                raise WorkforceError("ORGANIZATION_UPGRADE_CORRUPT", "Pending upgrade is missing")
+            payload_hash = content_hash(
+                {
+                    "upgrade_id": upgrade["upgrade_id"],
+                    "role_id": actor["role_id"],
+                    "employee_id": actor["employee_id"],
+                    "routing_epoch": actor["routing_epoch"],
+                }
+            )
+            replay = self._replay_organization_command(
+                connection,
+                scope_id=organization["organization_id"],
+                command_id=command_id,
+                command_type="ROLE_HANDBOOK_SYNC",
+                payload_hash=payload_hash,
+            )
+            if replay is not None:
+                return replay
+            staging = connection.execute(
+                """
+                SELECT * FROM organization_handbook_staging
+                WHERE upgrade_id = ? AND role_id = ?
+                """,
+                (upgrade["upgrade_id"], actor["role_id"]),
+            ).fetchone()
+            if staging is None:
+                raise WorkforceError(
+                    "ORGANIZATION_ROLE_NOT_IN_UPGRADE",
+                    "This role is not an incumbent in the pending organization upgrade",
+                )
+            connection.execute(
+                """
+                UPDATE organization_handbook_staging
+                SET status = 'CONFIRMED', confirmed_employee_id = ?,
+                    confirmed_routing_epoch = ?, confirmed_at = ?, updated_at = ?
+                WHERE upgrade_id = ? AND role_id = ? AND status IN ('PENDING', 'CONFIRMED')
+                """,
+                (
+                    actor["employee_id"],
+                    actor["routing_epoch"],
+                    now,
+                    now,
+                    upgrade["upgrade_id"],
+                    actor["role_id"],
+                ),
+            )
+            committed = self._commit_organization_upgrade(
+                connection, organization=organization, upgrade=upgrade, now=now
+            )
+            confirmed = connection.execute(
+                """
+                SELECT COUNT(*) FROM organization_handbook_staging
+                WHERE upgrade_id = ? AND status IN ('CONFIRMED', 'COMMITTED')
+                """,
+                (upgrade["upgrade_id"],),
+            ).fetchone()[0]
+            total = connection.execute(
+                "SELECT COUNT(*) FROM organization_handbook_staging WHERE upgrade_id = ?",
+                (upgrade["upgrade_id"],),
+            ).fetchone()[0]
+            result = {
+                "organization_id": organization["organization_id"],
+                "upgrade_id": upgrade["upgrade_id"],
+                "role_id": actor["role_id"],
+                "employee_id": actor["employee_id"],
+                "routing_epoch": actor["routing_epoch"],
+                "handbook_version": staging["target_handbook_version"],
+                "handbook_hash": staging["handbook_hash"],
+                "status": "COMMITTED" if committed else "CONFIRMED",
+                "confirmed": confirmed,
+                "required_confirmations": total,
+                "organization_committed": committed,
+            }
+            self._store_organization_command(
+                connection,
+                scope_id=organization["organization_id"],
+                command_id=command_id,
+                command_type="ROLE_HANDBOOK_SYNC",
+                payload_hash=payload_hash,
+                result=result,
+                created_at=now,
+            )
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, details_json, created_at
+                ) VALUES (?, 'ORGANIZATION_HANDBOOK_CONFIRMED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    actor["role_id"],
+                    actor["employee_id"],
+                    json_dumps(result),
+                    now,
+                ),
+            )
+        self.render_views()
+        return result
 
     @staticmethod
     def _organization_acceptance(row: sqlite3.Row) -> dict[str, Any]:
@@ -6599,6 +7636,14 @@ class Workforce:
             )
             if connection.execute("SELECT changes()").fetchone()[0] != 1:
                 raise WorkforceError("HANDOFF_STALE", "Role changed during commit")
+            connection.execute(
+                """
+                UPDATE organization_slots
+                SET current_employee_id = ?, row_version = row_version + 1, updated_at = ?
+                WHERE role_id = ? AND status = 'ACTIVE' AND current_employee_id = ?
+                """,
+                (successor["employee_id"], now, role["role_id"], old["employee_id"]),
+            )
 
             for task in task_rows:
                 next_version = task["version"] + 1
@@ -7210,6 +8255,14 @@ class Workforce:
             )
             if connection.execute("SELECT changes()").fetchone()[0] != 1:
                 raise WorkforceError("STALE_EMPLOYEE", "Role changed during replacement")
+            connection.execute(
+                """
+                UPDATE organization_slots
+                SET current_employee_id = ?, row_version = row_version + 1, updated_at = ?
+                WHERE role_id = ? AND status = 'ACTIVE' AND current_employee_id = ?
+                """,
+                (successor_id, now, role_id, old_id),
+            )
             placeholders = ",".join("?" for _ in TERMINAL_TASK_STATUSES)
             connection.execute(
                 f"""
