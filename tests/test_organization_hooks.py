@@ -249,9 +249,19 @@ class OrganizationOwnershipHookTests(unittest.TestCase):
                 tool_input={"command": "git commit -m release"},
             )
         )
+        denied_configured = handle_hook(
+            self.payload(
+                "frontend-engineer",
+                tool_name="Bash",
+                tool_input={"command": "git -c alias.publish=commit publish -m bypass"},
+            )
+        )
 
         self.assertEqual(read_only, {})
         self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(
+            denied_configured["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
         self.assertIn("only the current release-manager", denied["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(allowed_add, {})
         self.assertEqual(allowed_commit, {})

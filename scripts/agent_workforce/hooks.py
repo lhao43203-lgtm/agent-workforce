@@ -1144,7 +1144,7 @@ def _shell_analysis(command: str, *, project_root: Path) -> tuple[str, list[str]
     subcommand = _git_subcommand(tokens)
     if subcommand is not None:
         if any(_unquote_shell_token(token) == "-c" for token in tokens[1:]):
-            return "ambiguous", None, "Git configuration overrides cannot be resolved reliably"
+            return "git-write", [], "Git configuration overrides are not eligible for read-only bypass"
         if subcommand in _GIT_READ_ONLY_COMMANDS:
             return "read", [], f"read-only git {subcommand}"
         return "git-write", [], f"git {subcommand or 'command'} may mutate repository state"
