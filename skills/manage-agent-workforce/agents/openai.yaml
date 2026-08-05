@@ -1,7 +1,7 @@
 interface:
   display_name: "Manage Agent Workforce"
-  short_description: "Manage durable agent roles and handoffs"
-  default_prompt: "Use $agent-workforce:manage-agent-workforce to register roles, track tasks, route messages, and continue a pending handoff."
+  short_description: "Run durable roles or a governed 14-role SaaS team"
+  default_prompt: "Use $agent-workforce:manage-agent-workforce to initialize this project, run doctor, bootstrap enterprise-web-saas-14 version 1, and report organization status."
 
 policy:
   allow_implicit_invocation: true

@@ -10,6 +10,21 @@
 
 Fallback uses provisional evidence as the available durable count. When App Server becomes available, stable-ID reconciliation confirms/deduplicates that evidence. Temporary employees always return `counted=false` and start no role rotation. Every new root employee starts at zero.
 
+## Enterprise organization onboarding
+
+Organization bootstrap is a separate initial-onboarding saga; it never fakes a predecessor rotation or employee. It saves one immutable `enterprise-web-saas-14` snapshot and creates 14 PAUSED roles with MISSING slots. In auto mode it inserts durable `ONBOARD_ROLE_SLOT` work for the six governance slots. The coordinator:
+
+1. leases one slot action and confirms all prior batches are ACTIVE with exact expected handbooks;
+2. calls App Server `thread/start` for a fresh independent root—never `thread/fork`;
+3. pre-binds one PROVISIONING employee/session and delivers a one-time token, independent session capability, and the exact organization/template/slot/role/handbook/managed-policy acceptance tuple;
+4. requires the candidate to read the Skill, saved snapshot, and its own handbook, run only `role claim-template`, and end the claim turn;
+5. accepts the first exact claimant in one fenced transaction, making employee, role pointer, slot, and onboarding job ACTIVE; and
+6. archives and retries candidates that fail, duplicate, or finish without claiming.
+
+After all six governance slots activate, the same transaction unlocks the four development jobs; after those activate, it unlocks the four operations jobs. Only after all 14 activate does the organization become ACTIVE. A thread response, turn response, or missing wake is never treated as role activation without the database claim.
+
+Fallback keeps slots and jobs durable. The original unbound bootstrap controller may issue a one-time ticket only after a fresh independent target exists, binding the ticket to that host-supplied target session. The target receives credentials ephemerally and runs the same claim-only protocol. The controller cannot target itself, no caller may invent identity, `--input` is forbidden, and batch order still applies. See [organization protocol](organization-protocol.md).
+
 ## Freeze, seal, and successor saga
 
 1. Freeze captures immutable role work revision, routing epoch, handbook version/hash, unfinished task set and versions, pending messages, task checkpoints/artifacts/verification, and structured notes.
@@ -34,6 +49,8 @@ In degraded mode, claim never self-enrolls an unbound root session. A coordinato
 6. One fresh target root task runs the exact `device claim <role_id>` for each role. Claim/commit preserves `role_id`, creates a unique successor `employee_id`, advances routing epoch, reassigns tasks, and uses the source-sealed archive without calling any old source thread ID.
 7. Each successful claim returns the verified handbook/handoff paths and hashes plus its session capability. Only after every transfer rotation is `ARCHIVED` does ownership become `ACTIVE`; each successor then reads those onboarding files before work. The target auto gate stays `UNVERIFIED` until `doctor` passes. The old source remains `PROJECT_MOVED`.
 
+If the sealed export uses schema 8, the target must first use Agent Workforce 0.1.1 for every claim and reach ACTIVE. Only then may it install 0.2.0 and migrate to schema 9. The schema 9 implementation must never rewrite or bypass a schema 8 sealed manifest during first import.
+
 This is at-most-one-writable-copy operational discipline, not real-time replication. A stale copy made before source sealing has no remote fence.
 
 ## Reliable role messaging
@@ -55,6 +72,7 @@ The protocol is at least once. Keep arbitrary external effects in a transactiona
 - The first full App Server sync stores a session baseline and ignores stable compaction IDs from before role registration. If provisional Hook rows already exist, only the newest matching stable IDs are associated; later unseen IDs count normally.
 - `Stop` permits one checkpoint continuation and releases its durable gate on the continued Stop.
 - `PreToolUse` is defense in depth. SQLite epoch/version/token/lease fencing remains authoritative.
+- For template projects, `PreToolUse` consults finalized organization ownership. It denies confidently parsed out-of-scope file writes and Git writes by every role except `release-manager`. Ambiguous shell/script effects are recorded as audit events for release review; the Hook does not claim complete arbitrary-script analysis.
 - `PreToolUse Agent` requires exactly one canonical `task_id`; `SubagentStart/Stop` record temporary runs and prevent their compactions from counting.
 - Official child Hooks share parent session/turn identity. Temporary agents must use the parent task gateway and never invoke the CLI; known child-turn CLI attempts are denied, but independent child-process attribution is unavailable in v1.
 - Installing, enabling, or changing the plugin does not trust its Hooks. Review the exact hash with `/hooks`; disabled/untrusted Hooks force degraded operation.
@@ -92,5 +110,7 @@ Automatic mode requires executable access, App Server initialize/authentication,
 3. If a trusted lifecycle path already pre-bound the successor, use only the handoff token and independent session capability delivered inside that exact task, then perform the controlled claim/commit flow.
 4. Otherwise leave the successor action pending. Do not accept a caller-selected task ID or report wake, creation, continuation, portable archive, or native archive as successful without durable evidence.
 5. Tell the user which trusted App Server/Hook capability must return if the saga remains pending.
+
+Initial organization onboarding has its own narrow manual fallback: the original bootstrap controller may bind one one-time ticket to an already-created fresh independent target session. This exception does not authorize manual successor rotation, arbitrary task enrollment, ticket self-claim, or bypass of batch/acceptance fencing.
 
 Automatic wake-up and rotation cannot run while the application or machine is off. "Unlimited rotation" means no application-level generation limit, not unlimited storage, concurrency, or platform availability.

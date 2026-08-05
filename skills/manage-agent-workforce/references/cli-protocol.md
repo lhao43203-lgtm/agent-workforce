@@ -16,7 +16,7 @@ Failure is:
 
 Exit codes distinguish usage/input (`2`), identity/fencing (`3`), missing records (`4`), conflicts (`5`), and retryable failures (`6`). Do not parse human prose.
 
-Invoke the bundled script with the current trusted Python interpreter and an explicit absolute project root. JSON bodies come from stdin or `--input <path>` and are limited to 1 MiB. No command accepts a sender/session argument; identity comes from `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. `role register` and `device claim` return `session_capability`; coordinator-created successor onboarding supplies one before claim. Normal employee mutations require it in `AGENT_WORKFORCE_SESSION_CAPABILITY`; handoff claim/commit require it in ephemeral stdin JSON and reject secret-bearing `--input` files. The database stores only its hash and still applies employee/epoch fencing.
+Invoke the bundled script with the current trusted Python interpreter and an explicit absolute project root. JSON bodies come from stdin or `--input <path>` and are limited to 1 MiB. No command accepts a sender/session argument; identity comes from `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. `role register`, template-slot claim, and `device claim` establish a `session_capability`; coordinator-created onboarding supplies one before claim. Normal employee mutations require it in `AGENT_WORKFORCE_SESSION_CAPABILITY`; handoff/template claim and fallback ticket credentials use ephemeral stdin JSON and reject secret-bearing `--input` files. The database stores only capability hashes and still applies employee/epoch fencing.
 
 ## Project and roles
 
@@ -36,7 +36,93 @@ Use `fallback` only when explicitly selected. `init(auto)` sets `auto_gate=UNVER
 
 The result includes a unique `session_capability`. Keep it only in the registered root task.
 
+Free-form `role register` is rejected after the project adopts an organization template. Fill only saved slots through trusted automatic onboarding or `role claim-template`.
+
 `role status <role-id-or-alias>` has no body.
+
+## Enterprise organization
+
+Read [organization protocol](organization-protocol.md) before using these commands.
+
+`organization template list` has no body.
+
+`organization template show enterprise-web-saas-14 --version 1` has no body and returns the validated canonical snapshot/hash.
+
+`organization bootstrap enterprise-web-saas-14 --version 1`
+
+```json
+{"command_id":"org-bootstrap-enterprise-v1"}
+```
+
+Run bootstrap once from a fresh unbound organization-controller root after `init` and `doctor`. It creates 14 PAUSED roles, 14 MISSING slots, and no employees. The controller remains unbound. Automatic mode onboards the saved slots in governance 6, development 4, then operations 4.
+
+`organization status` has no body. It returns the organization/template ID, version/hash, state, ownership state/revision, slot/employee status, missing-role count, and pending-upgrade state.
+
+`organization onboarding ticket <slot_id>` is fallback-only and must run from the original bootstrap controller after a fresh independent target root exists:
+
+```json
+{"command_id":"ticket-<slot_id>-1","target_session_id":"<host-supplied fresh target task id>"}
+```
+
+The response contains one-time claim credentials and the exact nine-field organization acceptance tuple. Do not echo or persist them. The issuer cannot claim the slot; the target must be fresh, unbound, independently rooted, and in an unlocked batch. Do not use `--input`.
+
+`role claim-template <slot_id>` runs only inside the exact pre-bound automatic or ticket target:
+
+```json
+{
+  "command_id":"claim-<slot_id>",
+  "claim_token":"claim_...",
+  "session_capability":"session_...",
+  "acceptance":{
+    "organization_id":"org_...",
+    "template_id":"enterprise-web-saas-14",
+    "template_version":1,
+    "template_hash":"<sha256>",
+    "slot_id":"slot_...",
+    "role_id":"role_...",
+    "handbook_version":1,
+    "handbook_hash":"<sha256>",
+    "agents_section_hash":"<sha256>"
+  }
+}
+```
+
+Do not use `--input`. The first valid exact claimant activates the slot; stale candidates, capabilities, template versions, or wrong slots are fenced.
+
+`organization ownership finalize`
+
+```json
+{
+  "command_id":"ownership-finalize-v1",
+  "request_id":"ownership-request-v1",
+  "adr_task_id":"task_...",
+  "ownership":[{"owner_role":"product-manager","paths":["product/**"]}],
+  "approval_message_ids":["msg_platform...","msg_security..."]
+}
+```
+
+The shown ownership array is abbreviated; the real array must cover every alias exactly once with non-overlapping relative paths. Only authenticated `solution-architect` may call it. The ADR task must belong to that role, and the current `platform-engineer` plus `security-engineer` must have ACKed matching explicit `APPROVED` messages for the canonical ownership hash.
+
+`organization upgrade enterprise-web-saas-14 --version N`
+
+```json
+{
+  "command_id":"org-upgrade-vN",
+  "request_id":"org-upgrade-request-vN",
+  "source_task_id":"task_...",
+  "approval_message_ids":["msg_product...","msg_architect...","msg_compliance..."]
+}
+```
+
+Only authenticated `delivery-manager` may stage an upgrade. The source task must belong to that role; current `product-manager`, `solution-architect`, and `compliance-auditor` employees must have approved the exact target template hash. Existing aliases are immutable and additions are append-only.
+
+`role handbook sync-template`
+
+```json
+{"command_id":"sync-<upgrade>-<role_id>"}
+```
+
+Every authenticated incumbent calls it separately. Confirmation is bound to its current employee ID and routing epoch and only stages consent. The final confirmation atomically commits all handbook/version pointers when every confirmation is still current; a role rotation requires that role to confirm again.
 
 ## Tasks
 
@@ -73,6 +159,8 @@ The result includes a unique `session_capability`. Keep it only in the registere
 ```
 
 ACK validates employee, routing epoch, leased employee, token, and lease expiry. It writes the consumption result, message ACK, and `WAKE_MESSAGE` outbox completion in one transaction. Same handler/message/result is idempotent; a different result conflicts.
+
+Organization approval request bodies and ACK results must both contain the same `request_id`, `source_task_id`, `target_hash`, `decision:"APPROVED"`, and evidence array. The current required role must ACK it. An ordinary ACK is not approval, and self-approval is rejected.
 
 ## Handoffs
 
@@ -143,7 +231,7 @@ An interrupted source preparation is resumed by the same exact command from any 
 }
 ```
 
-Run one claim from each fresh unbound target root task using the exact plugin/schema version that produced the export. The first valid target atomically changes device ownership and increments `ownership_epoch`; each role claim creates a new `employee_id`, preserves `role_id`, increments the role routing epoch once, consumes the sealed handoff, and reassigns unfinished tasks. The result includes `session_capability` plus a verified `onboarding` object containing handbook/handoff paths, hashes, and acceptance. Preserve these in that task; after the project becomes ACTIVE, read the two files before doing role work. The project remains `IMPORTING` until all transfer rotations are `ARCHIVED`, then becomes `ACTIVE`. The same claimant task may replay its exact claim after an ACK/commit/finalization crash; another task or role is fenced. Upgrade the plugin only after import is ACTIVE.
+Run one claim from each fresh unbound target root task using the exact plugin/schema version that produced the export. The first valid target atomically changes device ownership and increments `ownership_epoch`; each role claim creates a new `employee_id`, preserves `role_id`, increments the role routing epoch once, consumes the sealed handoff, and reassigns unfinished tasks. The result includes `session_capability` plus a verified `onboarding` object containing handbook/handoff paths, hashes, and acceptance. Preserve these in that task; after the project becomes ACTIVE, read the two files before doing role work. The project remains `IMPORTING` until all transfer rotations are `ARCHIVED`, then becomes `ACTIVE`. The same claimant task may replay its exact claim after an ACK/commit/finalization crash; another task or role is fenced. Upgrade the plugin only after import is ACTIVE. A schema 8 sealed export must be imported with Agent Workforce 0.1.1 first; install 0.2.0 and migrate to schema 9 only after all target claims have made the project ACTIVE.
 
 ## History and recovery
 
@@ -171,6 +259,12 @@ Run one claim from each fresh unbound target root task using the exact plugin/sc
 ## Error handling
 
 - `IDENTITY_REQUIRED` / `UNBOUND_SESSION`: register a new role or wait for a trusted successor/device-claim flow; never forge identity.
+- `ORGANIZATION_NOT_CONFIGURED` / `ORGANIZATION_ALREADY_CONFIGURED`: adopt a template exactly once or use the existing saved organization.
+- `ORGANIZATION_TEMPLATE_ENFORCED`: fill an approved organization slot; do not register a template-external role.
+- `ORGANIZATION_BATCH_LOCKED`: activate and hash-verify every earlier batch before onboarding this slot.
+- `ORGANIZATION_TICKET_*` / `ORGANIZATION_SLOT_*`: inspect organization status and use the original controller plus a fresh exact target; never reuse a secret or task identity.
+- `ORGANIZATION_APPROVAL_*` / `SELF_APPROVAL_FORBIDDEN`: gather explicit ACKed decisions from current required employees for the same request/task/hash/evidence.
+- `AGENTS_POLICY_MODIFIED`: stop the ownership/upgrade cutover and review the human-modified managed `AGENTS.md` section.
 - `SUCCESSOR_NOT_PREBOUND`: keep the rotation pending until App Server or another trusted lifecycle path binds the fresh successor task.
 - `STALE_EMPLOYEE`: stop mutations and route to the current holder.
 - `VERSION_CONFLICT`: reread current task state and merge intentionally.

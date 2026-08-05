@@ -1,6 +1,6 @@
 ---
 name: manage-agent-workforce
-description: Manage a project-local workforce of persistent functional roles, per-generation employees, versioned tasks, role-ID-routed durable messages, context-compaction retirement, sealed handoffs, fresh successor onboarding, audited history, and fenced offline transfer to another device. Use when Codex needs to initialize or diagnose an Agent Workforce project, register or inspect a role, create or checkpoint a task, delegate through a temporary subagent, send or consume a durable message, rotate a role after compaction, claim or recover a handoff, move a sealed project between devices, reconcile interrupted lifecycle work, or inspect historical archives for an explicit audit.
+description: Manage a project-local workforce of persistent functional roles, enterprise-web-saas-14 organization bootstrap and governance, per-generation employees, versioned tasks, role-ID-routed durable messages, directory ownership, quality gates, context-compaction retirement, sealed handoffs, audited history, and fenced offline device transfer. Use when Codex needs to initialize or diagnose Agent Workforce, bootstrap or upgrade the 14-role enterprise Web/SaaS template, onboard or inspect a role, finalize Monorepo ownership, create or checkpoint tasks, route messages or approvals, rotate after compaction, move a sealed project, reconcile lifecycle work, or audit history.
 ---
 
 # Manage Agent Workforce
@@ -18,6 +18,7 @@ python <plugin-root>/scripts/workforce.py --project-root <project-root> <command
 The host supplies `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. Never accept, request, or synthesize a sender/session ID as a CLI argument. Registration, trusted successor onboarding, or device claim provides a random `session_capability`; keep it only in that root task. Normal employee mutations use `AGENT_WORKFORCE_SESSION_CAPABILITY`; handoff claim/commit put it only in ephemeral stdin JSON and never `--input`. A task ID or handoff token without the matching capability is not authority.
 
 Read [CLI protocol](references/cli-protocol.md) before constructing commands. Read [lifecycle protocol](references/lifecycle-protocol.md) for rotation, reliable wake-up, Hook recovery, or degraded operation. Read [architecture and invariants](references/architecture.md) for audits, security decisions, or implementation changes.
+Read [organization protocol](references/organization-protocol.md) before adopting `enterprise-web-saas-14`, issuing a fallback onboarding ticket, finalizing ownership, evaluating a release gate, or upgrading an organization.
 
 ## Preserve identity and ownership
 
@@ -37,6 +38,17 @@ Read [CLI protocol](references/cli-protocol.md) before constructing commands. Re
 5. Continue from task checkpoints, artifacts, and verification state. Do not reconstruct current work from chat history.
 6. Persist material progress with the exact task version and a stable `command_id` before reporting it.
 
+## Bootstrap or resume the enterprise organization
+
+Use this path only when the user wants the governed 14-role enterprise Web/SaaS team. A template project and a free-form role project are distinct choices.
+
+1. Use one fresh unbound root as the organization controller. Run `init`, `doctor`, `organization template show enterprise-web-saas-14 --version 1`, and `organization bootstrap enterprise-web-saas-14 --version 1` with a stable `command_id`.
+2. Never register the controller as an employee. Bootstrap stores the template snapshot/hash and creates 14 PAUSED roles with MISSING slots, not fake employees; ordinary `role register` is disabled thereafter.
+3. In automatic mode, let the coordinator use `thread/start`—never fork—to activate governance 6, development 4, then operations 4. Do not unlock a batch until all earlier slots are ACTIVE with exact template/handbook acceptance and the automatic gate is healthy.
+4. In fallback, create a fresh independent target first. Only the original controller issues `organization onboarding ticket <slot_id>` for that exact host-supplied target session. Deliver its one-time credentials ephemerally; the target runs `role claim-template <slot_id>` from stdin and ends the claim turn. Never use `--input`, an invented identity, a fork, or the controller as claimant.
+5. Run `organization status` until every slot is ACTIVE. Report missing slots honestly; never infer employee creation from a thread-start request alone.
+6. Before implementation, have the solution architect record the actual stack and path ADR. Finalize ownership only after the current platform and security employees independently approve the exact ownership hash. Follow the organization protocol for gates, approvals, and upgrades.
+
 ## Create and checkpoint tasks
 
 - Persist a task before delegation or substantive work.
@@ -55,6 +67,8 @@ Read [CLI protocol](references/cli-protocol.md) before constructing commands. Re
 6. If a wake turn ends without ACK, leave the durable action retryable; never report delivery from the wake call alone.
 
 Delivery is at least once. Retry the identical ACK only while its lease is current, and make handlers idempotent.
+
+For a cross-role work request, the receiving role creates its own durable task before ACK and returns that `task_id`. The sender must not create, update, complete, or cancel the receiver's task. Approval decisions bind the same `request_id`, source task, target hash, decision, and evidence; an ACK without an explicit decision is not approval, and self-approval is invalid.
 
 ## Delegate through temporary subagents
 
@@ -94,7 +108,7 @@ Treat device movement as an offline ownership transfer, never as file synchroniz
 3. If preparation is interrupted, use another unbound source controller task to run the exact command again. It resumes sealed/native archives from durable state. Never copy until the returned result says `copy_ready=true`.
 4. Review `portability_warnings`. Absolute paths embedded in task checkpoints, artifacts, and verification are reported but never rewritten. Convert project artifacts to project-relative paths and separately migrate external files.
 5. Preserve the returned `transfer_id`, one-time `transfer_token`, and `manifest_hash` as migration capabilities. The source recovery copy of the token is device-private and outside the project; a configured device-state path inside the project or through a reparse point is rejected. Close all project processes, confirm no SQLite WAL/SHM sidecar is copied, and copy the entire project directory, including `.agent-workforce/`, only from the sealed source.
-6. On the target, make Python 3.11+ available as `python`, copy/fetch this self-contained plugin revision, run its publisher, install the exact plugin/schema version used for export, and trust Hooks; upgrade only after import becomes ACTIVE. Create one fresh independent root task for each remaining role. In each task, run `device claim <canonical-role_id>` with exactly those three capability fields. Never use a fork or an old employee task.
+6. On the target, make Python 3.11+ available as `python`, copy/fetch this self-contained plugin revision, run its publisher, install the exact plugin/schema version used for export, and trust Hooks; upgrade only after import becomes ACTIVE. A schema 8 sealed project must first be imported with Agent Workforce 0.1.1, then upgraded to 0.2.0/schema 9 only after every role claim completes and ownership is ACTIVE. Create one fresh independent root task for each remaining role. In each task, run `device claim <canonical-role_id>` with exactly those three capability fields. Never use a fork or an old employee task.
 7. An interrupted claim must be retried only by the same claimant task and exact role. The project remains `IMPORTING` until every role commits; normal work starts only after the final claim reports `project_state=ACTIVE`.
 8. Run `doctor` on the target. Its automatic gate is deliberately `UNVERIFIED` after import and must pass on the new installation before automatic coordination resumes.
 
@@ -113,4 +127,5 @@ The source is permanently fenced as `PROJECT_MOVED`. A copied project may use a 
 - Persist task status, checkpoint, artifacts, and verification with a stable `command_id`.
 - ACK every processed message.
 - Run `reconcile` after uncertainty and `doctor` before claiming healthy lifecycle state.
+- For template projects, also report organization slot/ownership/upgrade state when the current work changes it.
 - Report canonical IDs the user or another role must reference next.

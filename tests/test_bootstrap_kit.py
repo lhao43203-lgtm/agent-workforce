@@ -17,6 +17,8 @@ class BootstrapKitTests(unittest.TestCase):
         self.assertIn("codex plugin add agent-workforce@personal --json", guide)
         self.assertIn("codex plugin list", guide)
         self.assertIn(CANONICAL_SKILL, guide)
+        self.assertIn("enterprise-web-saas-14", guide)
+        self.assertIn("organization bootstrap", guide)
 
     def test_user_facing_prompts_use_the_namespaced_skill_name(self):
         paths = [
@@ -47,9 +49,21 @@ class BootstrapKitTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertEqual(manifest["version"], "0.1.1")
+        self.assertEqual(manifest["version"], "0.2.0")
         self.assertIn("本项目使用", agents)
+        self.assertIn("企业工程规范", agents)
         self.assertIn(CANONICAL_SKILL, agents)
+
+    def test_enterprise_onboarding_and_schema8_upgrade_are_documented(self):
+        guide = (PLUGIN_ROOT / "START_HERE_NEW_DEVICE.txt").read_text(encoding="utf-8-sig")
+        readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+
+        for text in (guide, readme):
+            self.assertIn("enterprise-web-saas-14", text)
+            self.assertIn("schema 8", text)
+            self.assertIn("0.1.1", text)
+            self.assertIn("0.2.0", text)
+            self.assertIn("role claim-template", text)
 
 
 if __name__ == "__main__":
