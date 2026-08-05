@@ -236,7 +236,10 @@ class AppServerClientTests(unittest.TestCase):
                 thread.join(1)
 
             self.assertEqual(result, {"alpha": "A", "beta": "B"})
-            self.assertEqual(holder["process"].command, ["fake-codex", "app-server", "--stdio"])
+            self.assertEqual(
+                holder["process"].command,
+                ["fake-codex", "app-server", "--listen", "stdio://"],
+            )
             initialized = [
                 message for message in holder["process"].stdin.messages if message.get("method") == "initialized"
             ]

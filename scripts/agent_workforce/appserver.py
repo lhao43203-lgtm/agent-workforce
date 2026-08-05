@@ -195,7 +195,7 @@ def discover_codex_executable(
 
 
 class AppServerClient:
-    """Thread-safe request/notification client for ``codex app-server --stdio``."""
+    """Thread-safe client for ``codex app-server --listen stdio://``."""
 
     def __init__(
         self,
@@ -260,7 +260,7 @@ class AppServerClient:
     def start(self) -> Any:
         if self._process is not None:
             return self.initialize_result
-        command = [str(self.executable), "app-server", "--stdio"]
+        command = [str(self.executable), "app-server", "--listen", "stdio://"]
         options: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
