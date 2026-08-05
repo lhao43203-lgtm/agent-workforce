@@ -366,6 +366,14 @@ def _requires_session_capability(args: argparse.Namespace) -> bool:
     return False
 
 
+def _is_organization_onboarding_ticket(args: argparse.Namespace) -> bool:
+    return (
+        args.command == "organization"
+        and args.organization_command == "onboarding"
+        and args.organization_onboarding_command == "ticket"
+    )
+
+
 def _dispatch(
     workforce: Workforce,
     args: argparse.Namespace,
@@ -406,12 +414,18 @@ def _dispatch(
             template_version=args.version,
             command_id=_required_string(body, "command_id"),
             session_id=_session_identity(environ),
+            controller_session_capability=(
+                environ.get("AGENT_WORKFORCE_SESSION_CAPABILITY", "").strip() or None
+            ),
         )
 
     if args.command == "organization" and args.organization_command == "status":
         return "ORGANIZATION_STATUS", workforce.organization_status()
 
-    if _requires_session_capability(args):
+    ticket_issuer_capability: str | None = None
+    if _is_organization_onboarding_ticket(args):
+        ticket_issuer_capability = _session_capability(environ)
+    elif _requires_session_capability(args):
         workforce.authenticate_session(
             _session_identity(environ), _session_capability(environ)
         )
@@ -504,6 +518,7 @@ def _dispatch(
                 slot_id=args.slot_id,
                 command_id=_required_string(body, "command_id"),
                 issuer_session_id=_session_identity(environ),
+                issuer_session_capability=ticket_issuer_capability,
                 target_session_id=_required_string(body, "target_session_id"),
             ),
         )

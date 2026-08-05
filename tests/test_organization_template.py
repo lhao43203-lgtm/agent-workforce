@@ -33,7 +33,12 @@ class OrganizationBootstrapTests(unittest.TestCase):
         )
 
         self.assertEqual(SCHEMA_VERSION, 9)
-        self.assertEqual(result, replay)
+        self.assertEqual(
+            {key: value for key, value in result.items() if key != "session_capability"},
+            {key: value for key, value in replay.items() if key != "session_capability"},
+        )
+        self.assertIn("session_capability", result)
+        self.assertNotIn("session_capability", replay)
         self.assertRegex(result["organization_id"], r"^org_[0-9a-f]{32}$")
         self.assertEqual(result["template_hash"], self.workforce.organization_status()["template_hash"])
         self.assertEqual(result["missing_roles"], 14)

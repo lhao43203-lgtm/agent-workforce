@@ -130,6 +130,9 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(status["code"], "ORGANIZATION_STATUS")
         self.assertEqual(status["data"]["organization_id"], bootstrapped["data"]["organization_id"])
         self.assertEqual(status["data"]["missing_roles"], 14)
+        self.assertRegex(
+            bootstrapped["data"]["session_capability"], r"^session_[0-9a-f]{32}$"
+        )
 
     def test_manual_onboarding_ticket_and_template_claim_bind_the_fresh_task(self):
         self.initialize()
@@ -177,6 +180,51 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(claimed["code"], "ROLE_TEMPLATE_CLAIMED")
         self.assertEqual(claimed["data"]["role_id"], slot["role_id"])
         self.assertNotIn("session_capability", claimed["data"])
+
+    def test_onboarding_ticket_requires_controller_capability_not_only_its_session_id(self):
+        self.initialize()
+        _, bootstrapped, _ = self.run_cli(
+            "organization",
+            "bootstrap",
+            "enterprise-web-saas-14",
+            "--version",
+            "1",
+            body={"command_id": "bootstrap-ticket-fencing-cli"},
+            environment={"CODEX_THREAD_ID": "thread-controller"},
+        )
+        _, status, _ = self.run_cli("organization", "status")
+        slot = status["data"]["slots"][0]
+
+        missing_code, missing, _ = self.run_cli(
+            "organization",
+            "onboarding",
+            "ticket",
+            slot["slot_id"],
+            body={"command_id": "ticket-without-capability", "target_session_id": "fresh-a"},
+            environment={
+                "CODEX_THREAD_ID": "thread-controller",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": "",
+            },
+        )
+        wrong_code, wrong, _ = self.run_cli(
+            "organization",
+            "onboarding",
+            "ticket",
+            slot["slot_id"],
+            body={"command_id": "ticket-with-wrong-capability", "target_session_id": "fresh-b"},
+            environment={
+                "CODEX_THREAD_ID": "thread-controller",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": "session_wrong",
+            },
+        )
+
+        self.assertRegex(
+            bootstrapped["data"]["session_capability"], r"^session_[0-9a-f]{32}$"
+        )
+        self.assertEqual(missing_code, 3)
+        self.assertEqual(missing["error"]["code"], "SESSION_CAPABILITY_REQUIRED")
+        self.assertEqual(wrong_code, 3)
+        self.assertEqual(wrong["error"]["code"], "INVALID_SESSION_CAPABILITY")
 
     def test_session_identity_uses_session_fallback_and_is_never_a_cli_argument(self):
         self.initialize()

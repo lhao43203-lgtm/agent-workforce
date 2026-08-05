@@ -2828,11 +2828,19 @@ class Workforce:
         template_version: int,
         command_id: str,
         session_id: str,
+        controller_session_capability: str | None = None,
     ) -> dict[str, Any]:
         database = self._db()
         command_id = self._normalize_command_id(command_id)
         if not isinstance(session_id, str) or not session_id.strip():
             raise WorkforceError("IDENTITY_REQUIRED", "A current root task identity is required")
+        if controller_session_capability is not None and re.fullmatch(
+            r"session_[0-9a-f]{32}", controller_session_capability
+        ) is None:
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "A caller-provided controller capability must be a session_ UUID4 token",
+            )
         try:
             template = self.template_repository.load(template_id, template_version)
         except OrganizationTemplateError as exc:
@@ -2853,6 +2861,8 @@ class Workforce:
             }
         )
         now = utc_now()
+        issued_controller_capability = controller_session_capability or new_id("session")
+        controller_capability_issued = False
 
         agents_path = self.project_root / "AGENTS.md"
         try:
@@ -2951,6 +2961,10 @@ class Workforce:
                 )
                 for key, value in (
                     ("organization_controller_session_id", session_id),
+                    (
+                        "organization_controller_session_capability_hash",
+                        content_hash(issued_controller_capability),
+                    ),
                     (
                         "organization_agents_base_state",
                         {"exists": agents_state[0], "sha256": agents_state[1]},
@@ -3147,8 +3161,68 @@ class Workforce:
                         now,
                     ),
                 )
+                controller_capability_issued = True
         except _OrganizationCommandReplay as replayed:
             result = replayed.result
+            if controller_session_capability is not None:
+                replayed_at = utc_now()
+                issued_controller_capability = new_id("session")
+                with database.immediate() as connection:
+                    revalidated = self._replay_organization_command(
+                        connection,
+                        scope_id=scope_id,
+                        command_id=command_id,
+                        command_type="ORG_BOOTSTRAP",
+                        payload_hash=payload_digest,
+                    )
+                    if revalidated is None:
+                        raise WorkforceError(
+                            "IDEMPOTENCY_CONFLICT",
+                            "The organization bootstrap replay disappeared during capability recovery",
+                            retryable=True,
+                        )
+                    controller = connection.execute(
+                        "SELECT value_json FROM project_settings WHERE key = 'organization_controller_session_id'"
+                    ).fetchone()
+                    saved_capability = connection.execute(
+                        "SELECT value_json FROM project_settings WHERE key = 'organization_controller_session_capability_hash'"
+                    ).fetchone()
+                    expected_hash = (
+                        json.loads(saved_capability["value_json"])
+                        if saved_capability is not None
+                        else None
+                    )
+                    if controller is None or json.loads(controller["value_json"]) != session_id:
+                        raise WorkforceError(
+                            "ORGANIZATION_CONTROLLER_REQUIRED",
+                            "The bootstrap replay does not belong to the saved controller task",
+                        )
+                    if not isinstance(expected_hash, str) or not hmac.compare_digest(
+                        expected_hash, content_hash(controller_session_capability)
+                    ):
+                        raise WorkforceError(
+                            "INVALID_SESSION_CAPABILITY",
+                            "The bootstrap controller identity and capability do not match",
+                        )
+                    connection.execute(
+                        """
+                        UPDATE project_settings SET value_json = ?, updated_at = ?
+                        WHERE key = 'organization_controller_session_capability_hash'
+                        """,
+                        (json_dumps(content_hash(issued_controller_capability)), replayed_at),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO audit_events(audit_id, event_type, details_json, created_at)
+                        VALUES (?, 'ORGANIZATION_CONTROLLER_CAPABILITY_ROTATED', ?, ?)
+                        """,
+                        (
+                            new_id("audit"),
+                            json_dumps({"command_id": command_id, "session_id": session_id}),
+                            replayed_at,
+                        ),
+                    )
+                controller_capability_issued = True
 
         # SQLite is authoritative.  Files are published only after commit, so a
         # rollback cannot leave a phantom organization on disk.  The same step is
@@ -3156,6 +3230,8 @@ class Workforce:
         # publication.
         self._repair_organization_derived_files()
         self.render_views()
+        if controller_capability_issued:
+            return {**result, "session_capability": issued_controller_capability}
         return result
 
     def organization_status(self) -> dict[str, Any]:
@@ -4729,12 +4805,18 @@ class Workforce:
         slot_id: str,
         command_id: str,
         issuer_session_id: str,
+        issuer_session_capability: str | None,
         target_session_id: str,
     ) -> dict[str, Any]:
         database = self._db()
         command_id = self._normalize_command_id(command_id)
         if not isinstance(issuer_session_id, str) or not issuer_session_id.strip():
             raise WorkforceError("IDENTITY_REQUIRED", "The organization controller identity is required")
+        if not isinstance(issuer_session_capability, str) or not issuer_session_capability.strip():
+            raise WorkforceError(
+                "SESSION_CAPABILITY_REQUIRED",
+                "The ticket issuer session capability is required",
+            )
         if not isinstance(target_session_id, str) or not target_session_id.strip():
             raise WorkforceError("IDENTITY_REQUIRED", "A fresh target root task identity is required")
         if issuer_session_id == target_session_id:
@@ -4759,28 +4841,60 @@ class Workforce:
                 "SELECT value_json FROM project_settings WHERE key = 'organization_controller_session_id'"
             ).fetchone()
             controller_session_id = json.loads(controller["value_json"]) if controller else None
-            delivery_manager = connection.execute(
-                """
-                SELECT session.session_id
-                FROM roles AS role
-                JOIN employees AS employee
-                  ON employee.employee_id = role.active_employee_id
-                JOIN employee_sessions AS session
-                  ON session.employee_id = employee.employee_id
-                WHERE role.alias = 'delivery-manager'
-                  AND role.status = 'ACTIVE'
-                  AND employee.status = 'ACTIVE'
-                  AND employee.kind = 'ROOT'
-                  AND session.status = 'ACTIVE'
-                """
-            ).fetchone()
-            authorized_issuers = {controller_session_id}
-            if delivery_manager is not None:
-                authorized_issuers.add(delivery_manager["session_id"])
-            if issuer_session_id not in authorized_issuers:
+            supplied_capability_hash = content_hash(issuer_session_capability)
+            if issuer_session_id == controller_session_id:
+                controller_capability = connection.execute(
+                    "SELECT value_json FROM project_settings WHERE key = 'organization_controller_session_capability_hash'"
+                ).fetchone()
+                expected_capability_hash = (
+                    json.loads(controller_capability["value_json"])
+                    if controller_capability is not None
+                    else None
+                )
+                if not isinstance(expected_capability_hash, str) or not hmac.compare_digest(
+                    expected_capability_hash, supplied_capability_hash
+                ):
+                    raise WorkforceError(
+                        "INVALID_SESSION_CAPABILITY",
+                        "The bootstrap controller identity and capability do not match",
+                    )
+            else:
+                try:
+                    issuer = self._employee_for_session(connection, issuer_session_id)
+                except WorkforceError as exc:
+                    if exc.code == "UNBOUND_SESSION":
+                        raise WorkforceError(
+                            "ORGANIZATION_CONTROLLER_REQUIRED",
+                            "Only the bootstrap controller or current delivery-manager may issue manual tickets",
+                        ) from exc
+                    raise
+                issuer_role = connection.execute(
+                    "SELECT alias FROM roles WHERE role_id = ?", (issuer["role_id"],)
+                ).fetchone()
+                if issuer_role is None or issuer_role["alias"].casefold() != "delivery-manager":
+                    raise WorkforceError(
+                        "ORGANIZATION_CONTROLLER_REQUIRED",
+                        "Only the bootstrap controller or current delivery-manager may issue manual tickets",
+                    )
+                issuer_session = connection.execute(
+                    "SELECT session_capability_hash FROM employee_sessions WHERE session_id = ? AND employee_id = ? AND status = 'ACTIVE'",
+                    (issuer_session_id, issuer["employee_id"]),
+                ).fetchone()
+                if (
+                    issuer_session is None
+                    or not isinstance(issuer_session["session_capability_hash"], str)
+                    or not hmac.compare_digest(
+                        issuer_session["session_capability_hash"], supplied_capability_hash
+                    )
+                ):
+                    raise WorkforceError(
+                        "INVALID_SESSION_CAPABILITY",
+                        "The delivery-manager identity and capability do not match",
+                    )
+            if issuer_session_id == target_session_id:
                 raise WorkforceError(
                     "ORGANIZATION_CONTROLLER_REQUIRED",
-                    "Only the bootstrap controller or current delivery-manager may issue manual tickets",
+                    "The ticket issuer must use a separate fresh target root task",
                 )
             replay = self._replay_organization_command(
                 connection,
@@ -5080,6 +5194,168 @@ class Workforce:
                     now,
                 ),
             )
+
+    def _reclaim_expired_organization_candidates(
+        self, connection: sqlite3.Connection, *, now: str
+    ) -> list[str]:
+        settings = {
+            row["key"]: json.loads(row["value_json"])
+            for row in connection.execute(
+                "SELECT key, value_json FROM project_settings WHERE key IN ('mode', 'auto_gate')"
+            ).fetchall()
+        }
+        automatic_retry = settings.get("mode") == "auto" and settings.get("auto_gate") == "READY"
+        next_job_status = "PENDING" if automatic_retry else "WAITING_MANUAL"
+        expired = connection.execute(
+            """
+            SELECT job.onboarding_job_id, job.organization_id, job.slot_id,
+                   job.candidate_employee_id, job.candidate_session_id,
+                   job.ticket_expires_at, slot.role_id, slot.row_version
+            FROM organization_onboarding_jobs AS job
+            JOIN organization_slots AS slot ON slot.slot_id = job.slot_id
+            WHERE job.status = 'PROVISIONING'
+              AND job.ticket_expires_at IS NOT NULL
+              AND job.ticket_expires_at <= ?
+              AND slot.status = 'PROVISIONING'
+            ORDER BY job.ticket_expires_at, job.slot_id
+            """,
+            (now,),
+        ).fetchall()
+        reclaimed: list[str] = []
+        for candidate in expired:
+            employee_id = candidate["candidate_employee_id"]
+            session_id = candidate["candidate_session_id"]
+            if employee_id is not None:
+                connection.execute(
+                    """
+                    UPDATE employees SET status = 'FAILED', updated_at = ?
+                    WHERE employee_id = ? AND role_id = ? AND status = 'PROVISIONING'
+                    """,
+                    (now, employee_id, candidate["role_id"]),
+                )
+                connection.execute(
+                    """
+                    UPDATE employee_sessions
+                    SET status = 'FAILED', claim_token_hash = NULL,
+                        session_capability_hash = NULL, lease_until = NULL, updated_at = ?
+                    WHERE employee_id = ? AND session_id = ? AND status = 'STARTING'
+                    """,
+                    (now, employee_id, session_id),
+                )
+            connection.execute(
+                """
+                UPDATE organization_slots
+                SET status = 'MISSING', current_employee_id = NULL,
+                    row_version = row_version + 1, updated_at = ?
+                WHERE slot_id = ? AND status = 'PROVISIONING' AND row_version = ?
+                """,
+                (now, candidate["slot_id"], candidate["row_version"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                continue
+            failure = {
+                "code": "ORGANIZATION_TICKET_EXPIRED",
+                "reason": "The onboarding candidate did not claim before its ticket expired",
+                "employee_id": employee_id,
+                "session_id": session_id,
+                "expired_at": candidate["ticket_expires_at"],
+            }
+            connection.execute(
+                """
+                UPDATE organization_onboarding_jobs
+                SET status = ?, claim_token_hash = NULL,
+                    candidate_employee_id = NULL, candidate_session_id = NULL,
+                    ticket_expires_at = NULL, last_error_json = ?, updated_at = ?
+                WHERE onboarding_job_id = ? AND status = 'PROVISIONING'
+                  AND candidate_employee_id IS ? AND candidate_session_id IS ?
+                """,
+                (
+                    next_job_status,
+                    json_dumps(failure),
+                    now,
+                    candidate["onboarding_job_id"],
+                    employee_id,
+                    session_id,
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "STALE_EMPLOYEE", "The expired organization candidate changed concurrently"
+                )
+            if automatic_retry:
+                connection.execute(
+                    """
+                    UPDATE outbox_actions
+                    SET status = 'PENDING', lease_token = NULL, lease_until = NULL,
+                        available_at = ?, last_error_json = NULL, updated_at = ?
+                    WHERE action_type = 'ONBOARD_ROLE_SLOT' AND aggregate_id = ?
+                    """,
+                    (now, now, candidate["slot_id"]),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] == 0:
+                    connection.execute(
+                        """
+                        INSERT INTO outbox_actions(
+                            action_id, action_type, aggregate_id, idempotency_key,
+                            payload_json, status, available_at, created_at, updated_at
+                        ) VALUES (?, 'ONBOARD_ROLE_SLOT', ?, ?, ?, 'PENDING', ?, ?, ?)
+                        """,
+                        (
+                            new_id("action"),
+                            candidate["slot_id"],
+                            f"organization-onboard:{candidate['slot_id']}",
+                            json_dumps(
+                                {
+                                    "organization_id": candidate["organization_id"],
+                                    "slot_id": candidate["slot_id"],
+                                    "onboarding_job_id": candidate["onboarding_job_id"],
+                                }
+                            ),
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+            else:
+                connection.execute(
+                    """
+                    UPDATE outbox_actions
+                    SET status = 'DONE', lease_token = NULL, lease_until = NULL, updated_at = ?
+                    WHERE action_type = 'ONBOARD_ROLE_SLOT' AND aggregate_id = ?
+                    """,
+                    (now, candidate["slot_id"]),
+                )
+            if employee_id is not None and session_id is not None:
+                self._enqueue_candidate_archive(
+                    connection,
+                    rotation_id=f"organization:{candidate['slot_id']}",
+                    employee_id=employee_id,
+                    thread_id=session_id,
+                    reason=failure["reason"],
+                    now=now,
+                )
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, details_json, created_at
+                ) VALUES (?, 'ORGANIZATION_TICKET_RECLAIMED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    candidate["role_id"],
+                    employee_id,
+                    json_dumps(
+                        {
+                            "slot_id": candidate["slot_id"],
+                            "next_job_status": next_job_status,
+                            "expired_at": candidate["ticket_expires_at"],
+                        }
+                    ),
+                    now,
+                ),
+            )
+            reclaimed.append(candidate["slot_id"])
+        return reclaimed
 
     def claim_template_role(
         self,
@@ -8760,6 +9036,7 @@ class Workforce:
         database = self._db()
         now = utc_now()
         successor_id = new_id("emp")
+        successor_session_capability = new_id("session")
         with database.immediate() as connection:
             role = self._role_by_address(connection, role_id)
             old_id = role["active_employee_id"]
@@ -8787,10 +9064,17 @@ class Workforce:
             connection.execute(
                 """
                 INSERT INTO employee_sessions(
-                    session_id, employee_id, endpoint_kind, status, created_at, updated_at
-                ) VALUES (?, ?, 'ROOT', 'ACTIVE', ?, ?)
+                    session_id, employee_id, endpoint_kind, status,
+                    session_capability_hash, created_at, updated_at
+                ) VALUES (?, ?, 'ROOT', 'ACTIVE', ?, ?, ?)
                 """,
-                (successor_session_id, successor_id, now, now),
+                (
+                    successor_session_id,
+                    successor_id,
+                    content_hash(successor_session_capability),
+                    now,
+                    now,
+                ),
             )
             connection.execute(
                 """
@@ -8838,7 +9122,10 @@ class Workforce:
             )
         if render_views:
             self.render_views()
-        return self.role_status(role_id)
+        return {
+            **self.role_status(role_id),
+            "session_capability": successor_session_capability,
+        }
 
     def count_task_rows(self, task_id: str) -> int:
         return self._db().connection.execute(
@@ -9681,6 +9968,9 @@ class Workforce:
                 """,
                 (now, now),
             )
+            reclaimed_organization_slots = self._reclaim_expired_organization_candidates(
+                connection, now=now
+            )
             retried_failed_outbox: list[str] = []
             failed_actions = connection.execute(
                 "SELECT action_id, last_error_json FROM outbox_actions WHERE status = 'FAILED'"
@@ -9888,6 +10178,7 @@ class Workforce:
             "invalid_handoffs": invalid_handoffs,
             "invalid_archives": invalid_archives,
             "requeued_messages": requeued_messages,
+            "reclaimed_organization_slots": reclaimed_organization_slots,
             "retried_failed_outbox": retried_failed_outbox,
             "repaired_organization_files": sorted(set(organization_repairs)),
             "organization_derived_file_issues": remaining_derived_issues,

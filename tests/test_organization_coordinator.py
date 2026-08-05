@@ -75,12 +75,13 @@ class OrganizationCoordinatorTests(unittest.TestCase):
         self.workforce = Workforce(self.project)
         self.workforce.initialize(mode="auto")
         self.workforce.set_auto_gate("READY", {"source": "organization-test"})
-        self.workforce.organization_bootstrap(
+        bootstrap = self.workforce.organization_bootstrap(
             template_id="enterprise-web-saas-14",
             template_version=1,
             command_id="bootstrap-auto-organization",
             session_id="organization-controller",
         )
+        self.controller_capability = bootstrap["session_capability"]
 
     def tearDown(self):
         self.workforce.close()
@@ -138,6 +139,7 @@ class OrganizationCoordinatorTests(unittest.TestCase):
                 slot_id=slot["slot_id"],
                 command_id=f"manual-ticket-{index}",
                 issuer_session_id="organization-controller",
+                issuer_session_capability=self.controller_capability,
                 target_session_id=session_id,
             )
             self.workforce.claim_template_role(
@@ -185,6 +187,65 @@ class OrganizationCoordinatorTests(unittest.TestCase):
                 """
             ).fetchone()[0],
             4,
+        )
+
+    def test_reconcile_requeues_an_expired_automatic_candidate_when_gate_is_healthy(self):
+        action = self.workforce.lease_outbox(
+            worker_id="expired-auto-candidate",
+            limit=1,
+            action_types=["ONBOARD_ROLE_SLOT"],
+        )[0]
+        slot = next(
+            item
+            for item in self.workforce.organization_status()["slots"]
+            if item["slot_id"] == action["aggregate_id"]
+        )
+        candidate = self.workforce.create_organization_candidate(
+            slot_id=slot["slot_id"],
+            session_id="expired-auto-target",
+            outbox_lease=action,
+        )
+        connection = self.workforce.database.connection
+        connection.execute(
+            "UPDATE organization_onboarding_jobs SET ticket_expires_at = '2000-01-01T00:00:00.000000Z' WHERE slot_id = ?",
+            (slot["slot_id"],),
+        )
+
+        reconciled = self.workforce.reconcile()
+
+        self.assertIn(slot["slot_id"], reconciled["reclaimed_organization_slots"])
+        self.assertEqual(
+            connection.execute(
+                "SELECT status FROM employees WHERE employee_id = ?", (candidate["employee_id"],)
+            ).fetchone()["status"],
+            "FAILED",
+        )
+        self.assertEqual(
+            connection.execute(
+                "SELECT status FROM organization_slots WHERE slot_id = ?", (slot["slot_id"],)
+            ).fetchone()["status"],
+            "MISSING",
+        )
+        self.assertEqual(
+            connection.execute(
+                "SELECT status FROM organization_onboarding_jobs WHERE slot_id = ?",
+                (slot["slot_id"],),
+            ).fetchone()["status"],
+            "PENDING",
+        )
+        onboarding_action = connection.execute(
+            "SELECT status, lease_token, lease_until FROM outbox_actions WHERE action_type = 'ONBOARD_ROLE_SLOT' AND aggregate_id = ?",
+            (slot["slot_id"],),
+        ).fetchone()
+        self.assertEqual(onboarding_action["status"], "PENDING")
+        self.assertIsNone(onboarding_action["lease_token"])
+        self.assertIsNone(onboarding_action["lease_until"])
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM outbox_actions WHERE action_type = 'ARCHIVE_CANDIDATE' AND aggregate_id = ? AND status = 'PENDING'",
+                (candidate["employee_id"],),
+            ).fetchone()[0],
+            1,
         )
 
 

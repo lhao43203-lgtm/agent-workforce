@@ -33,12 +33,13 @@ class OrganizationUpgradeTests(unittest.TestCase):
         )
         self.workforce = Workforce(self.project, template_root=self.template_root)
         self.workforce.initialize(mode="fallback")
-        self.workforce.organization_bootstrap(
+        bootstrap = self.workforce.organization_bootstrap(
             template_id="enterprise-web-saas-14",
             template_version=1,
             command_id="bootstrap-upgrade",
             session_id="organization-controller",
         )
+        self.controller_capability = bootstrap["session_capability"]
         self.sessions: dict[str, str] = {}
         for slot in self.workforce.organization_status()["slots"]:
             session_id = f"upgrade-{slot['alias']}"
@@ -46,6 +47,7 @@ class OrganizationUpgradeTests(unittest.TestCase):
                 slot_id=slot["slot_id"],
                 command_id=f"upgrade-ticket-{slot['alias']}",
                 issuer_session_id="organization-controller",
+                issuer_session_capability=self.controller_capability,
                 target_session_id=session_id,
             )
             self.workforce.claim_template_role(

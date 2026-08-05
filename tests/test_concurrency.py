@@ -188,6 +188,7 @@ def _ticket_and_claim_same_organization_slot(
     start_event: Any,
     output_queue: Any,
     slot_id: str,
+    controller_capability: str,
 ) -> None:
     """Race fresh root tasks for one vacant permanent organization slot."""
 
@@ -201,6 +202,7 @@ def _ticket_and_claim_same_organization_slot(
                 slot_id=slot_id,
                 command_id=f"ticket-{session_id}",
                 issuer_session_id="thread-controller",
+                issuer_session_capability=controller_capability,
                 target_session_id=session_id,
             )
             claimed = workforce.claim_template_role(
@@ -712,7 +714,7 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
             project_root = Path(temporary_directory)
             workforce = Workforce(project_root)
             workforce.initialize(mode="fallback")
-            workforce.organization_bootstrap(
+            bootstrap = workforce.organization_bootstrap(
                 template_id="enterprise-web-saas-14",
                 template_version=1,
                 command_id=f"bootstrap-slot-race-{process_count}",
@@ -729,7 +731,7 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                 _ticket_and_claim_same_organization_slot,
                 project_root=project_root,
                 session_ids=session_ids,
-                worker_args=(slot["slot_id"],),
+                worker_args=(slot["slot_id"], bootstrap["session_capability"]),
                 process_count=process_count,
             )
 

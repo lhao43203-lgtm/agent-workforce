@@ -14,12 +14,13 @@ class OrganizationOwnershipTests(unittest.TestCase):
         self.project = Path(self.temp_dir.name)
         self.workforce = Workforce(self.project)
         self.workforce.initialize(mode="fallback")
-        self.workforce.organization_bootstrap(
+        bootstrap = self.workforce.organization_bootstrap(
             template_id="enterprise-web-saas-14",
             template_version=1,
             command_id="bootstrap-ownership",
             session_id="organization-controller",
         )
+        self.controller_capability = bootstrap["session_capability"]
         self.sessions: dict[str, str] = {}
         self.capabilities: dict[str, str] = {}
         for slot in self.workforce.organization_status()["slots"]:
@@ -28,6 +29,7 @@ class OrganizationOwnershipTests(unittest.TestCase):
                 slot_id=slot["slot_id"],
                 command_id=f"ticket-{slot['alias']}",
                 issuer_session_id="organization-controller",
+                issuer_session_capability=self.controller_capability,
                 target_session_id=session_id,
             )
             self.workforce.claim_template_role(
