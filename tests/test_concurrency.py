@@ -182,6 +182,73 @@ def _claim_same_handoff(
             workforce.close()
 
 
+def _ticket_and_claim_same_organization_slot(
+    project_root: str,
+    session_id: str,
+    start_event: Any,
+    output_queue: Any,
+    slot_id: str,
+) -> None:
+    """Race fresh root tasks for one vacant permanent organization slot."""
+
+    workforce: Workforce | None = None
+    try:
+        if not start_event.wait(WORKER_TIMEOUT_SECONDS):
+            raise TimeoutError("start gate was not released")
+        workforce = Workforce(Path(project_root))
+        try:
+            ticket = workforce.organization_onboarding_ticket(
+                slot_id=slot_id,
+                command_id=f"ticket-{session_id}",
+                session_id=session_id,
+            )
+            claimed = workforce.claim_template_role(
+                slot_id=slot_id,
+                session_id=session_id,
+                claim_token=ticket["claim_token"],
+                session_capability=ticket["session_capability"],
+                acceptance=ticket["acceptance"],
+                command_id=f"claim-{session_id}",
+            )
+        except WorkforceError as exc:
+            if exc.code not in {
+                "ORGANIZATION_ONBOARDING_IN_PROGRESS",
+                "ORGANIZATION_SLOT_ALREADY_ACTIVE",
+                "ORGANIZATION_SLOT_NOT_AVAILABLE",
+            }:
+                raise
+            output_queue.put(
+                {
+                    "ok": True,
+                    "claimed": False,
+                    "conflict_code": exc.code,
+                    "session_id": session_id,
+                }
+            )
+        else:
+            output_queue.put(
+                {
+                    "ok": True,
+                    "claimed": True,
+                    "employee_id": claimed["employee_id"],
+                    "role_id": claimed["role_id"],
+                    "session_id": session_id,
+                }
+            )
+    except Exception as exc:  # pragma: no cover - failure payload is asserted by parent
+        output_queue.put(
+            {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "error_code": getattr(exc, "code", None),
+                "traceback": traceback.format_exc(),
+            }
+        )
+    finally:
+        if workforce is not None:
+            workforce.close()
+
+
 class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
     def _run_competitors(
         self,
@@ -627,6 +694,54 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                 self.assertEqual(delivery["attempt_count"], 1)
                 self.assertEqual(delivery["attempt_token"], winners[0]["attempt_tokens"][0])
                 self.assertIsNotNone(delivery["leased_employee_id"])
+                self.assertEqual(
+                    verifier.database.integrity(),
+                    {"foreign_key_violations": [], "integrity": "ok"},
+                )
+            finally:
+                verifier.close()
+
+    def test_32_fresh_tasks_activate_one_organization_slot_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            project_root = Path(temporary_directory)
+            workforce = Workforce(project_root)
+            workforce.initialize(mode="fallback")
+            workforce.organization_bootstrap(
+                template_id="enterprise-web-saas-14",
+                template_version=1,
+                command_id="bootstrap-slot-race",
+                session_id="thread-controller",
+            )
+            slot = workforce.organization_status()["slots"][0]
+            workforce.close()
+            session_ids = [f"thread-slot-racer-{index:02d}" for index in range(PROCESS_COUNT)]
+
+            reports = self._run_competitors(
+                _ticket_and_claim_same_organization_slot,
+                project_root=project_root,
+                session_ids=session_ids,
+                worker_args=(slot["slot_id"],),
+            )
+
+            winners = [report for report in reports if report["claimed"]]
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(len({winner["employee_id"] for winner in winners}), 1)
+            verifier = Workforce(project_root)
+            try:
+                connection = verifier.database.connection
+                role = connection.execute(
+                    "SELECT * FROM roles WHERE role_id = ?", (slot["role_id"],)
+                ).fetchone()
+                self.assertEqual(role["status"], "ACTIVE")
+                self.assertEqual(role["active_employee_id"], winners[0]["employee_id"])
+                self.assertEqual(connection.execute(
+                    "SELECT COUNT(*) FROM employees WHERE role_id = ? AND status = 'ACTIVE'",
+                    (slot["role_id"],),
+                ).fetchone()[0], 1)
+                self.assertEqual(connection.execute(
+                    "SELECT COUNT(*) FROM employee_sessions WHERE status = 'ACTIVE' AND employee_id = ?",
+                    (winners[0]["employee_id"],),
+                ).fetchone()[0], 1)
                 self.assertEqual(
                     verifier.database.integrity(),
                     {"foreign_key_violations": [], "integrity": "ok"},

@@ -416,6 +416,57 @@ def _dispatch(
             _session_identity(environ), _session_capability(environ)
         )
 
+    if (
+        args.command == "organization"
+        and args.organization_command == "onboarding"
+        and args.organization_onboarding_command == "ticket"
+    ):
+        if args.input:
+            raise CliError(
+                "SECRET_INPUT_FILE_FORBIDDEN",
+                "Onboarding ticket commands must read their body from ephemeral stdin",
+            )
+        body = _json_body(args, stdin)
+        _validate_fields(body, required={"command_id"})
+        return (
+            "ORGANIZATION_ONBOARDING_TICKET_ISSUED",
+            workforce.organization_onboarding_ticket(
+                slot_id=args.slot_id,
+                command_id=_required_string(body, "command_id"),
+                session_id=_session_identity(environ),
+            ),
+        )
+
+    if args.command == "role" and args.role_command == "claim-template":
+        if args.input:
+            raise CliError(
+                "SECRET_INPUT_FILE_FORBIDDEN",
+                "Template claim credentials must be passed through ephemeral stdin",
+            )
+        body = _json_body(args, stdin)
+        _validate_fields(
+            body,
+            required={
+                "command_id",
+                "claim_token",
+                "session_capability",
+                "acceptance",
+            },
+        )
+        acceptance = body["acceptance"]
+        if not isinstance(acceptance, dict):
+            raise CliError(
+                "INVALID_JSON_BODY", "acceptance must be an object", details={"field": "acceptance"}
+            )
+        return "ROLE_TEMPLATE_CLAIMED", workforce.claim_template_role(
+            slot_id=args.slot_id,
+            session_id=_session_identity(environ),
+            claim_token=_required_string(body, "claim_token"),
+            session_capability=_required_string(body, "session_capability"),
+            acceptance=acceptance,
+            command_id=_required_string(body, "command_id"),
+        )
+
     if args.command == "role" and args.role_command == "register":
         body = _json_body(args, stdin)
         _validate_fields(body, required={"alias", "display_name", "handbook"})
@@ -709,6 +760,8 @@ def _service_exit_code(error: WorkforceError) -> int:
         "STALE_ATTEMPT",
         "INVALID_ATTEMPT_TOKEN",
         "INVALID_CLAIM_TOKEN",
+        "ORGANIZATION_CLAIM_SESSION_MISMATCH",
+        "SESSION_ALREADY_BOUND",
     }:
         return 3
     if error.code.endswith("_CONFLICT") or error.code.startswith("STALE_") or error.code in {
@@ -718,6 +771,11 @@ def _service_exit_code(error: WorkforceError) -> int:
         "HANDOFF_STALE",
         "INVALID_ROTATION_STATE",
         "INVALID_DELIVERY_STATE",
+        "ORGANIZATION_ONBOARDING_IN_PROGRESS",
+        "ORGANIZATION_BATCH_LOCKED",
+        "ORGANIZATION_SLOT_ALREADY_ACTIVE",
+        "ORGANIZATION_SLOT_NOT_AVAILABLE",
+        "ORGANIZATION_CLAIM_MISMATCH",
     }:
         return 5
     return 2 if error.code.startswith("INVALID_") or error.code == "INPUT_TOO_LARGE" else 1

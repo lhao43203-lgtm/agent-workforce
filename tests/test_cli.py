@@ -131,6 +131,50 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(status["data"]["organization_id"], bootstrapped["data"]["organization_id"])
         self.assertEqual(status["data"]["missing_roles"], 14)
 
+    def test_manual_onboarding_ticket_and_template_claim_bind_the_fresh_task(self):
+        self.initialize()
+        self.run_cli(
+            "organization",
+            "bootstrap",
+            "enterprise-web-saas-14",
+            "--version",
+            "1",
+            body={"command_id": "bootstrap-manual-cli"},
+            environment={"CODEX_THREAD_ID": "thread-controller"},
+        )
+        _, status, _ = self.run_cli("organization", "status")
+        slot = status["data"]["slots"][0]
+
+        ticket_code, ticket, _ = self.run_cli(
+            "organization",
+            "onboarding",
+            "ticket",
+            slot["slot_id"],
+            body={"command_id": "ticket-manual-cli"},
+            environment={"CODEX_THREAD_ID": "thread-product-manager"},
+        )
+        claim_code, claimed, _ = self.run_cli(
+            "role",
+            "claim-template",
+            slot["slot_id"],
+            body={
+                "command_id": "claim-manual-cli",
+                "claim_token": ticket["data"]["claim_token"],
+                "session_capability": ticket["data"]["session_capability"],
+                "acceptance": ticket["data"]["acceptance"],
+            },
+            environment={
+                "CODEX_THREAD_ID": "thread-product-manager",
+                "AGENT_WORKFORCE_SESSION_CAPABILITY": "",
+            },
+        )
+
+        self.assertEqual((ticket_code, claim_code), (0, 0))
+        self.assertEqual(ticket["code"], "ORGANIZATION_ONBOARDING_TICKET_ISSUED")
+        self.assertEqual(claimed["code"], "ROLE_TEMPLATE_CLAIMED")
+        self.assertEqual(claimed["data"]["role_id"], slot["role_id"])
+        self.assertEqual(claimed["data"]["session_capability"], ticket["data"]["session_capability"])
+
     def test_session_identity_uses_session_fallback_and_is_never_a_cli_argument(self):
         self.initialize()
         exit_code, envelope, _ = self.run_cli(

@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent_workforce.service import Workforce, WorkforceError
+
+
+class OrganizationManualClaimTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.project = Path(self.temp_dir.name)
+        self.workforce = Workforce(self.project)
+        self.workforce.initialize(mode="fallback")
+        self.workforce.organization_bootstrap(
+            template_id="enterprise-web-saas-14",
+            template_version=1,
+            command_id="bootstrap-claim-tests",
+            session_id="thread-controller",
+        )
+        self.slot = self.workforce.organization_status()["slots"][0]
+
+    def tearDown(self):
+        self.workforce.close()
+        self.temp_dir.cleanup()
+
+    def test_ticket_and_claim_activate_one_real_employee_with_exact_acceptance(self):
+        ticket = self.workforce.organization_onboarding_ticket(
+            slot_id=self.slot["slot_id"],
+            command_id="ticket-first-slot",
+            session_id="thread-first-employee",
+        )
+        replayed_ticket = self.workforce.organization_onboarding_ticket(
+            slot_id=self.slot["slot_id"],
+            command_id="ticket-first-slot",
+            session_id="thread-first-employee",
+        )
+
+        claimed = self.workforce.claim_template_role(
+            slot_id=self.slot["slot_id"],
+            session_id="thread-first-employee",
+            claim_token=ticket["claim_token"],
+            session_capability=ticket["session_capability"],
+            acceptance=ticket["acceptance"],
+            command_id="claim-first-slot",
+        )
+        replayed_claim = self.workforce.claim_template_role(
+            slot_id=self.slot["slot_id"],
+            session_id="thread-first-employee",
+            claim_token=ticket["claim_token"],
+            session_capability=ticket["session_capability"],
+            acceptance=ticket["acceptance"],
+            command_id="claim-first-slot",
+        )
+
+        self.assertEqual(ticket, replayed_ticket)
+        self.assertEqual(claimed, replayed_claim)
+        self.assertRegex(ticket["claim_token"], r"^claim_[0-9a-f]{32}$")
+        self.assertRegex(ticket["session_capability"], r"^session_[0-9a-f]{32}$")
+        self.assertEqual(set(ticket["acceptance"]), {
+            "organization_id",
+            "template_id",
+            "template_version",
+            "template_hash",
+            "slot_id",
+            "role_id",
+            "handbook_version",
+            "handbook_hash",
+            "agents_section_hash",
+        })
+        self.assertEqual(claimed["role_id"], self.slot["role_id"])
+        self.assertEqual(claimed["status"], "ACTIVE")
+        self.assertEqual(claimed["generation_no"], 1)
+        self.assertEqual(claimed["routing_epoch"], 1)
+        self.assertEqual(claimed["session_capability"], ticket["session_capability"])
+        connection = self.workforce.database.connection
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM employees").fetchone()[0], 1)
+        self.assertEqual(connection.execute(
+            "SELECT COUNT(*) FROM employees WHERE role_id = ? AND status = 'ACTIVE'",
+            (self.slot["role_id"],),
+        ).fetchone()[0], 1)
+        status = self.workforce.organization_status()
+        current = next(item for item in status["slots"] if item["slot_id"] == self.slot["slot_id"])
+        self.assertEqual(current["state"], "ACTIVE")
+        self.assertEqual(current["employee_id"], claimed["employee_id"])
+
+    def test_ticket_is_single_winner_and_later_batches_remain_locked(self):
+        ticket = self.workforce.organization_onboarding_ticket(
+            slot_id=self.slot["slot_id"],
+            command_id="ticket-winner",
+            session_id="thread-winner",
+        )
+        batch_two = next(
+            slot for slot in self.workforce.organization_status()["slots"] if slot["batch"] == 2
+        )
+
+        with self.assertRaises(WorkforceError) as competing:
+            self.workforce.organization_onboarding_ticket(
+                slot_id=self.slot["slot_id"],
+                command_id="ticket-loser",
+                session_id="thread-loser",
+            )
+        with self.assertRaises(WorkforceError) as locked:
+            self.workforce.organization_onboarding_ticket(
+                slot_id=batch_two["slot_id"],
+                command_id="ticket-batch-two-too-early",
+                session_id="thread-batch-two",
+            )
+        with self.assertRaises(WorkforceError) as changed_replay:
+            self.workforce.organization_onboarding_ticket(
+                slot_id=batch_two["slot_id"],
+                command_id="ticket-winner",
+                session_id="thread-winner",
+            )
+
+        self.assertEqual(competing.exception.code, "ORGANIZATION_ONBOARDING_IN_PROGRESS")
+        self.assertEqual(locked.exception.code, "ORGANIZATION_BATCH_LOCKED")
+        self.assertEqual(changed_replay.exception.code, "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(ticket["slot_id"], self.slot["slot_id"])
+
+    def test_claim_rejects_wrong_token_capability_acceptance_and_session(self):
+        ticket = self.workforce.organization_onboarding_ticket(
+            slot_id=self.slot["slot_id"],
+            command_id="ticket-fenced",
+            session_id="thread-fenced",
+        )
+
+        cases = [
+            ("thread-fenced", "claim_wrong", ticket["session_capability"], ticket["acceptance"], "INVALID_CLAIM_TOKEN"),
+            ("thread-fenced", ticket["claim_token"], "session_wrong", ticket["acceptance"], "INVALID_SESSION_CAPABILITY"),
+            ("thread-other", ticket["claim_token"], ticket["session_capability"], ticket["acceptance"], "ORGANIZATION_CLAIM_SESSION_MISMATCH"),
+            (
+                "thread-fenced",
+                ticket["claim_token"],
+                ticket["session_capability"],
+                {**ticket["acceptance"], "template_hash": "0" * 64},
+                "ORGANIZATION_CLAIM_MISMATCH",
+            ),
+        ]
+        for index, (session_id, token, capability, acceptance, expected_code) in enumerate(cases):
+            with self.subTest(expected_code=expected_code):
+                with self.assertRaises(WorkforceError) as raised:
+                    self.workforce.claim_template_role(
+                        slot_id=self.slot["slot_id"],
+                        session_id=session_id,
+                        claim_token=token,
+                        session_capability=capability,
+                        acceptance=acceptance,
+                        command_id=f"invalid-claim-{index}",
+                    )
+                self.assertEqual(raised.exception.code, expected_code)
+        self.assertEqual(
+            self.workforce.database.connection.execute(
+                "SELECT COUNT(*) FROM employees WHERE status = 'ACTIVE'"
+            ).fetchone()[0],
+            0,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
