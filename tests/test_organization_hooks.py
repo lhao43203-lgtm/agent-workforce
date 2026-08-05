@@ -379,6 +379,20 @@ class OrganizationOwnershipHookTests(unittest.TestCase):
             "git --paginate show HEAD",
             "git --config-env=core.pager=PAGER log -1",
             "git --exec-path=tools/git-core diff HEAD~1",
+            "git grep --open-files-in-pager=viewer-helper needle",
+            "git grep --open-files-in-pager needle",
+            "git grep -Oviewer-helper needle",
+            "git grep -O viewer-helper needle",
+            "git help status",
+            "git help --web status",
+            "git help --man status",
+            "git help --info status",
+            "git cat-file --filters HEAD:README.md",
+            "git ls-remote --upload-pack=custom-upload-pack .",
+            "git ls-remote --upload-pack custom-upload-pack .",
+            "git ls-remote -u custom-upload-pack .",
+            "git log --show-signature -1",
+            "git show --show-signature HEAD",
         ]
         for command in dangerous_commands:
             with self.subTest(command=command):

@@ -38,7 +38,6 @@ _GIT_READ_ONLY_COMMANDS = {
     "diff-tree",
     "for-each-ref",
     "grep",
-    "help",
     "log",
     "ls-files",
     "ls-remote",
@@ -1068,6 +1067,7 @@ def _git_read_effects(
         unsafe_reason = "Git configuration, pager, or helper overrides are not read-only"
 
     command_tokens = tokens[subcommand_index + 1 :]
+    subcommand = _unquote_shell_token(tokens[subcommand_index]).casefold()
     if "--" in [_unquote_shell_token(token) for token in command_tokens]:
         sentinel = next(
             index
@@ -1083,6 +1083,30 @@ def _git_read_effects(
         folded = raw_token.casefold()
         if folded in {"--ext-diff", "--textconv"}:
             unsafe_reason = "Git external diff or text conversion may execute a helper"
+            cursor += 1
+            continue
+        if subcommand == "grep" and (
+            folded == "--open-files-in-pager"
+            or folded.startswith("--open-files-in-pager=")
+            or raw_token == "-O"
+            or raw_token.startswith("-O")
+        ):
+            unsafe_reason = "Git grep pager options may execute an external viewer"
+            cursor += 1
+            continue
+        if subcommand == "cat-file" and folded == "--filters":
+            unsafe_reason = "Git object filters may execute an external helper"
+            cursor += 1
+            continue
+        if subcommand == "ls-remote" and (
+            folded in {"-u", "--upload-pack"}
+            or folded.startswith("--upload-pack=")
+        ):
+            unsafe_reason = "Git transport overrides may execute an external helper"
+            cursor += 1
+            continue
+        if folded == "--show-signature":
+            unsafe_reason = "Git signature display may execute an external verifier"
             cursor += 1
             continue
         if folded == "--output":
