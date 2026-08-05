@@ -2520,6 +2520,15 @@ class Workforce:
             )
             connection.execute(
                 """
+                INSERT INTO project_settings(key, value_json, updated_at)
+                VALUES ('organization_controller_session_id', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                               updated_at = excluded.updated_at
+                """,
+                (json_dumps(session_id), now),
+            )
+            connection.execute(
+                """
                 INSERT INTO organization_versions(
                     organization_id, organization_version, template_id, template_version,
                     template_hash, snapshot_json, status, created_at, activated_at
@@ -2879,19 +2888,341 @@ class Workforce:
                 details={"slot_id": row["slot_id"], "batch": row["batch_no"]},
             )
 
+    def organization_onboarding_bundle(self, slot_id: str) -> dict[str, Any]:
+        """Return non-secret state needed by the durable onboarding coordinator."""
+
+        connection = self._db().connection
+        row = self._organization_slot_for_claim(connection, slot_id)
+        handbook = connection.execute(
+            """
+            SELECT file_path FROM handbook_versions
+            WHERE role_id = ? AND version = ? AND content_hash = ?
+            """,
+            (row["role_id"], row["handbook_version"], row["handbook_hash"]),
+        ).fetchone()
+        candidate = None
+        if row["candidate_employee_id"] is not None:
+            candidate_row = connection.execute(
+                """
+                SELECT employee.employee_id, employee.status AS employee_status,
+                       session.session_id, session.status AS session_status
+                FROM employees AS employee
+                LEFT JOIN employee_sessions AS session ON session.employee_id = employee.employee_id
+                WHERE employee.employee_id = ?
+                ORDER BY session.created_at LIMIT 1
+                """,
+                (row["candidate_employee_id"],),
+            ).fetchone()
+            candidate = dict(candidate_row) if candidate_row is not None else None
+        return {
+            "organization_id": row["organization_id"],
+            "slot_id": row["slot_id"],
+            "alias": row["alias"],
+            "display_name": row["display_name"],
+            "batch": row["batch_no"],
+            "role_id": row["role_id"],
+            "slot_status": row["slot_status"],
+            "role_status": row["role_status"],
+            "job_status": row["job_status"],
+            "candidate": candidate,
+            "handbook_path": str(
+                self._managed_path(handbook["file_path"], label="handbook")
+            ) if handbook is not None else None,
+            "acceptance": self._organization_acceptance(row),
+        }
+
+    def create_organization_candidate(
+        self,
+        *,
+        slot_id: str,
+        session_id: str,
+        outbox_lease: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Prebind one fresh App Server root task to a vacant organization slot."""
+
+        if outbox_lease is None:
+            raise WorkforceError(
+                "UNAUTHORIZED_ORGANIZATION_ONBOARDING",
+                "Only the leased organization coordinator may create an automatic candidate",
+            )
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise WorkforceError("IDENTITY_REQUIRED", "A fresh root task identity is required")
+        database = self._db()
+        now = utc_now()
+        employee_id = new_id("emp")
+        claim_token = new_id("claim")
+        session_capability = new_id("session")
+        ticket_expires_at = utc_after(600)
+        with database.immediate() as connection:
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="ONBOARD_ROLE_SLOT",
+                expected_aggregate_id=slot_id,
+                expected_payload={"slot_id": slot_id},
+            )
+            if connection.execute(
+                "SELECT 1 FROM employee_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone() is not None:
+                raise WorkforceError("SESSION_ALREADY_BOUND", "The App Server task is already bound")
+            row = self._organization_slot_for_claim(connection, slot_id)
+            self._assert_organization_batch_unlocked(connection, row)
+            if not (
+                row["slot_status"] == "MISSING"
+                and row["role_status"] == "PAUSED"
+                and row["active_employee_id"] is None
+                and row["job_status"] == "PENDING"
+            ):
+                raise WorkforceError(
+                    "ORGANIZATION_SLOT_NOT_AVAILABLE",
+                    "The automatic onboarding slot is not vacant and pending",
+                    retryable=row["job_status"] == "PROVISIONING",
+                )
+            attempt_no = int(row["attempt_count"]) + 1
+            connection.execute(
+                """
+                INSERT INTO employees(
+                    employee_id, role_id, generation_no, attempt_no, kind, status,
+                    routing_epoch, compaction_count, created_at, updated_at
+                ) VALUES (?, ?, 1, ?, 'ROOT', 'PROVISIONING', ?, 0, ?, ?)
+                """,
+                (employee_id, row["role_id"], attempt_no, row["routing_epoch"], now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO employee_sessions(
+                    session_id, employee_id, endpoint_kind, status,
+                    claim_token_hash, session_capability_hash, created_at, updated_at
+                ) VALUES (?, ?, 'ROOT', 'STARTING', ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    employee_id,
+                    content_hash(claim_token),
+                    content_hash(session_capability),
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE organization_slots
+                SET status = 'PROVISIONING', row_version = row_version + 1, updated_at = ?
+                WHERE slot_id = ? AND status = 'MISSING' AND row_version = ?
+                """,
+                (now, slot_id, row["row_version"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "ORGANIZATION_ONBOARDING_IN_PROGRESS", "The slot was claimed concurrently"
+                )
+            connection.execute(
+                """
+                UPDATE organization_onboarding_jobs
+                SET status = 'PROVISIONING', claim_token_hash = ?,
+                    candidate_employee_id = ?, candidate_session_id = ?,
+                    attempt_count = ?, ticket_expires_at = ?, last_error_json = NULL,
+                    updated_at = ?
+                WHERE onboarding_job_id = ? AND status = 'PENDING'
+                """,
+                (
+                    content_hash(claim_token),
+                    employee_id,
+                    session_id,
+                    attempt_no,
+                    ticket_expires_at,
+                    now,
+                    row["onboarding_job_id"],
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_LEASE", "The onboarding job changed concurrently")
+            acceptance = self._organization_acceptance(row)
+        return {
+            "organization_id": row["organization_id"],
+            "slot_id": slot_id,
+            "role_id": row["role_id"],
+            "alias": row["alias"],
+            "batch": row["batch_no"],
+            "employee_id": employee_id,
+            "session_id": session_id,
+            "claim_token": claim_token,
+            "session_capability": session_capability,
+            "acceptance": acceptance,
+            "expires_at": ticket_expires_at,
+        }
+
+    def issue_organization_candidate_credentials(
+        self,
+        *,
+        slot_id: str,
+        session_id: str,
+        outbox_lease: dict[str, str] | None,
+    ) -> dict[str, str]:
+        """Rotate response-loss-safe credentials for the current automatic candidate."""
+
+        if outbox_lease is None:
+            raise WorkforceError(
+                "UNAUTHORIZED_CAPABILITY_ISSUANCE",
+                "Only the leased organization coordinator may reissue candidate credentials",
+            )
+        claim_token = new_id("claim")
+        session_capability = new_id("session")
+        expires_at = utc_after(600)
+        now = utc_now()
+        with self._db().immediate() as connection:
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="ONBOARD_ROLE_SLOT",
+                expected_aggregate_id=slot_id,
+                expected_payload={"slot_id": slot_id},
+            )
+            row = self._organization_slot_for_claim(connection, slot_id)
+            if not (
+                row["slot_status"] == "PROVISIONING"
+                and row["job_status"] == "PROVISIONING"
+                and row["candidate_session_id"] == session_id
+            ):
+                raise WorkforceError("STALE_EMPLOYEE", "The onboarding candidate is no longer current")
+            connection.execute(
+                """
+                UPDATE employee_sessions
+                SET claim_token_hash = ?, session_capability_hash = ?, updated_at = ?
+                WHERE session_id = ? AND employee_id = ? AND status = 'STARTING'
+                """,
+                (
+                    content_hash(claim_token),
+                    content_hash(session_capability),
+                    now,
+                    session_id,
+                    row["candidate_employee_id"],
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_EMPLOYEE", "The onboarding candidate is no longer current")
+            connection.execute(
+                """
+                UPDATE organization_onboarding_jobs
+                SET claim_token_hash = ?, ticket_expires_at = ?, updated_at = ?
+                WHERE onboarding_job_id = ? AND status = 'PROVISIONING'
+                """,
+                (content_hash(claim_token), expires_at, now, row["onboarding_job_id"]),
+            )
+        return {
+            "claim_token": claim_token,
+            "session_capability": session_capability,
+            "expires_at": expires_at,
+        }
+
+    def fail_organization_candidate(
+        self,
+        *,
+        slot_id: str,
+        employee_id: str,
+        reason: str,
+        outbox_lease: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        if outbox_lease is None:
+            raise WorkforceError(
+                "UNAUTHORIZED_ORGANIZATION_ONBOARDING",
+                "Only the leased organization coordinator may fail a candidate",
+            )
+        now = utc_now()
+        with self._db().immediate() as connection:
+            self._assert_outbox_lease(
+                connection,
+                outbox_lease,
+                expected_action_type="ONBOARD_ROLE_SLOT",
+                expected_aggregate_id=slot_id,
+                expected_payload={"slot_id": slot_id},
+            )
+            row = self._organization_slot_for_claim(connection, slot_id)
+            candidate = connection.execute(
+                """
+                SELECT employee.*, session.session_id, session.status AS session_status
+                FROM employees AS employee
+                JOIN employee_sessions AS session ON session.employee_id = employee.employee_id
+                WHERE employee.employee_id = ?
+                ORDER BY session.created_at LIMIT 1
+                """,
+                (employee_id,),
+            ).fetchone()
+            if candidate is None or candidate["role_id"] != row["role_id"]:
+                raise WorkforceError("INVALID_SUCCESSOR", "Employee is not this slot's candidate")
+            if row["candidate_employee_id"] != employee_id:
+                raise WorkforceError("STALE_EMPLOYEE", "The slot candidate changed concurrently")
+            if candidate["status"] == "PROVISIONING":
+                connection.execute(
+                    "UPDATE employees SET status = 'FAILED', updated_at = ? WHERE employee_id = ? AND status = 'PROVISIONING'",
+                    (now, employee_id),
+                )
+                connection.execute(
+                    "UPDATE employee_sessions SET status = 'FAILED', claim_token_hash = NULL, session_capability_hash = NULL, updated_at = ? WHERE employee_id = ? AND status = 'STARTING'",
+                    (now, employee_id),
+                )
+            connection.execute(
+                """
+                UPDATE organization_slots
+                SET status = 'MISSING', current_employee_id = NULL,
+                    row_version = row_version + 1, updated_at = ?
+                WHERE slot_id = ? AND status = 'PROVISIONING'
+                  AND current_employee_id IS NULL AND row_version = ?
+                """,
+                (now, slot_id, row["row_version"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError("STALE_EMPLOYEE", "The organization slot changed concurrently")
+            connection.execute(
+                """
+                UPDATE organization_onboarding_jobs
+                SET status = 'PENDING', claim_token_hash = NULL,
+                    candidate_employee_id = NULL, candidate_session_id = NULL,
+                    ticket_expires_at = NULL, last_error_json = ?, updated_at = ?
+                WHERE onboarding_job_id = ? AND status = 'PROVISIONING'
+                """,
+                (json_dumps({"reason": reason[:2000]}), now, row["onboarding_job_id"]),
+            )
+            self._enqueue_candidate_archive(
+                connection,
+                rotation_id=f"organization:{slot_id}",
+                employee_id=employee_id,
+                thread_id=candidate["session_id"],
+                reason=reason[:2000],
+                now=now,
+            )
+            return {
+                "slot_id": slot_id,
+                "employee_id": employee_id,
+                "session_id": candidate["session_id"],
+                "status": "FAILED",
+            }
+
     def organization_onboarding_ticket(
         self,
         *,
         slot_id: str,
         command_id: str,
-        session_id: str,
+        issuer_session_id: str,
+        target_session_id: str,
     ) -> dict[str, Any]:
         database = self._db()
         command_id = self._normalize_command_id(command_id)
-        if not isinstance(session_id, str) or not session_id.strip():
-            raise WorkforceError("IDENTITY_REQUIRED", "A fresh root task identity is required")
+        if not isinstance(issuer_session_id, str) or not issuer_session_id.strip():
+            raise WorkforceError("IDENTITY_REQUIRED", "The organization controller identity is required")
+        if not isinstance(target_session_id, str) or not target_session_id.strip():
+            raise WorkforceError("IDENTITY_REQUIRED", "A fresh target root task identity is required")
+        if issuer_session_id == target_session_id:
+            raise WorkforceError(
+                "ORGANIZATION_CONTROLLER_REQUIRED",
+                "The controller must issue the ticket to a separate fresh root task",
+            )
         now = utc_now()
-        payload = {"slot_id": slot_id, "session_id": session_id}
+        payload = {
+            "slot_id": slot_id,
+            "issuer_session_id": issuer_session_id,
+            "target_session_id": target_session_id,
+        }
         payload_digest = content_hash(payload)
         with database.immediate() as connection:
             pointer = connection.execute(
@@ -2899,6 +3230,15 @@ class Workforce:
             ).fetchone()
             if pointer is None:
                 raise WorkforceError("ORGANIZATION_NOT_CONFIGURED", "No organization template is configured")
+            controller = connection.execute(
+                "SELECT value_json FROM project_settings WHERE key = 'organization_controller_session_id'"
+            ).fetchone()
+            controller_session_id = json.loads(controller["value_json"]) if controller else None
+            if controller_session_id != issuer_session_id:
+                raise WorkforceError(
+                    "ORGANIZATION_CONTROLLER_REQUIRED",
+                    "Only the root task that bootstrapped this organization may issue manual tickets",
+                )
             replay = self._replay_organization_command(
                 connection,
                 scope_id=pointer["organization_id"],
@@ -2907,9 +3247,57 @@ class Workforce:
                 payload_hash=payload_digest,
             )
             if replay is not None:
-                return replay
+                row = self._organization_slot_for_claim(connection, slot_id)
+                if not (
+                    row["slot_status"] == "PROVISIONING"
+                    and row["job_status"] == "PROVISIONING"
+                    and row["candidate_session_id"] == target_session_id
+                    and row["candidate_employee_id"] == replay.get("employee_id")
+                ):
+                    raise WorkforceError(
+                        "ONE_TIME_TICKET_ALREADY_USED",
+                        "The one-time onboarding ticket is no longer reissuable",
+                    )
+                claim_token = new_id("claim")
+                session_capability = new_id("session")
+                ticket_expires_at = utc_after(1800)
+                connection.execute(
+                    """
+                    UPDATE employee_sessions
+                    SET claim_token_hash = ?, session_capability_hash = ?, updated_at = ?
+                    WHERE session_id = ? AND employee_id = ? AND status = 'STARTING'
+                    """,
+                    (
+                        content_hash(claim_token),
+                        content_hash(session_capability),
+                        now,
+                        target_session_id,
+                        row["candidate_employee_id"],
+                    ),
+                )
+                if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise WorkforceError("STALE_EMPLOYEE", "The ticket candidate is no longer current")
+                connection.execute(
+                    """
+                    UPDATE organization_onboarding_jobs
+                    SET claim_token_hash = ?, ticket_expires_at = ?, updated_at = ?
+                    WHERE onboarding_job_id = ? AND status = 'PROVISIONING'
+                    """,
+                    (
+                        content_hash(claim_token),
+                        ticket_expires_at,
+                        now,
+                        row["onboarding_job_id"],
+                    ),
+                )
+                return {
+                    **replay,
+                    "claim_token": claim_token,
+                    "session_capability": session_capability,
+                    "expires_at": ticket_expires_at,
+                }
             if connection.execute(
-                "SELECT 1 FROM employee_sessions WHERE session_id = ?", (session_id,)
+                "SELECT 1 FROM employee_sessions WHERE session_id = ?", (target_session_id,)
             ).fetchone() is not None:
                 raise WorkforceError(
                     "SESSION_ALREADY_BOUND", "A manual onboarding ticket requires an unbound root task"
@@ -2977,7 +3365,7 @@ class Workforce:
                 ) VALUES (?, ?, 'ROOT', 'STARTING', ?, ?, ?, ?)
                 """,
                 (
-                    session_id,
+                    target_session_id,
                     employee_id,
                     content_hash(claim_token),
                     content_hash(session_capability),
@@ -3009,7 +3397,7 @@ class Workforce:
                 (
                     content_hash(claim_token),
                     employee_id,
-                    session_id,
+                    target_session_id,
                     attempt_no,
                     ticket_expires_at,
                     now,
@@ -3017,13 +3405,11 @@ class Workforce:
                 ),
             )
             acceptance = self._organization_acceptance(row)
-            result = {
+            persisted_result = {
                 "organization_id": row["organization_id"],
                 "slot_id": slot_id,
                 "role_id": row["role_id"],
                 "employee_id": employee_id,
-                "claim_token": claim_token,
-                "session_capability": session_capability,
                 "acceptance": acceptance,
                 "expires_at": ticket_expires_at,
             }
@@ -3033,7 +3419,7 @@ class Workforce:
                 command_id=command_id,
                 command_type="ORG_ONBOARDING_TICKET",
                 payload_hash=payload_digest,
-                result=result,
+                result=persisted_result,
                 created_at=now,
             )
             connection.execute(
@@ -3059,7 +3445,11 @@ class Workforce:
                 ),
             )
         self.render_views()
-        return result
+        return {
+            **persisted_result,
+            "claim_token": claim_token,
+            "session_capability": session_capability,
+        }
 
     def _unlock_next_organization_batch(
         self, connection: sqlite3.Connection, *, organization_id: str, now: str
@@ -3305,7 +3695,6 @@ class Workforce:
                 "generation_no": session["generation_no"],
                 "routing_epoch": session["routing_epoch"],
                 "status": "ACTIVE",
-                "session_capability": session_capability,
                 "acceptance": expected_acceptance,
             }
             self._store_organization_command(

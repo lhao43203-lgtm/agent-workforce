@@ -29,32 +29,36 @@ class OrganizationManualClaimTests(unittest.TestCase):
         ticket = self.workforce.organization_onboarding_ticket(
             slot_id=self.slot["slot_id"],
             command_id="ticket-first-slot",
-            session_id="thread-first-employee",
+            issuer_session_id="thread-controller",
+            target_session_id="thread-first-employee",
         )
         replayed_ticket = self.workforce.organization_onboarding_ticket(
             slot_id=self.slot["slot_id"],
             command_id="ticket-first-slot",
-            session_id="thread-first-employee",
+            issuer_session_id="thread-controller",
+            target_session_id="thread-first-employee",
         )
 
         claimed = self.workforce.claim_template_role(
             slot_id=self.slot["slot_id"],
             session_id="thread-first-employee",
-            claim_token=ticket["claim_token"],
-            session_capability=ticket["session_capability"],
-            acceptance=ticket["acceptance"],
+            claim_token=replayed_ticket["claim_token"],
+            session_capability=replayed_ticket["session_capability"],
+            acceptance=replayed_ticket["acceptance"],
             command_id="claim-first-slot",
         )
         replayed_claim = self.workforce.claim_template_role(
             slot_id=self.slot["slot_id"],
             session_id="thread-first-employee",
-            claim_token=ticket["claim_token"],
-            session_capability=ticket["session_capability"],
-            acceptance=ticket["acceptance"],
+            claim_token=replayed_ticket["claim_token"],
+            session_capability=replayed_ticket["session_capability"],
+            acceptance=replayed_ticket["acceptance"],
             command_id="claim-first-slot",
         )
 
-        self.assertEqual(ticket, replayed_ticket)
+        self.assertEqual(ticket["employee_id"], replayed_ticket["employee_id"])
+        self.assertNotEqual(ticket["claim_token"], replayed_ticket["claim_token"])
+        self.assertNotEqual(ticket["session_capability"], replayed_ticket["session_capability"])
         self.assertEqual(claimed, replayed_claim)
         self.assertRegex(ticket["claim_token"], r"^claim_[0-9a-f]{32}$")
         self.assertRegex(ticket["session_capability"], r"^session_[0-9a-f]{32}$")
@@ -73,7 +77,7 @@ class OrganizationManualClaimTests(unittest.TestCase):
         self.assertEqual(claimed["status"], "ACTIVE")
         self.assertEqual(claimed["generation_no"], 1)
         self.assertEqual(claimed["routing_epoch"], 1)
-        self.assertEqual(claimed["session_capability"], ticket["session_capability"])
+        self.assertNotIn("session_capability", claimed)
         connection = self.workforce.database.connection
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM employees").fetchone()[0], 1)
         self.assertEqual(connection.execute(
@@ -89,7 +93,8 @@ class OrganizationManualClaimTests(unittest.TestCase):
         ticket = self.workforce.organization_onboarding_ticket(
             slot_id=self.slot["slot_id"],
             command_id="ticket-winner",
-            session_id="thread-winner",
+            issuer_session_id="thread-controller",
+            target_session_id="thread-winner",
         )
         batch_two = next(
             slot for slot in self.workforce.organization_status()["slots"] if slot["batch"] == 2
@@ -99,19 +104,22 @@ class OrganizationManualClaimTests(unittest.TestCase):
             self.workforce.organization_onboarding_ticket(
                 slot_id=self.slot["slot_id"],
                 command_id="ticket-loser",
-                session_id="thread-loser",
+                issuer_session_id="thread-controller",
+                target_session_id="thread-loser",
             )
         with self.assertRaises(WorkforceError) as locked:
             self.workforce.organization_onboarding_ticket(
                 slot_id=batch_two["slot_id"],
                 command_id="ticket-batch-two-too-early",
-                session_id="thread-batch-two",
+                issuer_session_id="thread-controller",
+                target_session_id="thread-batch-two",
             )
         with self.assertRaises(WorkforceError) as changed_replay:
             self.workforce.organization_onboarding_ticket(
                 slot_id=batch_two["slot_id"],
                 command_id="ticket-winner",
-                session_id="thread-winner",
+                issuer_session_id="thread-controller",
+                target_session_id="thread-winner",
             )
 
         self.assertEqual(competing.exception.code, "ORGANIZATION_ONBOARDING_IN_PROGRESS")
@@ -123,7 +131,8 @@ class OrganizationManualClaimTests(unittest.TestCase):
         ticket = self.workforce.organization_onboarding_ticket(
             slot_id=self.slot["slot_id"],
             command_id="ticket-fenced",
-            session_id="thread-fenced",
+            issuer_session_id="thread-controller",
+            target_session_id="thread-fenced",
         )
 
         cases = [
@@ -156,6 +165,32 @@ class OrganizationManualClaimTests(unittest.TestCase):
             ).fetchone()[0],
             0,
         )
+
+    def test_ticket_rejects_non_controller_and_never_persists_plaintext_secrets(self):
+        with self.assertRaises(WorkforceError) as unauthorized:
+            self.workforce.organization_onboarding_ticket(
+                slot_id=self.slot["slot_id"],
+                command_id="attacker-ticket",
+                issuer_session_id="attacker-thread",
+                target_session_id="attacker-target",
+            )
+        self.assertEqual(unauthorized.exception.code, "ORGANIZATION_CONTROLLER_REQUIRED")
+
+        ticket = self.workforce.organization_onboarding_ticket(
+            slot_id=self.slot["slot_id"],
+            command_id="safe-ticket",
+            issuer_session_id="thread-controller",
+            target_session_id="safe-target",
+        )
+        database_text = "\n".join(
+            str(value)
+            for row in self.workforce.database.connection.execute(
+                "SELECT result_json FROM organization_command_results"
+            )
+            for value in row
+        )
+        self.assertNotIn(ticket["claim_token"], database_text)
+        self.assertNotIn(ticket["session_capability"], database_text)
 
 
 if __name__ == "__main__":

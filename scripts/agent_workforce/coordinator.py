@@ -327,6 +327,9 @@ class Coordinator:
         if action_type == "SPAWN_SUCCESSOR":
             self._spawn_successor(payload, outbox_lease)
             return True
+        if action_type == "ONBOARD_ROLE_SLOT":
+            self._onboard_role_slot(payload, outbox_lease)
+            return False
         if action_type == "WAKE_MESSAGE":
             return self._wake_message(payload)
         if action_type == "ARCHIVE_EMPLOYEE":
@@ -342,6 +345,107 @@ class Coordinator:
             "UNKNOWN_OUTBOX_ACTION",
             f"Unsupported outbox action: {action_type}",
             retryable=False,
+        )
+
+    def _onboard_role_slot(
+        self, payload: dict[str, Any], outbox_lease: dict[str, str]
+    ) -> None:
+        """Create and prebind one fresh root task, then require an exact slot claim."""
+
+        slot_id = payload["slot_id"]
+        bundle = self.workforce.organization_onboarding_bundle(slot_id)
+        if bundle["slot_status"] == "ACTIVE" and bundle["role_status"] == "ACTIVE":
+            return
+
+        platform = self._platform()
+        candidate = bundle.get("candidate")
+        created = candidate is None
+        if candidate is None:
+            thread_id = platform.create_thread(
+                cwd=str(self.project_root),
+                title=(
+                    f"Workforce {bundle['alias']} generation 1 "
+                    f"[{bundle['role_id']}]"
+                ),
+            )
+            try:
+                enrollment = self.workforce.create_organization_candidate(
+                    slot_id=slot_id,
+                    session_id=thread_id,
+                    outbox_lease=outbox_lease,
+                )
+            except Exception:
+                try:
+                    platform.archive_thread(thread_id=thread_id)
+                except Exception:
+                    pass
+                raise
+        else:
+            if not (
+                candidate["employee_status"] == "PROVISIONING"
+                and candidate["session_status"] == "STARTING"
+            ):
+                raise WorkforceError(
+                    "ORGANIZATION_SLOT_NOT_AVAILABLE",
+                    "The persisted organization candidate is not resumable",
+                    retryable=True,
+                )
+            thread_id = candidate["session_id"]
+            credentials = self.workforce.issue_organization_candidate_credentials(
+                slot_id=slot_id,
+                session_id=thread_id,
+                outbox_lease=outbox_lease,
+            )
+            enrollment = {
+                **bundle,
+                "employee_id": candidate["employee_id"],
+                "session_id": thread_id,
+                **credentials,
+            }
+
+        current = self.workforce.organization_onboarding_bundle(slot_id)
+        onboarding = {
+            "organization_id": enrollment["organization_id"],
+            "slot_id": slot_id,
+            "batch": enrollment["batch"],
+            "role_id": enrollment["role_id"],
+            "alias": enrollment["alias"],
+            "employee_id": enrollment["employee_id"],
+            "claim_token": enrollment["claim_token"],
+            "session_capability": enrollment["session_capability"],
+            "acceptance": enrollment["acceptance"],
+            "handbook_path": current["handbook_path"],
+        }
+        prompt = (
+            "Use $agent-workforce:manage-agent-workforce to join this permanent enterprise role. "
+            "This is a newly created independent root task; never request, fork, or inherit another "
+            "task's context. Read the Skill, the immutable template snapshot, AGENTS.md, and only the "
+            "named role handbook. Verify every exact field below, then run `role claim-template` with "
+            "one stdin JSON object containing command_id, claim_token, session_capability, and acceptance. "
+            "The CLI infers this current task identity. Do not save either secret to a file, environment "
+            "variable, message, task, log, or response. End this turn immediately after a successful claim; "
+            "role work begins in a later turn.\n"
+            + json.dumps(onboarding, ensure_ascii=False, sort_keys=True)
+        )
+        if created:
+            platform.start_turn(thread_id=thread_id, prompt=prompt, skill_path=self.skill_path)
+        else:
+            platform.wake_thread(thread_id=thread_id, prompt=prompt, skill_path=self.skill_path)
+
+        after = self.workforce.organization_onboarding_bundle(slot_id)
+        if after["slot_status"] == "ACTIVE" and after["role_status"] == "ACTIVE":
+            return
+        self.workforce.fail_organization_candidate(
+            slot_id=slot_id,
+            employee_id=enrollment["employee_id"],
+            reason="organization onboarding turn completed without a valid template claim",
+            outbox_lease=outbox_lease,
+        )
+        raise WorkforceError(
+            "ORGANIZATION_CANDIDATE_DID_NOT_CLAIM",
+            "The organization onboarding turn completed without claiming its exact slot",
+            retryable=True,
+            details={"slot_id": slot_id, "thread_id": thread_id},
         )
 
     def _wake_message(self, payload: dict[str, Any]) -> bool:

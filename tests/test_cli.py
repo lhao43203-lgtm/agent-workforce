@@ -150,8 +150,11 @@ class WorkforceCliTests(unittest.TestCase):
             "onboarding",
             "ticket",
             slot["slot_id"],
-            body={"command_id": "ticket-manual-cli"},
-            environment={"CODEX_THREAD_ID": "thread-product-manager"},
+            body={
+                "command_id": "ticket-manual-cli",
+                "target_session_id": "thread-product-manager",
+            },
+            environment={"CODEX_THREAD_ID": "thread-controller"},
         )
         claim_code, claimed, _ = self.run_cli(
             "role",
@@ -173,7 +176,7 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(ticket["code"], "ORGANIZATION_ONBOARDING_TICKET_ISSUED")
         self.assertEqual(claimed["code"], "ROLE_TEMPLATE_CLAIMED")
         self.assertEqual(claimed["data"]["role_id"], slot["role_id"])
-        self.assertEqual(claimed["data"]["session_capability"], ticket["data"]["session_capability"])
+        self.assertNotIn("session_capability", claimed["data"])
 
     def test_session_identity_uses_session_fallback_and_is_never_a_cli_argument(self):
         self.initialize()

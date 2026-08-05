@@ -200,7 +200,8 @@ def _ticket_and_claim_same_organization_slot(
             ticket = workforce.organization_onboarding_ticket(
                 slot_id=slot_id,
                 command_id=f"ticket-{session_id}",
-                session_id=session_id,
+                issuer_session_id="thread-controller",
+                target_session_id=session_id,
             )
             claimed = workforce.claim_template_role(
                 slot_id=slot_id,

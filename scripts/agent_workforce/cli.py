@@ -427,13 +427,14 @@ def _dispatch(
                 "Onboarding ticket commands must read their body from ephemeral stdin",
             )
         body = _json_body(args, stdin)
-        _validate_fields(body, required={"command_id"})
+        _validate_fields(body, required={"command_id", "target_session_id"})
         return (
             "ORGANIZATION_ONBOARDING_TICKET_ISSUED",
             workforce.organization_onboarding_ticket(
                 slot_id=args.slot_id,
                 command_id=_required_string(body, "command_id"),
-                session_id=_session_identity(environ),
+                issuer_session_id=_session_identity(environ),
+                target_session_id=_required_string(body, "target_session_id"),
             ),
         )
 
