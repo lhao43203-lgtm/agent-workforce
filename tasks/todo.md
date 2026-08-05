@@ -8,4 +8,4 @@
 - [x] Implement and test three-batch App Server onboarding and durable recovery.
 - [x] Implement and test ownership finalization, Hook path/Git gates, and audit fallback.
 - [x] Update Skill, protocol, architecture, metadata, and portable instructions.
-- [ ] Run full regression, concurrency, 1000-rotation, validation, publisher, install, and ZIP checks.
+- [x] Run full regression, concurrency, 1000-rotation, validation, publisher, install, and ZIP checks.
