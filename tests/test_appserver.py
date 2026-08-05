@@ -392,6 +392,45 @@ class CodexPlatformAdapterTests(unittest.TestCase):
         self.assertEqual(platform.warnings[0]["thread_id"], "thread-new")
         self.assertEqual(platform.warnings[0]["code"], "THREAD_NAME_FAILED")
 
+    def test_thread_start_timeout_recovers_id_from_started_notification(self):
+        class LostResponseClient(_PlatformClientStub):
+            def __init__(self):
+                super().__init__()
+                self.start_count = 0
+
+            def thread_start(self, **params):
+                self.requests.append(("thread/start", params))
+                self.start_count += 1
+                if self.start_count == 1:
+                    return {"thread": {"id": "thread-known"}}
+                raise AppServerTimeout("thread/start", 0.01)
+
+            def wait_for_notification(self, method, *, predicate, timeout):
+                self.requests.append(("wait-for-notification", {"method": method, "timeout": timeout}))
+                for thread_id in ("thread-known", "thread-recovered"):
+                    notification = type(
+                        "Notification",
+                        (),
+                        {"params": {"thread": {"id": thread_id}}},
+                    )()
+                    if predicate(notification):
+                        return notification
+                raise AssertionError("no notification matched")
+
+        client = LostResponseClient()
+        platform = CodexAppServerPlatform(client)
+
+        self.assertEqual(platform.create_thread(cwd=".", title="Known successor"), "thread-known")
+        thread_id = platform.create_thread(cwd=".", title="Recovered successor")
+
+        self.assertEqual(thread_id, "thread-recovered")
+        self.assertEqual(client.requests[3][0], "wait-for-notification")
+        self.assertEqual(client.requests[3][1]["method"], "thread/started")
+        self.assertEqual(
+            client.requests[4],
+            ("thread/name/set", {"threadId": "thread-recovered", "name": "Recovered successor"}),
+        )
+
     def test_platform_unwraps_read_response_and_resumes_before_wake(self):
         client = _PlatformClientStub()
         platform = CodexAppServerPlatform(client)

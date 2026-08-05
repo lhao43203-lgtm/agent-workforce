@@ -22,6 +22,7 @@ DEFAULT_REQUEST_TIMEOUT = 30.0
 DEFAULT_TURN_COMPLETION_TIMEOUT = 3_600.0
 DEFAULT_MAX_LINE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_NOTIFICATIONS = 1_000
+DEFAULT_THREAD_STARTED_RECOVERY_TIMEOUT = 5.0
 _CODEX_ENV_KEYS = ("AGENT_WORKFORCE_CODEX_CLI", "CODEX_CLI_PATH")
 _TURN_COMPLETION_TIMEOUT_ENV = "AGENT_WORKFORCE_TURN_COMPLETION_TIMEOUT_SECONDS"
 
@@ -678,6 +679,7 @@ class CodexAppServerPlatform:
         self.client = client
         self.turn_completion_timeout = turn_completion_timeout
         self.warnings: list[dict[str, Any]] = []
+        self._started_thread_ids: set[str] = set()
 
     @classmethod
     def from_environment(
@@ -710,11 +712,52 @@ class CodexAppServerPlatform:
         return value
 
     def create_thread(self, *, cwd: str, title: str) -> str:
-        response = self._mapping(self.client.thread_start(cwd=cwd), "thread/start")
-        thread = self._mapping(response.get("thread"), "thread/start thread")
+        recovered = False
+        try:
+            response = self._mapping(self.client.thread_start(cwd=cwd), "thread/start")
+            thread = self._mapping(response.get("thread"), "thread/start thread")
+        except AppServerTimeout as start_error:
+            def is_untracked_started_thread(notification: AppServerNotification) -> bool:
+                params = notification.params
+                if not isinstance(params, Mapping):
+                    return False
+                candidate = params.get("thread")
+                if not isinstance(candidate, Mapping):
+                    return False
+                candidate_id = candidate.get("id")
+                return (
+                    isinstance(candidate_id, str)
+                    and bool(candidate_id)
+                    and candidate_id not in self._started_thread_ids
+                )
+
+            timeout = min(
+                DEFAULT_THREAD_STARTED_RECOVERY_TIMEOUT,
+                max(0.1, float(getattr(self.client, "request_timeout", 1.0))),
+            )
+            try:
+                notification = self.client.wait_for_notification(
+                    "thread/started",
+                    predicate=is_untracked_started_thread,
+                    timeout=timeout,
+                )
+            except AppServerError:
+                raise start_error
+            params = self._mapping(notification.params, "thread/started")
+            thread = self._mapping(params.get("thread"), "thread/started thread")
+            recovered = True
         thread_id = thread.get("id")
         if not isinstance(thread_id, str) or not thread_id:
             raise AppServerError("APP_SERVER_PROTOCOL_ERROR", "thread/start returned no thread id.")
+        self._started_thread_ids.add(thread_id)
+        if recovered:
+            self.warnings.append(
+                {
+                    "code": "THREAD_START_RESPONSE_RECOVERED",
+                    "message": "Recovered a created thread from thread/started after the response timed out.",
+                    "thread_id": thread_id,
+                }
+            )
         try:
             self.client.request("thread/name/set", {"threadId": thread_id, "name": title})
         except Exception as exc:
