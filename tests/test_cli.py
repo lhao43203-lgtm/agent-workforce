@@ -97,6 +97,40 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(envelope["data"]["role_id"], role["role_id"])
         self.assertIsInstance(envelope["nextActions"], list)
 
+    def test_enterprise_template_bootstrap_and_status_use_public_cli_contract(self):
+        self.initialize()
+
+        list_code, listed, _ = self.run_cli("organization", "template", "list")
+        show_code, shown, _ = self.run_cli(
+            "organization",
+            "template",
+            "show",
+            "enterprise-web-saas-14",
+            "--version",
+            "1",
+        )
+        bootstrap_code, bootstrapped, _ = self.run_cli(
+            "organization",
+            "bootstrap",
+            "enterprise-web-saas-14",
+            "--version",
+            "1",
+            body={"command_id": "bootstrap-enterprise-cli-v1"},
+            environment={"CODEX_THREAD_ID": "thread-organization-controller"},
+        )
+        status_code, status, _ = self.run_cli("organization", "status")
+
+        self.assertEqual((list_code, show_code, bootstrap_code, status_code), (0, 0, 0, 0))
+        self.assertEqual(listed["code"], "ORGANIZATION_TEMPLATES_LISTED")
+        self.assertEqual(listed["data"][0]["template_id"], "enterprise-web-saas-14")
+        self.assertEqual(shown["code"], "ORGANIZATION_TEMPLATE_SHOWN")
+        self.assertEqual(
+            shown["data"]["template_hash"], bootstrapped["data"]["template_hash"]
+        )
+        self.assertEqual(status["code"], "ORGANIZATION_STATUS")
+        self.assertEqual(status["data"]["organization_id"], bootstrapped["data"]["organization_id"])
+        self.assertEqual(status["data"]["missing_roles"], 14)
+
     def test_session_identity_uses_session_fallback_and_is_never_a_cli_argument(self):
         self.initialize()
         exit_code, envelope, _ = self.run_cli(

@@ -62,6 +62,72 @@ def build_parser() -> argparse.ArgumentParser:
     _add_input_argument(role_register)
     role_status = role_commands.add_parser("status", help="Show role status")
     role_status.add_argument("role", help="Role ID or alias")
+    role_claim_template = role_commands.add_parser(
+        "claim-template", help="Claim an approved vacant organization slot"
+    )
+    role_claim_template.add_argument("slot_id", help="Canonical organization slot ID")
+    _add_input_argument(role_claim_template)
+    role_handbook = role_commands.add_parser("handbook", help="Manage the current role handbook")
+    role_handbook_commands = role_handbook.add_subparsers(
+        dest="role_handbook_command", required=True
+    )
+    role_handbook_sync = role_handbook_commands.add_parser(
+        "sync-template", help="Confirm the pending organization template handbook"
+    )
+    _add_input_argument(role_handbook_sync)
+
+    organization_parser = commands.add_parser(
+        "organization", help="Manage a reusable organization template"
+    )
+    organization_commands = organization_parser.add_subparsers(
+        dest="organization_command", required=True
+    )
+    organization_template = organization_commands.add_parser(
+        "template", help="Inspect bundled organization templates"
+    )
+    organization_template_commands = organization_template.add_subparsers(
+        dest="organization_template_command", required=True
+    )
+    organization_template_commands.add_parser("list", help="List bundled templates")
+    organization_template_show = organization_template_commands.add_parser(
+        "show", help="Show one bundled template"
+    )
+    organization_template_show.add_argument("template_id")
+    organization_template_show.add_argument("--version", type=int, required=True)
+    organization_bootstrap = organization_commands.add_parser(
+        "bootstrap", help="Adopt a bundled organization template"
+    )
+    organization_bootstrap.add_argument("template_id")
+    organization_bootstrap.add_argument("--version", type=int, required=True)
+    _add_input_argument(organization_bootstrap)
+    organization_commands.add_parser("status", help="Show organization slots and health")
+    organization_ownership = organization_commands.add_parser(
+        "ownership", help="Manage directory ownership"
+    )
+    organization_ownership_commands = organization_ownership.add_subparsers(
+        dest="organization_ownership_command", required=True
+    )
+    organization_ownership_finalize = organization_ownership_commands.add_parser(
+        "finalize", help="Finalize ADR-approved Monorepo ownership"
+    )
+    _add_input_argument(organization_ownership_finalize)
+    organization_onboarding = organization_commands.add_parser(
+        "onboarding", help="Manage degraded onboarding"
+    )
+    organization_onboarding_commands = organization_onboarding.add_subparsers(
+        dest="organization_onboarding_command", required=True
+    )
+    organization_ticket = organization_onboarding_commands.add_parser(
+        "ticket", help="Issue a one-time manual slot claim ticket"
+    )
+    organization_ticket.add_argument("slot_id")
+    _add_input_argument(organization_ticket)
+    organization_upgrade = organization_commands.add_parser(
+        "upgrade", help="Stage an approved organization template upgrade"
+    )
+    organization_upgrade.add_argument("template_id")
+    organization_upgrade.add_argument("--version", type=int, required=True)
+    _add_input_argument(organization_upgrade)
 
     task_parser = commands.add_parser("task", help="Manage tasks")
     task_commands = task_parser.add_subparsers(dest="task_command", required=True)
@@ -281,6 +347,16 @@ def _session_capability(environ: Mapping[str, str]) -> str:
 
 
 def _requires_session_capability(args: argparse.Namespace) -> bool:
+    if args.command == "organization":
+        return (
+            args.organization_command == "upgrade"
+            or (
+                args.organization_command == "ownership"
+                and args.organization_ownership_command == "finalize"
+            )
+        )
+    if args.command == "role" and args.role_command == "handbook":
+        return True
     if args.command in {"task", "message"}:
         return not (args.command == "task" and args.task_command == "list")
     if args.command == "handoff":
@@ -305,6 +381,35 @@ def _dispatch(
         if not isinstance(mode, str):
             raise CliError("INVALID_JSON_BODY", "mode must be a string", details={"field": "mode"})
         return "INITIALIZED", workforce.initialize(mode=mode)
+
+    if (
+        args.command == "organization"
+        and args.organization_command == "template"
+        and args.organization_template_command == "list"
+    ):
+        return "ORGANIZATION_TEMPLATES_LISTED", workforce.organization_template_list()
+
+    if (
+        args.command == "organization"
+        and args.organization_command == "template"
+        and args.organization_template_command == "show"
+    ):
+        return "ORGANIZATION_TEMPLATE_SHOWN", workforce.organization_template_show(
+            args.template_id, args.version
+        )
+
+    if args.command == "organization" and args.organization_command == "bootstrap":
+        body = _json_body(args, stdin)
+        _validate_fields(body, required={"command_id"})
+        return "ORGANIZATION_BOOTSTRAPPED", workforce.organization_bootstrap(
+            template_id=args.template_id,
+            template_version=args.version,
+            command_id=_required_string(body, "command_id"),
+            session_id=_session_identity(environ),
+        )
+
+    if args.command == "organization" and args.organization_command == "status":
+        return "ORGANIZATION_STATUS", workforce.organization_status()
 
     if _requires_session_capability(args):
         workforce.authenticate_session(
