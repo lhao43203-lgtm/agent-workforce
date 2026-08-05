@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from .service import Workforce, WorkforceError
+from .service import Workforce, WorkforceError, new_id, utc_now
 
 
 WorkerLauncher = Callable[[Path], bool]
@@ -19,11 +20,59 @@ _CANONICAL_TASK_ID = re.compile(r"^task_[0-9a-f]{32}$")
 _CANONICAL_TASK_REF = re.compile(r"(?<![0-9a-f])task_[0-9a-f]{32}(?![0-9a-f])")
 _CANONICAL_ROTATION_ID = re.compile(r"^rot_[0-9a-f]{32}$")
 _CANONICAL_ROLE_ID = re.compile(r"^role_[0-9a-f]{32}$")
+_CANONICAL_SLOT_ID = re.compile(r"^slot_[0-9a-f]{32}$")
 _JS_CMD_LITERAL = re.compile(
     r"(?:[\"']?cmd[\"']?)\s*:\s*(?P<quote>[\"'])(?P<body>(?:\\.|(?!\1).)*)\1",
     re.DOTALL,
 )
 _BUNDLED_WORKFORCE_SCRIPT = Path(__file__).resolve().parents[1] / "workforce.py"
+_APPLY_PATCH_PATH = re.compile(
+    r"^\*\*\* (?:Add|Update|Delete) File:\s*(?P<path>.+?)\s*$", re.MULTILINE
+)
+_APPLY_PATCH_MOVE_PATH = re.compile(r"^\*\*\* Move to:\s*(?P<path>.+?)\s*$", re.MULTILINE)
+_GIT_READ_ONLY_COMMANDS = {
+    "annotate",
+    "blame",
+    "cat-file",
+    "diff",
+    "diff-tree",
+    "for-each-ref",
+    "grep",
+    "help",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "merge-base",
+    "name-rev",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "show-ref",
+    "status",
+    "version",
+    "whatchanged",
+}
+_POWERSHELL_SINGLE_TARGET_COMMANDS = {
+    "add-content": ("-literalpath", "-path"),
+    "clear-content": ("-literalpath", "-path"),
+    "mkdir": ("-literalpath", "-path"),
+    "md": ("-literalpath", "-path"),
+    "new-item": ("-literalpath", "-path"),
+    "out-file": ("-literalpath", "-filepath"),
+    "remove-item": ("-literalpath", "-path"),
+    "set-content": ("-literalpath", "-path"),
+    "touch": (),
+    "rm": ("-literalpath", "-path"),
+    "del": ("-literalpath", "-path"),
+}
+_POWERSHELL_TWO_TARGET_COMMANDS = {
+    "copy-item": (("-literalpath", "-path"), ("-destination",)),
+    "move-item": (("-literalpath", "-path"), ("-destination",)),
+    "cp": ((), ()),
+    "mv": ((), ()),
+}
 
 
 def find_project_root(start: str | Path) -> Path | None:
@@ -155,6 +204,31 @@ def _provisioning_rotation(
     return dict(row) if row is not None else None
 
 
+def _provisioning_organization_slot(
+    workforce: Workforce, binding: dict[str, Any] | None
+) -> str | None:
+    if not binding or not (
+        binding["kind"] == "ROOT"
+        and binding["employee_status"] == "PROVISIONING"
+        and binding["session_status"] == "STARTING"
+        and binding["role_status"] == "PAUSED"
+        and binding["active_employee_id"] is None
+    ):
+        return None
+    row = workforce.database.connection.execute(
+        """
+        SELECT slot.slot_id
+        FROM organization_slots AS slot
+        JOIN organization_onboarding_jobs AS job ON job.slot_id = slot.slot_id
+        WHERE slot.role_id = ? AND slot.status = 'PROVISIONING'
+          AND job.status = 'PROVISIONING'
+          AND job.candidate_employee_id = ? AND job.candidate_session_id = ?
+        """,
+        (binding["role_id"], binding["employee_id"], binding["session_id"]),
+    ).fetchone()
+    return row["slot_id"] if row is not None else None
+
+
 def _is_current_root(binding: dict[str, Any] | None) -> bool:
     return bool(
         binding
@@ -199,6 +273,15 @@ def _context(
         lines.append(
             "- This is a temporary subagent. Work only through the parent task gateway; "
             "do not inherit the permanent role or count context compactions."
+        )
+        return "\n".join(lines)
+
+    provisioning_slot = _provisioning_organization_slot(workforce, binding)
+    if provisioning_slot is not None:
+        lines.append(
+            f"- Claim-only organization onboarding for slot {provisioning_slot}. Run only its "
+            "exact `role claim-template` command through ephemeral stdin; do no task, message, "
+            "file, Git, or role work until the slot becomes ACTIVE."
         )
         return "\n".join(lines)
 
@@ -538,6 +621,21 @@ def _safe_provisioning_commit_shell_command(
     )
 
 
+def _safe_organization_claim_shell_command(
+    command: str, *, slot_id: str, project_root: Path
+) -> bool:
+    parsed = _parse_workforce_shell_command(command, project_root=project_root)
+    if parsed is None:
+        return False
+    has_stdin, remaining, input_path = parsed
+    return (
+        remaining == ["role", "claim-template", slot_id]
+        and _CANONICAL_SLOT_ID.fullmatch(slot_id) is not None
+        and has_stdin
+        and not input_path
+    )
+
+
 def _single_exec_argument(source: str) -> tuple[str, int, int] | None:
     match = re.search(r"\btools\.exec_command\s*\(", source)
     if match is None or "`" in source:
@@ -656,6 +754,17 @@ def _provisioning_commit_allowed(
     )
 
 
+def _organization_claim_allowed(
+    payload: dict[str, Any], *, slot_id: str, project_root: Path
+) -> bool:
+    return _fenced_workforce_action_allowed(
+        payload,
+        command_allowed=lambda command: _safe_organization_claim_shell_command(
+            command, slot_id=slot_id, project_root=project_root
+        ),
+    )
+
+
 def _device_claim_allowed(
     payload: dict[str, Any], *, project_root: Path, role_id: str | None = None
 ) -> bool:
@@ -730,6 +839,514 @@ def _device_claim_resume_role(
     ):
         return row["role_id"]
     return None
+
+
+def _organization_write_policy(workforce: Workforce) -> dict[str, Any] | None:
+    """Load the project-local policy without enabling it for legacy projects."""
+
+    row = workforce.database.connection.execute(
+        """
+        SELECT organization.organization_id, organization.ownership_status,
+               organization.ownership_revision, policy.status AS policy_status,
+               policy.body_json, policy.content_hash
+        FROM project_organization AS project
+        JOIN organizations AS organization
+          ON organization.organization_id = project.organization_id
+        LEFT JOIN organization_ownership_policies AS policy
+          ON policy.organization_id = organization.organization_id
+         AND policy.revision = organization.ownership_revision
+        WHERE project.singleton_id = 1
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    try:
+        entries = json.loads(result["body_json"])
+    except (TypeError, json.JSONDecodeError):
+        entries = None
+    result["entries"] = entries
+    result["valid"] = bool(
+        result["ownership_status"] in {"DRAFT", "FINAL"}
+        and result["policy_status"] == result["ownership_status"]
+        and isinstance(entries, list)
+    )
+    return result
+
+
+def _literal_project_relative_path(raw_path: str, *, project_root: Path) -> str | None:
+    """Resolve one literal path and return its canonical project-relative POSIX form."""
+
+    value = _unquote_shell_token(raw_path.strip())
+    if (
+        not value
+        or any(ord(character) < 32 for character in value)
+        or any(marker in value for marker in ("$", "%", "`", "*", "?", "[", "]", "{", "}"))
+    ):
+        return None
+    try:
+        canonical_root = project_root.resolve(strict=True)
+        supplied = Path(value.replace("\\", os.sep))
+        candidate = supplied if supplied.is_absolute() else canonical_root / supplied
+        canonical = candidate.resolve(strict=False)
+        relative = canonical.relative_to(canonical_root)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    rendered = relative.as_posix()
+    return rendered if rendered and rendered != "." else None
+
+
+def _ownership_owner(entries: list[dict[str, Any]], relative_path: str) -> str | None:
+    normalize_case = str.casefold if os.name == "nt" else lambda value: value
+    normalized = normalize_case(relative_path)
+    owner: str | None = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        alias = entry.get("owner_role")
+        paths = entry.get("paths")
+        if not isinstance(alias, str) or not isinstance(paths, list):
+            return None
+        for raw_scope in paths:
+            if not isinstance(raw_scope, str):
+                return None
+            tree = raw_scope.endswith("/**")
+            base = (raw_scope[:-3] if tree else raw_scope).replace("\\", "/").rstrip("/")
+            base_folded = normalize_case(base)
+            matches = normalized == base_folded or (
+                tree and normalized.startswith(base_folded + "/")
+            )
+            if matches:
+                if owner is not None and owner != alias:
+                    return None
+                owner = alias
+    return owner
+
+
+def _organization_guard_audit(
+    workforce: Workforce,
+    binding: dict[str, Any],
+    policy: dict[str, Any],
+    *,
+    event_type: str,
+    tool_name: str,
+    tool_use_id: Any,
+    decision: str,
+    reason: str,
+    command: str | None = None,
+    paths: list[str] | None = None,
+) -> bool:
+    details: dict[str, Any] = {
+        "organization_id": policy["organization_id"],
+        "ownership_status": policy["ownership_status"],
+        "ownership_revision": policy["ownership_revision"],
+        "ownership_hash": policy["content_hash"],
+        "role_alias": binding["alias"],
+        "tool_name": tool_name,
+        "decision": decision,
+        "reason": reason,
+    }
+    if isinstance(tool_use_id, str) and tool_use_id:
+        details["tool_use_id"] = tool_use_id
+    if command is not None:
+        details["command_sha256"] = hashlib.sha256(command.encode("utf-8")).hexdigest()
+    if paths:
+        details["paths"] = paths
+    try:
+        with workforce.database.immediate() as connection:
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    event_type,
+                    binding["role_id"],
+                    binding["employee_id"],
+                    json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    utc_now(),
+                ),
+            )
+    except Exception:
+        return False
+    return True
+
+
+def _deny_organization_write(reason: str) -> dict[str, Any]:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def _apply_patch_body(payload: dict[str, Any]) -> str | None:
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, str):
+        return tool_input
+    if not isinstance(tool_input, dict):
+        return None
+    for key in ("patch", "input", "code"):
+        value = tool_input.get(key)
+        if isinstance(value, str):
+            return value
+    return None
+
+
+def _apply_patch_paths(payload: dict[str, Any]) -> tuple[list[str] | None, str | None]:
+    body = _apply_patch_body(payload)
+    if body is None:
+        return None, None
+    raw_paths = [match.group("path") for match in _APPLY_PATCH_PATH.finditer(body)]
+    raw_paths.extend(match.group("path") for match in _APPLY_PATCH_MOVE_PATH.finditer(body))
+    return (raw_paths or None), body
+
+
+def _shell_command(payload: dict[str, Any]) -> str | None:
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, str):
+        return tool_input
+    if not isinstance(tool_input, dict):
+        return None
+    for key in ("command", "cmd"):
+        value = tool_input.get(key)
+        if isinstance(value, str):
+            return value
+    return None
+
+
+def _git_subcommand(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    executable = Path(_unquote_shell_token(tokens[0])).name.casefold()
+    if executable not in {"git", "git.exe"}:
+        return None
+    cursor = 1
+    while cursor < len(tokens):
+        token = _unquote_shell_token(tokens[cursor])
+        folded = token.casefold()
+        if folded in {"-c", "-C", "--git-dir", "--work-tree", "--namespace"}:
+            cursor += 2
+            continue
+        if folded.startswith(("--git-dir=", "--work-tree=", "--namespace=")):
+            cursor += 1
+            continue
+        if token.startswith("-"):
+            cursor += 1
+            continue
+        return folded
+    return ""
+
+
+def _flag_value(tokens: list[str], names: tuple[str, ...]) -> str | None:
+    folded = [_unquote_shell_token(token).casefold() for token in tokens]
+    indexes = [index for index, token in enumerate(folded) if token in names]
+    if len(indexes) != 1 or indexes[0] + 1 >= len(tokens):
+        return None
+    return tokens[indexes[0] + 1]
+
+
+def _simple_positionals(tokens: list[str]) -> list[str] | None:
+    values: list[str] = []
+    cursor = 1
+    while cursor < len(tokens):
+        token = _unquote_shell_token(tokens[cursor])
+        if token.startswith("-"):
+            # Common force/recurse switches are flag-only. Other options make
+            # positional interpretation unsafe, so the command is audited.
+            if token.casefold() in {"-f", "-force", "-r", "-recurse", "-rf", "-fr"}:
+                cursor += 1
+                continue
+            return None
+        values.append(tokens[cursor])
+        cursor += 1
+    return values
+
+
+def _direct_shell_write_paths(tokens: list[str]) -> list[str] | None:
+    separators = {"|", "&", ";", "&&", "||", "<", ">", ">>"}
+    redirections = [index for index, token in enumerate(tokens) if token in {">", ">>"}]
+    if redirections:
+        if len(redirections) != 1 or redirections[0] + 1 != len(tokens) - 1:
+            return None
+        producer = Path(_unquote_shell_token(tokens[0])).name.casefold()
+        if producer not in {"echo", "get-content", "type", "write-output"}:
+            return None
+        return [tokens[redirections[0] + 1]]
+
+    starts = [0]
+    starts.extend(index + 1 for index, token in enumerate(tokens) if token in separators)
+    write_starts: list[int] = []
+    for start in starts:
+        if start >= len(tokens):
+            continue
+        command = Path(_unquote_shell_token(tokens[start])).name.casefold()
+        if command in _POWERSHELL_SINGLE_TARGET_COMMANDS or command in _POWERSHELL_TWO_TARGET_COMMANDS:
+            write_starts.append(start)
+        elif command in {"tee", "tee-object"}:
+            write_starts.append(start)
+    if len(write_starts) != 1:
+        return None
+    segment_start = write_starts[0]
+    segment_end = next(
+        (index for index in range(segment_start + 1, len(tokens)) if tokens[index] in separators),
+        len(tokens),
+    )
+    segment = tokens[segment_start:segment_end]
+    command = Path(_unquote_shell_token(segment[0])).name.casefold()
+    if command in _POWERSHELL_SINGLE_TARGET_COMMANDS:
+        flag_names = _POWERSHELL_SINGLE_TARGET_COMMANDS[command]
+        if flag_names:
+            value = _flag_value(segment, flag_names)
+            if value is not None:
+                return [value]
+            if command in {"del", "md", "mkdir", "remove-item", "rm"}:
+                values = _simple_positionals(segment)
+                return values if values is not None and len(values) == 1 else None
+            return None
+        values = _simple_positionals(segment)
+        return values[:1] if values and len(values) == 1 else None
+    if command in _POWERSHELL_TWO_TARGET_COMMANDS:
+        source_flags, destination_flags = _POWERSHELL_TWO_TARGET_COMMANDS[command]
+        if source_flags:
+            source = _flag_value(segment, source_flags)
+            destination = _flag_value(segment, destination_flags)
+            if source is None or destination is None:
+                return None
+            return [destination] if command == "copy-item" else [source, destination]
+        values = _simple_positionals(segment)
+        if values is None or len(values) != 2:
+            return None
+        return values[-1:] if command == "cp" else values
+    if command in {"tee", "tee-object"}:
+        file_path = _flag_value(segment, ("-literalpath", "-filepath"))
+        if file_path is not None:
+            return [file_path]
+        values = _simple_positionals(segment)
+        return values if values is not None and len(values) == 1 else None
+    return None
+
+
+def _shell_analysis(command: str, *, project_root: Path) -> tuple[str, list[str] | None, str]:
+    if _parse_workforce_shell_command(command, project_root=project_root) is not None:
+        return "workforce", [], "managed workforce command"
+    if any(marker in command for marker in ("$", "%", "`", "\r", "\n")):
+        return "ambiguous", None, "shell expansion or multiline side effects cannot be resolved reliably"
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return "ambiguous", None, "shell syntax or expansion cannot be resolved reliably"
+    if any(token in {"|", "&", ";", "&&", "||", "<", "(", ")"} for token in tokens):
+        return "ambiguous", None, "compound shell side effects cannot be resolved reliably"
+    subcommand = _git_subcommand(tokens)
+    if subcommand is not None:
+        if any(_unquote_shell_token(token) == "-c" for token in tokens[1:]):
+            return "ambiguous", None, "Git configuration overrides cannot be resolved reliably"
+        if subcommand in _GIT_READ_ONLY_COMMANDS:
+            return "read", [], f"read-only git {subcommand}"
+        return "git-write", [], f"git {subcommand or 'command'} may mutate repository state"
+    paths = _direct_shell_write_paths(tokens)
+    if paths is not None:
+        return "paths", paths, "direct shell write paths"
+    executable = Path(_unquote_shell_token(tokens[0])).name.casefold()
+    if executable in {
+        "dir", "echo", "get-childitem", "get-content", "get-location", "grep", "ls",
+        "pwd", "resolve-path", "rg", "select-string", "test-path", "type", "write-output",
+    } and not any(token in {"|", "&", ";", "&&", "||", ">", ">>"} for token in tokens):
+        return "read", [], f"recognized read-only shell command: {executable}"
+    return "ambiguous", None, "script side effects or target paths cannot be resolved reliably"
+
+
+def _organization_pretool_guard(
+    workforce: Workforce,
+    payload: dict[str, Any],
+    binding: dict[str, Any],
+) -> dict[str, Any]:
+    policy = _organization_write_policy(workforce)
+    if policy is None:
+        return {}
+    tool_name_value = payload.get("tool_name")
+    tool_name = tool_name_value if isinstance(tool_name_value, str) else ""
+    normalized_tool = tool_name.casefold().rsplit(".", 1)[-1]
+    command: str | None = None
+    raw_paths: list[str] | None = None
+    classification = "irrelevant"
+    reason = ""
+
+    if normalized_tool == "apply_patch":
+        raw_paths, patch_body = _apply_patch_paths(payload)
+        command = patch_body
+        classification = "paths" if raw_paths is not None else "ambiguous"
+        reason = "apply_patch target paths" if raw_paths is not None else "apply_patch paths cannot be resolved"
+    elif normalized_tool in {"bash", "shell", "shell_command", "exec_command", "powershell"}:
+        command = _shell_command(payload)
+        if command is None:
+            classification, reason = "ambiguous", "shell command body is unavailable"
+        else:
+            classification, raw_paths, reason = _shell_analysis(
+                command, project_root=workforce.project_root
+            )
+    elif normalized_tool == "exec":
+        tool_input = payload.get("tool_input")
+        source = tool_input.get("code") if isinstance(tool_input, dict) else tool_input
+        if isinstance(source, str) and any(
+            marker in source for marker in ("shell_command", "exec_command", "apply_patch")
+        ):
+            command = source
+            classification = "ambiguous"
+            reason = "orchestrated script side effects cannot be resolved reliably"
+
+    if classification in {"irrelevant", "read", "workforce"}:
+        return {}
+    if not policy["valid"]:
+        return _deny_organization_write(
+            "ORGANIZATION_OWNERSHIP_INVALID: the current ownership policy is missing, corrupt, or inconsistent."
+        )
+    if classification == "git-write":
+        allowed = binding["alias"] == "release-manager"
+        recorded = _organization_guard_audit(
+            workforce,
+            binding,
+            policy,
+            event_type=("ORGANIZATION_GIT_WRITE_ALLOWED" if allowed else "ORGANIZATION_WRITE_DENIED"),
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision="ALLOW" if allowed else "DENY",
+            reason=reason,
+            command=command,
+        )
+        if allowed and recorded:
+            return {}
+        if allowed:
+            return _deny_organization_write(
+                "ORGANIZATION_AUDIT_UNAVAILABLE: Git writes require a durable release audit record."
+            )
+        return _deny_organization_write(
+            "GIT_WRITE_FORBIDDEN: only the current release-manager employee may mutate Git state."
+        )
+    if classification == "ambiguous":
+        recorded = _organization_guard_audit(
+            workforce,
+            binding,
+            policy,
+            event_type="ORGANIZATION_AMBIGUOUS_WRITE_AUDITED",
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision="AUDIT_ALLOW",
+            reason=reason,
+            command=command,
+        )
+        if recorded:
+            return {}
+        return _deny_organization_write(
+            "ORGANIZATION_AUDIT_UNAVAILABLE: unresolved script writes cannot proceed without a durable audit record."
+        )
+
+    normalized_paths: list[str] = []
+    for raw_path in raw_paths or []:
+        normalized = _literal_project_relative_path(
+            raw_path, project_root=workforce.project_root
+        )
+        if normalized is None:
+            recorded = _organization_guard_audit(
+                workforce,
+                binding,
+                policy,
+                event_type="ORGANIZATION_AMBIGUOUS_WRITE_AUDITED",
+                tool_name=tool_name,
+                tool_use_id=payload.get("tool_use_id"),
+                decision="AUDIT_ALLOW",
+                reason="a target path contains expansion syntax or cannot be resolved reliably",
+                command=command,
+            )
+            return {} if recorded else _deny_organization_write(
+                "ORGANIZATION_AUDIT_UNAVAILABLE: unresolved target paths cannot proceed without a durable audit record."
+            )
+        normalized_paths.append(normalized)
+
+    denied_reason: str | None = None
+    for path in normalized_paths:
+        path_key = path.casefold() if os.name == "nt" else path
+        if path_key == ".agent-workforce" or path_key.startswith(".agent-workforce/"):
+            denied_reason = f"SYSTEM_MANAGED_PATH: {path} cannot be edited directly."
+            break
+        owner = _ownership_owner(policy["entries"], path)
+        if owner is None:
+            denied_reason = f"UNOWNED_PATH: {path} is not assigned by ownership revision {policy['ownership_revision']}."
+            break
+        if owner != binding["alias"]:
+            denied_reason = f"OWNERSHIP_VIOLATION: {path} belongs to {owner}, not {binding['alias']}."
+            break
+
+    decision = "DENY" if denied_reason else "ALLOW"
+    must_audit = denied_reason is not None or policy["ownership_status"] == "DRAFT"
+    recorded = True
+    if must_audit:
+        recorded = _organization_guard_audit(
+            workforce,
+            binding,
+            policy,
+            event_type=("ORGANIZATION_WRITE_DENIED" if denied_reason else "ORGANIZATION_DRAFT_WRITE_ALLOWED"),
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision=decision,
+            reason=denied_reason or "DRAFT ownership policy applied to an owned literal path",
+            command=command,
+            paths=normalized_paths,
+        )
+    if denied_reason is not None:
+        return _deny_organization_write(
+            f"{denied_reason} Ownership status is {policy['ownership_status']}."
+        )
+    if not recorded:
+        return _deny_organization_write(
+            "ORGANIZATION_AUDIT_UNAVAILABLE: DRAFT ownership writes require a durable audit record."
+        )
+    return {}
+
+
+def _organization_unbound_pretool_guard(
+    workforce: Workforce, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep an unbound controller read-only while still allowing exact workforce CLI calls."""
+
+    if _organization_write_policy(workforce) is None:
+        return {}
+    tool_name_value = payload.get("tool_name")
+    normalized_tool = (
+        tool_name_value.casefold().rsplit(".", 1)[-1]
+        if isinstance(tool_name_value, str)
+        else ""
+    )
+    if normalized_tool == "apply_patch":
+        return _deny_organization_write(
+            "ORGANIZATION_ROLE_REQUIRED: file writes require a current ACTIVE permanent role identity."
+        )
+    if normalized_tool in {"bash", "shell", "shell_command", "exec_command", "powershell"}:
+        command = _shell_command(payload)
+        if command is None:
+            return _deny_organization_write(
+                "ORGANIZATION_ROLE_REQUIRED: unresolved shell use requires a current ACTIVE permanent role identity."
+            )
+        classification, _, _ = _shell_analysis(command, project_root=workforce.project_root)
+        if classification in {"read", "workforce"}:
+            return {}
+        return _deny_organization_write(
+            "ORGANIZATION_ROLE_REQUIRED: shell writes and unresolved scripts require a current ACTIVE permanent role identity."
+        )
+    if normalized_tool == "exec":
+        tool_input = payload.get("tool_input")
+        source = tool_input.get("code") if isinstance(tool_input, dict) else tool_input
+        if isinstance(source, str) and any(
+            marker in source for marker in ("shell_command", "exec_command", "apply_patch")
+        ):
+            return _deny_organization_write(
+                "ORGANIZATION_ROLE_REQUIRED: orchestrated writes require a current ACTIVE permanent role identity."
+            )
+    return {}
 
 
 def _device_prepare_allowed(payload: dict[str, Any], *, project_root: Path) -> bool:
@@ -842,7 +1459,9 @@ def _pretool(
     *,
     mode: str,
 ) -> dict[str, Any]:
-    if binding is None or binding["kind"] == "TEMP_SUBAGENT":
+    if binding is None:
+        return _organization_unbound_pretool_guard(workforce, payload)
+    if binding["kind"] == "TEMP_SUBAGENT":
         return {}
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
@@ -918,6 +1537,13 @@ def _pretool(
                     ),
                 }
             }
+        return _organization_pretool_guard(workforce, payload, binding)
+    provisioning_slot = _provisioning_organization_slot(workforce, binding)
+    if provisioning_slot is not None and _organization_claim_allowed(
+        payload,
+        slot_id=provisioning_slot,
+        project_root=workforce.project_root,
+    ):
         return {}
     provisioning_rotation = _provisioning_rotation(workforce, binding)
     if provisioning_rotation is not None and _provisioning_claim_allowed(
