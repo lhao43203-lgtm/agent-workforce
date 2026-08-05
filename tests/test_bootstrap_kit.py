@@ -14,6 +14,7 @@ class BootstrapKitTests(unittest.TestCase):
     def test_portable_guide_installs_and_verifies_the_personal_plugin(self):
         guide = (PLUGIN_ROOT / "START_HERE_NEW_DEVICE.txt").read_text(encoding="utf-8-sig")
 
+        self.assertIn("python scripts\\install_personal_marketplace.py", guide)
         self.assertIn("codex plugin add agent-workforce@personal --json", guide)
         self.assertIn("codex plugin list", guide)
         self.assertIn(CANONICAL_SKILL, guide)

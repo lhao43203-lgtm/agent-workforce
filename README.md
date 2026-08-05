@@ -15,13 +15,14 @@ From this canonical source directory:
 ```powershell
 python scripts\publish_plugin.py
 python scripts\publish_plugin.py --verify-only
+python scripts\install_personal_marketplace.py
 codex plugin add agent-workforce@personal --json
 codex plugin list
 ```
 
 The default mirror is `%USERPROFILE%\plugins\agent-workforce`. The publisher stages and hashes managed files, replaces only a clean managed mirror, marks it read-only, and refuses unmanaged or locally modified targets. Never edit the mirror or synchronize it back to the development checkout.
 
-The personal marketplace is `%USERPROFILE%\.agents\plugins\marketplace.json`; its local source path for this layout is `./plugins/agent-workforce`. Preserve all existing marketplace entries. After installation, completely restart Codex Desktop, create a new task, open `/hooks`, review the exact Hook definitions, and trust them explicitly. A changed Hook hash requires another review.
+The marketplace installer atomically creates or safely appends to `%USERPROFILE%\.agents\plugins\marketplace.json`; its local source path is `./plugins/agent-workforce`. It preserves unknown fields and other plugins, is byte-idempotent for an already-correct entry, and refuses invalid JSON, a non-`personal` root, duplicate names, or a conflicting source without changing the file. Do not ask an Agent to hand-edit this JSON or overwrite it with `portable/marketplace-template.json`. After installation, completely restart Codex Desktop, create a new task, open `/hooks`, review the exact Hook definitions, and trust them explicitly. A changed Hook hash requires another review.
 
 For an unpacked portable bundle, the shortest safe instruction is:
 

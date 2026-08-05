@@ -31,6 +31,9 @@ class PortableBuildTests(unittest.TestCase):
                 self.assertIn(
                     "agent-workforce/templates/enterprise-web-saas-14/v1.json", names
                 )
+                self.assertIn(
+                    "agent-workforce/scripts/install_personal_marketplace.py", names
+                )
                 self.assertNotIn("agent-workforce/.git/config", names)
                 self.assertTrue(
                     archive.read("agent-workforce/START_HERE_NEW_DEVICE.txt").decode("utf-8")

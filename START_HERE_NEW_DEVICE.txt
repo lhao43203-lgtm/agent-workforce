@@ -29,6 +29,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
 - hooks/hooks.json
 - skills/manage-agent-workforce/SKILL.md
 - templates/enterprise-web-saas-14/v1.json
+- scripts/install_personal_marketplace.py
 - scripts/publish_plugin.py
 - scripts/workforce.py
 - portable/NEW_PROJECT_AGENTS.md
@@ -52,15 +53,16 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
 6. 如果发布器返回 UNMANAGED_TARGET、UNMANAGED_FILES、MIRROR_MODIFIED、
    PUBLISH_RECOVERY_CONFLICT 或任意哈希/清单错误，立即停止。不得删除目标、绕过校验、
    手工修补镜像或从 C 盘反向同步到本包。
-7. 检查个人 marketplace：
+7. 从 <plugin-root> 执行安全 marketplace 安装器：
 
-   %USERPROFILE%\.agents\plugins\marketplace.json
+   python scripts\install_personal_marketplace.py
 
-   - 不存在时可用 portable/marketplace-template.json 作为初始内容。
-   - 已存在时只合并 agent-workforce 项，保留全部现有字段和其他插件。
-   - 目标 source.path 必须是 ./plugins/agent-workforce。
-   - JSON 无效、同名项重复或同名项指向其他路径时停止并请求用户确认。
-   - 禁止用模板覆盖现有 marketplace.json，禁止手工复制插件缓存。
+   安装器只操作当前用户的 %USERPROFILE%\.agents\plugins\marketplace.json：不存在时
+   原子创建 personal marketplace；存在时保留未知字段和其他插件并只追加缺失的
+   agent-workforce 项；正确项返回 MARKETPLACE_UNCHANGED 且不改文件。JSON 无效、根名称
+   不是 personal、同名项重复、同名项不是本地源或 source.path 不是
+   ./plugins/agent-workforce 时必须停止，且原文件保持不变。禁止让 Agent 手工编辑该 JSON，
+   禁止用 portable/marketplace-template.json 覆盖它，也禁止手工复制插件缓存。
 8. 从 <plugin-root> 执行并核验：
 
    codex plugin add agent-workforce@personal --json

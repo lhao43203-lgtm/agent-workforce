@@ -32,6 +32,7 @@ REQUIRED_PATHS = {
     "hooks/hooks.json",
     "portable/NEW_PROJECT_AGENTS.md",
     "portable/marketplace-template.json",
+    "scripts/install_personal_marketplace.py",
     "scripts/publish_plugin.py",
     "scripts/workforce.py",
     "skills/manage-agent-workforce/SKILL.md",
