@@ -58,7 +58,7 @@ Run bootstrap once from a fresh unbound organization-controller root after `init
 
 `organization status` has no body. It returns the organization/template ID, version/hash, state, ownership state/revision, slot/employee status, missing-role count, and pending-upgrade state.
 
-`organization onboarding ticket <slot_id>` is fallback-only and must run from the original bootstrap controller after a fresh independent target root exists:
+`organization onboarding ticket <slot_id>` is fallback-only and must run from the original bootstrap controller, or the current active `delivery-manager`, after a fresh independent target root exists:
 
 ```json
 {"command_id":"ticket-<slot_id>-1","target_session_id":"<host-supplied fresh target task id>"}
@@ -159,6 +159,8 @@ Every authenticated incumbent calls it separately. Confirmation is bound to its 
 ```
 
 ACK validates employee, routing epoch, leased employee, token, and lease expiry. It writes the consumption result, message ACK, and `WAKE_MESSAGE` outbox completion in one transaction. Same handler/message/result is idempotent; a different result conflicts.
+
+When the stored JSON body has `kind:"WORK_REQUEST"`, ACK is additionally fenced by the database: `result.request_id` must equal the request body and `result.task_id` must identify a task owned by the current receiving employee. Missing, sender-owned, stale-holder, or malformed task IDs return `WORK_REQUEST_TASK_REQUIRED` without consuming the message.
 
 Organization approval request bodies and ACK results must both contain the same `request_id`, `source_task_id`, `target_hash`, `decision:"APPROVED"`, and evidence array. The current required role must ACK it. An ordinary ACK is not approval, and self-approval is rejected.
 
@@ -262,7 +264,7 @@ Run one claim from each fresh unbound target root task using the exact plugin/sc
 - `ORGANIZATION_NOT_CONFIGURED` / `ORGANIZATION_ALREADY_CONFIGURED`: adopt a template exactly once or use the existing saved organization.
 - `ORGANIZATION_TEMPLATE_ENFORCED`: fill an approved organization slot; do not register a template-external role.
 - `ORGANIZATION_BATCH_LOCKED`: activate and hash-verify every earlier batch before onboarding this slot.
-- `ORGANIZATION_TICKET_*` / `ORGANIZATION_SLOT_*`: inspect organization status and use the original controller plus a fresh exact target; never reuse a secret or task identity.
+- `ORGANIZATION_TICKET_*` / `ORGANIZATION_SLOT_*`: inspect organization status and use the original controller or current active `delivery-manager` plus a fresh exact target; never reuse a secret or task identity.
 - `ORGANIZATION_APPROVAL_*` / `SELF_APPROVAL_FORBIDDEN`: gather explicit ACKed decisions from current required employees for the same request/task/hash/evidence.
 - `AGENTS_POLICY_MODIFIED`: stop the ownership/upgrade cutover and review the human-modified managed `AGENTS.md` section.
 - `SUCCESSOR_NOT_PREBOUND`: keep the rotation pending until App Server or another trusted lifecycle path binds the fresh successor task.

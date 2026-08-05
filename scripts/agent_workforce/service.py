@@ -688,6 +688,16 @@ class Workforce:
             atomic_write_text(
                 marker_path, json.dumps(marker, ensure_ascii=False, indent=2) + "\n"
             )
+            if status == "READY":
+                organization = connection.execute(
+                    "SELECT organization_id FROM project_organization WHERE singleton_id = 1"
+                ).fetchone()
+                if organization is not None:
+                    self._unlock_next_organization_batch(
+                        connection,
+                        organization_id=organization["organization_id"],
+                        now=now,
+                    )
         return {"status": status, "details": details}
 
     def close(self) -> None:
@@ -4609,10 +4619,28 @@ class Workforce:
                 "SELECT value_json FROM project_settings WHERE key = 'organization_controller_session_id'"
             ).fetchone()
             controller_session_id = json.loads(controller["value_json"]) if controller else None
-            if controller_session_id != issuer_session_id:
+            delivery_manager = connection.execute(
+                """
+                SELECT session.session_id
+                FROM roles AS role
+                JOIN employees AS employee
+                  ON employee.employee_id = role.active_employee_id
+                JOIN employee_sessions AS session
+                  ON session.employee_id = employee.employee_id
+                WHERE role.alias = 'delivery-manager'
+                  AND role.status = 'ACTIVE'
+                  AND employee.status = 'ACTIVE'
+                  AND employee.kind = 'ROOT'
+                  AND session.status = 'ACTIVE'
+                """
+            ).fetchone()
+            authorized_issuers = {controller_session_id}
+            if delivery_manager is not None:
+                authorized_issuers.add(delivery_manager["session_id"])
+            if issuer_session_id not in authorized_issuers:
                 raise WorkforceError(
                     "ORGANIZATION_CONTROLLER_REQUIRED",
-                    "Only the root task that bootstrapped this organization may issue manual tickets",
+                    "Only the bootstrap controller or current delivery-manager may issue manual tickets",
                 )
             replay = self._replay_organization_command(
                 connection,
@@ -4865,6 +4893,12 @@ class Workforce:
         ).fetchone()
         mode = json.loads(mode_row["value_json"]) if mode_row else "fallback"
         if mode != "auto":
+            return
+        gate_row = connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = 'auto_gate'"
+        ).fetchone()
+        auto_gate = json.loads(gate_row["value_json"]) if gate_row else "UNVERIFIED"
+        if auto_gate != "READY":
             return
         jobs = connection.execute(
             """
@@ -8448,7 +8482,7 @@ class Workforce:
             recipient = self._employee_for_session(connection, session_id)
             delivery = connection.execute(
                 """
-                SELECT d.*, m.status AS message_status
+                SELECT d.*, m.status AS message_status, m.body AS message_body
                 FROM message_deliveries d JOIN messages m ON m.message_id = d.message_id
                 WHERE d.message_id = ? AND d.recipient_role_id = ?
                 """,
@@ -8460,6 +8494,42 @@ class Workforce:
                 raise WorkforceError("STALE_ATTEMPT", "The delivery belongs to another employee")
             if delivery["attempt_token"] != attempt_token:
                 raise WorkforceError("INVALID_ATTEMPT_TOKEN", "The delivery attempt token does not match")
+
+            try:
+                message_body = json.loads(delivery["message_body"])
+            except (TypeError, json.JSONDecodeError):
+                message_body = None
+            if isinstance(message_body, dict) and message_body.get("kind") == "WORK_REQUEST":
+                request_id = message_body.get("request_id")
+                result_task_id = result.get("task_id") if isinstance(result, dict) else None
+                if (
+                    not isinstance(request_id, str)
+                    or not request_id
+                    or not isinstance(result, dict)
+                    or result.get("request_id") != request_id
+                    or not isinstance(result_task_id, str)
+                    or re.fullmatch(r"task_[0-9a-f]{32}", result_task_id) is None
+                ):
+                    raise WorkforceError(
+                        "WORK_REQUEST_TASK_REQUIRED",
+                        "A WORK_REQUEST ACK must return its exact request_id and the receiving role's task_id",
+                    )
+                receiver_task = connection.execute(
+                    """
+                    SELECT owner_role_id, current_employee_id
+                    FROM tasks WHERE task_id = ?
+                    """,
+                    (result_task_id,),
+                ).fetchone()
+                if (
+                    receiver_task is None
+                    or receiver_task["owner_role_id"] != recipient["role_id"]
+                    or receiver_task["current_employee_id"] != recipient["employee_id"]
+                ):
+                    raise WorkforceError(
+                        "WORK_REQUEST_TASK_REQUIRED",
+                        "The returned task_id must be owned by the current receiving employee",
+                    )
 
             consumed = connection.execute(
                 """

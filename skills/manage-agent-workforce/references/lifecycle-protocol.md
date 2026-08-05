@@ -23,7 +23,7 @@ Organization bootstrap is a separate initial-onboarding saga; it never fakes a p
 
 After all six governance slots activate, the same transaction unlocks the four development jobs; after those activate, it unlocks the four operations jobs. Only after all 14 activate does the organization become ACTIVE. A thread response, turn response, or missing wake is never treated as role activation without the database claim.
 
-Fallback keeps slots and jobs durable. The original unbound bootstrap controller may issue a one-time ticket only after a fresh independent target exists, binding the ticket to that host-supplied target session. The target receives credentials ephemerally and runs the same claim-only protocol. The controller cannot target itself, no caller may invent identity, `--input` is forbidden, and batch order still applies. See [organization protocol](organization-protocol.md).
+Fallback keeps slots and jobs durable. The original unbound bootstrap controller, or the current active `delivery-manager`, may issue a one-time ticket only after a fresh independent target exists, binding the ticket to that host-supplied target session. The target receives credentials ephemerally and runs the same claim-only protocol. The issuer cannot target itself, no caller may invent identity, `--input` is forbidden, and batch order still applies. See [organization protocol](organization-protocol.md).
 
 ## Freeze, seal, and successor saga
 
@@ -111,6 +111,6 @@ Automatic mode requires executable access, App Server initialize/authentication,
 4. Otherwise leave the successor action pending. Do not accept a caller-selected task ID or report wake, creation, continuation, portable archive, or native archive as successful without durable evidence.
 5. Tell the user which trusted App Server/Hook capability must return if the saga remains pending.
 
-Initial organization onboarding has its own narrow manual fallback: the original bootstrap controller may bind one one-time ticket to an already-created fresh independent target session. This exception does not authorize manual successor rotation, arbitrary task enrollment, ticket self-claim, or bypass of batch/acceptance fencing.
+Initial organization onboarding has its own narrow manual fallback: the original bootstrap controller, or the current active `delivery-manager`, may bind one one-time ticket to an already-created fresh independent target session. This exception does not authorize manual successor rotation, arbitrary task enrollment, ticket self-claim, or bypass of batch/acceptance fencing.
 
 Automatic wake-up and rotation cannot run while the application or machine is off. "Unlimited rotation" means no application-level generation limit, not unlimited storage, concurrency, or platform availability.

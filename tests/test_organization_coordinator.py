@@ -127,6 +127,66 @@ class OrganizationCoordinatorTests(unittest.TestCase):
             "SELECT COUNT(*) FROM outbox_actions WHERE action_type = 'ARCHIVE_CANDIDATE' AND status = 'PENDING'"
         ).fetchone()[0], 1)
 
+    def test_degraded_gate_does_not_unlock_the_next_batch(self):
+        self.workforce.set_auto_gate("DEGRADED", {"source": "organization-test"})
+        first_batch = [
+            slot for slot in self.workforce.organization_status()["slots"] if slot["batch"] == 1
+        ]
+        for index, slot in enumerate(first_batch):
+            session_id = f"manual-governance-{index}"
+            ticket = self.workforce.organization_onboarding_ticket(
+                slot_id=slot["slot_id"],
+                command_id=f"manual-ticket-{index}",
+                issuer_session_id="organization-controller",
+                target_session_id=session_id,
+            )
+            self.workforce.claim_template_role(
+                slot_id=slot["slot_id"],
+                session_id=session_id,
+                claim_token=ticket["claim_token"],
+                session_capability=ticket["session_capability"],
+                acceptance=ticket["acceptance"],
+                command_id=f"manual-claim-{index}",
+            )
+
+        connection = self.workforce.database.connection
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM organization_onboarding_jobs WHERE batch_no = 2 AND status = 'BLOCKED'"
+            ).fetchone()[0],
+            4,
+        )
+        self.assertEqual(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM outbox_actions AS action
+                JOIN organization_slots AS slot ON slot.slot_id = action.aggregate_id
+                WHERE action.action_type = 'ONBOARD_ROLE_SLOT'
+                  AND action.status = 'PENDING' AND slot.batch_no = 2
+                """
+            ).fetchone()[0],
+            0,
+        )
+
+        self.workforce.set_auto_gate("READY", {"source": "organization-recovered"})
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM organization_onboarding_jobs WHERE batch_no = 2 AND status = 'PENDING'"
+            ).fetchone()[0],
+            4,
+        )
+        self.assertEqual(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM outbox_actions AS action
+                JOIN organization_slots AS slot ON slot.slot_id = action.aggregate_id
+                WHERE action.action_type = 'ONBOARD_ROLE_SLOT'
+                  AND action.status = 'PENDING' AND slot.batch_no = 2
+                """
+            ).fetchone()[0],
+            4,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

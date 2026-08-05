@@ -63,6 +63,26 @@ class EnterpriseWorkflowTests(unittest.TestCase):
                     acceptance_criteria=body["acceptance_criteria"],
                     status="READY",
                 )
+                with self.assertRaises(WorkforceError) as missing_receiver_task:
+                    workforce.ack_message(
+                        session_id=sessions["backend-engineer"],
+                        message_id=sent["message_id"],
+                        attempt_token=received["attempt_token"],
+                        handler="enterprise-work-request",
+                        result={"request_id": request_id},
+                    )
+                self.assertEqual(
+                    missing_receiver_task.exception.code, "WORK_REQUEST_TASK_REQUIRED"
+                )
+                with self.assertRaises(WorkforceError) as sender_owned_task:
+                    workforce.ack_message(
+                        session_id=sessions["backend-engineer"],
+                        message_id=sent["message_id"],
+                        attempt_token=received["attempt_token"],
+                        handler="enterprise-work-request",
+                        result={"request_id": request_id, "task_id": source_task["task_id"]},
+                    )
+                self.assertEqual(sender_owned_task.exception.code, "WORK_REQUEST_TASK_REQUIRED")
                 acked = workforce.ack_message(
                     session_id=sessions["backend-engineer"],
                     message_id=sent["message_id"],

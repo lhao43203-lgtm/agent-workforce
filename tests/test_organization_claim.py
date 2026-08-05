@@ -192,6 +192,55 @@ class OrganizationManualClaimTests(unittest.TestCase):
         self.assertNotIn(ticket["claim_token"], database_text)
         self.assertNotIn(ticket["session_capability"], database_text)
 
+    def test_active_delivery_manager_may_issue_a_fallback_ticket(self):
+        delivery_slot = next(
+            slot
+            for slot in self.workforce.organization_status()["slots"]
+            if slot["alias"] == "delivery-manager"
+        )
+        target_slot = next(
+            slot
+            for slot in self.workforce.organization_status()["slots"]
+            if slot["batch"] == 1 and slot["alias"] != "delivery-manager"
+        )
+        delivery_ticket = self.workforce.organization_onboarding_ticket(
+            slot_id=delivery_slot["slot_id"],
+            command_id="ticket-delivery-manager",
+            issuer_session_id="thread-controller",
+            target_session_id="thread-delivery-manager",
+        )
+        self.workforce.claim_template_role(
+            slot_id=delivery_slot["slot_id"],
+            session_id="thread-delivery-manager",
+            claim_token=delivery_ticket["claim_token"],
+            session_capability=delivery_ticket["session_capability"],
+            acceptance=delivery_ticket["acceptance"],
+            command_id="claim-delivery-manager",
+        )
+        self.workforce.force_replace_for_test(
+            delivery_slot["role_id"],
+            successor_session_id="thread-delivery-successor",
+        )
+
+        with self.assertRaises(WorkforceError) as retired_issuer:
+            self.workforce.organization_onboarding_ticket(
+                slot_id=target_slot["slot_id"],
+                command_id="ticket-issued-by-retired-delivery-manager",
+                issuer_session_id="thread-delivery-manager",
+                target_session_id="thread-retired-delegated-role",
+            )
+        self.assertEqual(retired_issuer.exception.code, "ORGANIZATION_CONTROLLER_REQUIRED")
+
+        delegated = self.workforce.organization_onboarding_ticket(
+            slot_id=target_slot["slot_id"],
+            command_id="ticket-issued-by-delivery-manager",
+            issuer_session_id="thread-delivery-successor",
+            target_session_id="thread-delegated-role",
+        )
+
+        self.assertEqual(delegated["slot_id"], target_slot["slot_id"])
+        self.assertEqual(delegated["role_id"], target_slot["role_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

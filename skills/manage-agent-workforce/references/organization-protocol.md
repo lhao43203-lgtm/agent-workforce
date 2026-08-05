@@ -64,9 +64,9 @@ Never use `--input` for claim credentials. The claimant task identity comes only
 
 If automatic App Server coordination or trusted Hooks are unavailable, keep missing slots durable and use one controlled ticket per slot:
 
-1. From the original unbound root that bootstrapped this organization, run `organization status` and choose an unlocked missing `slot_id`.
+1. From the original unbound root that bootstrapped this organization, or the current active `delivery-manager`, run `organization status` and choose an unlocked missing `slot_id`.
 2. Have the user create a new independent target root in the same project. Never fork. Obtain its actual host-supplied task/session identity.
-3. From the original controller, call `organization onboarding ticket <slot_id>` with ephemeral stdin:
+3. From that authorized issuer, call `organization onboarding ticket <slot_id>` with ephemeral stdin:
 
 ```json
 {"command_id":"ticket-<slot_id>-attempt-1","target_session_id":"<actual fresh target task id>"}
@@ -75,7 +75,7 @@ If automatic App Server coordination or trusted Hooks are unavailable, keep miss
 4. Deliver the returned claim token, target session capability, and acceptance only inside that exact target task. Do not store or echo them. The target executes the claim body shown above and ends its claim turn.
 5. Confirm the slot is ACTIVE through `organization status` before issuing another ticket. Obey batch order. On expiry or interruption, run `reconcile` and inspect status; do not reuse credentials from another target or attempt.
 
-The controller cannot claim a role or issue a ticket to itself. A target session must be fresh and unbound. `--input` is forbidden for ticket and claim bodies.
+The issuer cannot issue a ticket to itself. Before `delivery-manager` is active, only the original bootstrap controller is authorized; the current active `delivery-manager` is also authorized afterward. A target session must be fresh and unbound. `--input` is forbidden for ticket and claim bodies.
 
 ## Role boundaries and default ownership
 

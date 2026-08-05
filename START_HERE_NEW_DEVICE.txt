@@ -127,11 +127,11 @@ Codex 不得代替用户批准 Hook 信任。
 自动 App Server 或 Hooks 不可用时，不得伪造“已自动入职”。保持缺岗槽位不丢失，按批次
 逐个执行：
 
-1. 在原组织控制任务运行 organization status，选取当前已解锁的 missing slot_id。
+1. 在原组织控制任务或当前在岗 delivery-manager 任务运行 organization status，选取当前已解锁的 missing slot_id。
 2. 让用户在同一项目创建一个全新的独立 target 根任务，禁止 fork；取得该任务由宿主
    提供的真实 CODEX_THREAD_ID/CODEX_SESSION_ID。
-3. 仅由原 bootstrap 控制任务调用 organization onboarding ticket <slot_id>，通过临时
-   stdin 提交稳定 command_id 和 target_session_id。控制任务不能给自己签票，也不能
+3. 由原 bootstrap 控制任务或当前在岗 delivery-manager 调用 organization onboarding ticket <slot_id>，通过临时
+   stdin 提交稳定 command_id 和 target_session_id。签票岗位不能给自己签票，也不能
    使用用户随意编造的 ID。
 4. 将返回的一次性 claim token、session capability 和精确 acceptance 只放入该 target
    任务的临时领取输入。不得写入文件、消息、任务、日志或用户可见答复。
@@ -178,7 +178,7 @@ Codex 不得代替用户批准 Hook 信任。
 1. 以 auto 模式 init 并运行 doctor，报告真实 gate 状态。
 2. bootstrap enterprise-web-saas-14 version 1，使用稳定 command_id。
 3. 自动按治理 6 岗、研发 4 岗、运营 4 岗创建独立根任务并完成领取；禁止 fork。
-4. 自动能力不可用时保留槽位，并指导我逐槽创建独立 target，由原控制任务签一次性票据。
+4. 自动能力不可用时保留槽位，并指导我逐槽创建独立 target，由原控制任务或当前在岗 delivery-manager 签一次性票据。
 5. 最后报告 organization status、14 个 role_id、当前 employee_id、缺岗数和所有权状态；
    不回显任何 capability、claim token 或内部 secret。
 
