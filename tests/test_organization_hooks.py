@@ -16,12 +16,13 @@ class OrganizationOwnershipHookTests(unittest.TestCase):
         self.project = Path(self.temp_dir.name)
         self.workforce = Workforce(self.project)
         self.workforce.initialize(mode="fallback")
-        self.workforce.organization_bootstrap(
+        bootstrap = self.workforce.organization_bootstrap(
             template_id="enterprise-web-saas-14",
             template_version=1,
             command_id="bootstrap-hook-tests",
             session_id="thread-controller",
         )
+        self.controller_capability = bootstrap["session_capability"]
         self.sessions: dict[str, str] = {}
 
     def tearDown(self):
@@ -45,6 +46,7 @@ class OrganizationOwnershipHookTests(unittest.TestCase):
                 slot_id=slot["slot_id"],
                 command_id=f"ticket-{alias}",
                 issuer_session_id="thread-controller",
+                issuer_session_capability=self.controller_capability,
                 target_session_id=session_id,
             )
             self.workforce.claim_template_role(
@@ -267,6 +269,145 @@ class OrganizationOwnershipHookTests(unittest.TestCase):
         self.assertEqual(allowed_commit, {})
         self.assertEqual(len(self.audit_rows("ORGANIZATION_GIT_WRITE_ALLOWED")), 2)
 
+    def test_git_read_commands_with_output_paths_require_release_and_obey_ownership(self):
+        self.activate_through("release-manager")
+
+        ordinary_reads = [
+            "git diff --stat HEAD~1",
+            "git show --stat HEAD",
+            "git log -1 --oneline",
+        ]
+        for command in ordinary_reads:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    handle_hook(
+                        self.payload(
+                            "frontend-engineer",
+                            tool_name="Bash",
+                            tool_input={"command": command},
+                        )
+                    ),
+                    {},
+                )
+
+        denied_non_release = handle_hook(
+            self.payload(
+                "frontend-engineer",
+                tool_name="Bash",
+                tool_input={"command": r"git diff --output=apps\web\src\owned.patch"},
+            )
+        )
+        denied_managed = handle_hook(
+            self.payload(
+                "release-manager",
+                tool_name="Bash",
+                tool_input={
+                    "command": (
+                        "git log -1 --output "
+                        r".agent-workforce\workforce.sqlite3"
+                    )
+                },
+            )
+        )
+        denied_managed_with_pager = handle_hook(
+            self.payload(
+                "release-manager",
+                tool_name="Bash",
+                tool_input={
+                    "command": (
+                        "git -p log -1 --output="
+                        r".agent-workforce\workforce.sqlite3"
+                    )
+                },
+            )
+        )
+        denied_other_role = handle_hook(
+            self.payload(
+                "release-manager",
+                tool_name="Bash",
+                tool_input={
+                    "command": (
+                        r"git show --ext-diff --output=apps\api\leak.patch HEAD"
+                    )
+                },
+            )
+        )
+        allowed_relative = handle_hook(
+            self.payload(
+                "release-manager",
+                tool_name="Bash",
+                tool_input={"command": r"git show --output release\show.patch HEAD"},
+            )
+        )
+        absolute_windows_path = str(self.project / "release" / "absolute.patch")
+        allowed_absolute = handle_hook(
+            self.payload(
+                "release-manager",
+                tool_name="Bash",
+                tool_input={
+                    "command": f'git diff --output "{absolute_windows_path}" HEAD~1'
+                },
+            )
+        )
+
+        self.assertIn(
+            "only the current release-manager",
+            denied_non_release["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+        self.assertIn(
+            "SYSTEM_MANAGED_PATH",
+            denied_managed["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+        self.assertIn(
+            "SYSTEM_MANAGED_PATH",
+            denied_managed_with_pager["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+        self.assertIn(
+            "belongs to backend-engineer",
+            denied_other_role["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+        self.assertEqual(allowed_relative, {})
+        self.assertEqual(allowed_absolute, {})
+
+    def test_git_read_commands_reject_external_helper_and_pager_overrides(self):
+        self.activate_through("frontend-engineer")
+
+        dangerous_commands = [
+            "git diff --ext-diff HEAD~1",
+            "git show --textconv HEAD",
+            "git -p log -1",
+            "git --paginate show HEAD",
+            "git --config-env=core.pager=PAGER log -1",
+            "git --exec-path=tools/git-core diff HEAD~1",
+        ]
+        for command in dangerous_commands:
+            with self.subTest(command=command):
+                denied = handle_hook(
+                    self.payload(
+                        "frontend-engineer",
+                        tool_name="Bash",
+                        tool_input={"command": command},
+                    )
+                )
+                self.assertEqual(
+                    denied["hookSpecificOutput"]["permissionDecision"], "deny"
+                )
+                self.assertIn(
+                    "only the current release-manager",
+                    denied["hookSpecificOutput"]["permissionDecisionReason"],
+                )
+
+        self.assertEqual(
+            handle_hook(
+                self.payload(
+                    "frontend-engineer",
+                    tool_name="Bash",
+                    tool_input={"command": "git --no-pager diff --no-ext-diff HEAD~1"},
+                )
+            ),
+            {},
+        )
+
     def test_registered_temporary_employee_is_excluded_from_permanent_role_guard(self):
         self.activate_through("product-manager")
         task = self.workforce.create_task(
@@ -339,6 +480,7 @@ class OrganizationOwnershipHookTests(unittest.TestCase):
             slot_id=slot["slot_id"],
             command_id="ticket-hook-candidate",
             issuer_session_id="thread-controller",
+            issuer_session_capability=self.controller_capability,
             target_session_id=session_id,
         )
         claim_body = json.dumps(

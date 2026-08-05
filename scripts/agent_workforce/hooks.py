@@ -1019,7 +1019,7 @@ def _shell_command(payload: dict[str, Any]) -> str | None:
     return None
 
 
-def _git_subcommand(tokens: list[str]) -> str | None:
+def _git_invocation(tokens: list[str]) -> tuple[str, int] | None:
     if not tokens:
         return None
     executable = Path(_unquote_shell_token(tokens[0])).name.casefold()
@@ -1029,7 +1029,13 @@ def _git_subcommand(tokens: list[str]) -> str | None:
     while cursor < len(tokens):
         token = _unquote_shell_token(tokens[cursor])
         folded = token.casefold()
-        if folded in {"-c", "-C", "--git-dir", "--work-tree", "--namespace"}:
+        if folded in {
+            "-c",
+            "--config-env",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+        }:
             cursor += 2
             continue
         if folded.startswith(("--git-dir=", "--work-tree=", "--namespace=")):
@@ -1038,8 +1044,66 @@ def _git_subcommand(tokens: list[str]) -> str | None:
         if token.startswith("-"):
             cursor += 1
             continue
-        return folded
-    return ""
+        return folded, cursor
+    return "", len(tokens)
+
+
+def _git_read_effects(
+    tokens: list[str], *, subcommand_index: int
+) -> tuple[str, list[str] | None, str]:
+    """Classify explicit side effects hidden behind an otherwise read-only Git command."""
+
+    global_tokens = [
+        _unquote_shell_token(token) for token in tokens[1:subcommand_index]
+    ]
+    unsafe_reason = None
+    if any(
+        token == "-c"
+        or token in {"-p", "--paginate"}
+        or token.startswith("--config-env=")
+        or token == "--config-env"
+        or token.startswith("--exec-path=")
+        for token in global_tokens
+    ):
+        unsafe_reason = "Git configuration, pager, or helper overrides are not read-only"
+
+    command_tokens = tokens[subcommand_index + 1 :]
+    if "--" in [_unquote_shell_token(token) for token in command_tokens]:
+        sentinel = next(
+            index
+            for index, token in enumerate(command_tokens)
+            if _unquote_shell_token(token) == "--"
+        )
+        command_tokens = command_tokens[:sentinel]
+
+    output_paths: list[str] = []
+    cursor = 0
+    while cursor < len(command_tokens):
+        raw_token = _unquote_shell_token(command_tokens[cursor])
+        folded = raw_token.casefold()
+        if folded in {"--ext-diff", "--textconv"}:
+            unsafe_reason = "Git external diff or text conversion may execute a helper"
+            cursor += 1
+            continue
+        if folded == "--output":
+            if cursor + 1 >= len(command_tokens):
+                return "git-write", [], "Git output path is missing or cannot be resolved"
+            output_paths.append(command_tokens[cursor + 1])
+            cursor += 2
+            continue
+        if folded.startswith("--output="):
+            output_paths.append(raw_token.split("=", 1)[1])
+        cursor += 1
+
+    if output_paths:
+        return (
+            "git-output-paths",
+            output_paths,
+            unsafe_reason or "Git writes command output to literal paths",
+        )
+    if unsafe_reason is not None:
+        return "git-write", [], unsafe_reason
+    return "read", [], "read-only Git command without explicit side effects"
 
 
 def _flag_value(tokens: list[str], names: tuple[str, ...]) -> str | None:
@@ -1134,20 +1198,26 @@ def _direct_shell_write_paths(tokens: list[str]) -> list[str] | None:
 def _shell_analysis(command: str, *, project_root: Path) -> tuple[str, list[str] | None, str]:
     if _parse_workforce_shell_command(command, project_root=project_root) is not None:
         return "workforce", [], "managed workforce command"
-    if any(marker in command for marker in ("$", "%", "`", "\r", "\n")):
-        return "ambiguous", None, "shell expansion or multiline side effects cannot be resolved reliably"
     tokens = _shell_tokens(command)
     if not tokens:
         return "ambiguous", None, "shell syntax or expansion cannot be resolved reliably"
     if any(token in {"|", "&", ";", "&&", "||", "<", "(", ")"} for token in tokens):
         return "ambiguous", None, "compound shell side effects cannot be resolved reliably"
-    subcommand = _git_subcommand(tokens)
-    if subcommand is not None:
-        if any(_unquote_shell_token(token) == "-c" for token in tokens[1:]):
-            return "git-write", [], "Git configuration overrides are not eligible for read-only bypass"
+    invocation = _git_invocation(tokens)
+    if invocation is not None:
+        subcommand, subcommand_index = invocation
         if subcommand in _GIT_READ_ONLY_COMMANDS:
+            classification, paths, reason = _git_read_effects(
+                tokens, subcommand_index=subcommand_index
+            )
+            if classification != "read":
+                return classification, paths, reason
+            if any(marker in command for marker in ("$", "%")):
+                return "ambiguous", None, "shell expansion side effects cannot be resolved reliably"
             return "read", [], f"read-only git {subcommand}"
         return "git-write", [], f"git {subcommand or 'command'} may mutate repository state"
+    if any(marker in command for marker in ("$", "%", "`", "\r", "\n")):
+        return "ambiguous", None, "shell expansion or multiline side effects cannot be resolved reliably"
     paths = _direct_shell_write_paths(tokens)
     if paths is not None:
         return "paths", paths, "direct shell write paths"
@@ -1205,28 +1275,42 @@ def _organization_pretool_guard(
         return _deny_organization_write(
             "ORGANIZATION_OWNERSHIP_INVALID: the current ownership policy is missing, corrupt, or inconsistent."
         )
-    if classification == "git-write":
+    git_output_paths = classification == "git-output-paths"
+    if classification in {"git-write", "git-output-paths"}:
         allowed = binding["alias"] == "release-manager"
-        recorded = _organization_guard_audit(
-            workforce,
-            binding,
-            policy,
-            event_type=("ORGANIZATION_GIT_WRITE_ALLOWED" if allowed else "ORGANIZATION_WRITE_DENIED"),
-            tool_name=tool_name,
-            tool_use_id=payload.get("tool_use_id"),
-            decision="ALLOW" if allowed else "DENY",
-            reason=reason,
-            command=command,
-        )
-        if allowed and recorded:
-            return {}
-        if allowed:
-            return _deny_organization_write(
-                "ORGANIZATION_AUDIT_UNAVAILABLE: Git writes require a durable release audit record."
+        if not allowed:
+            _organization_guard_audit(
+                workforce,
+                binding,
+                policy,
+                event_type="ORGANIZATION_WRITE_DENIED",
+                tool_name=tool_name,
+                tool_use_id=payload.get("tool_use_id"),
+                decision="DENY",
+                reason=reason,
+                command=command,
             )
-        return _deny_organization_write(
-            "GIT_WRITE_FORBIDDEN: only the current release-manager employee may mutate Git state."
-        )
+            return _deny_organization_write(
+                "GIT_WRITE_FORBIDDEN: only the current release-manager employee may mutate Git state."
+            )
+        if classification == "git-write":
+            if not _organization_guard_audit(
+                workforce,
+                binding,
+                policy,
+                event_type="ORGANIZATION_GIT_WRITE_ALLOWED",
+                tool_name=tool_name,
+                tool_use_id=payload.get("tool_use_id"),
+                decision="ALLOW",
+                reason=reason,
+                command=command,
+            ):
+                return _deny_organization_write(
+                    "ORGANIZATION_AUDIT_UNAVAILABLE: Git writes require a durable release audit record."
+                )
+            return {}
+        # A Git output allow decision is not complete until the literal
+        # destination also passes system-managed and ownership boundaries.
     if classification == "ambiguous":
         recorded = _organization_guard_audit(
             workforce,
@@ -1251,6 +1335,21 @@ def _organization_pretool_guard(
             raw_path, project_root=workforce.project_root
         )
         if normalized is None:
+            if git_output_paths:
+                _organization_guard_audit(
+                    workforce,
+                    binding,
+                    policy,
+                    event_type="ORGANIZATION_WRITE_DENIED",
+                    tool_name=tool_name,
+                    tool_use_id=payload.get("tool_use_id"),
+                    decision="DENY",
+                    reason="Git output target is not a literal project path",
+                    command=command,
+                )
+                return _deny_organization_write(
+                    "UNRESOLVED_GIT_OUTPUT_PATH: Git output must target a literal owned project path."
+                )
             recorded = _organization_guard_audit(
                 workforce,
                 binding,
@@ -1282,18 +1381,35 @@ def _organization_pretool_guard(
             break
 
     decision = "DENY" if denied_reason else "ALLOW"
-    must_audit = denied_reason is not None or policy["ownership_status"] == "DRAFT"
+    must_audit = (
+        denied_reason is not None
+        or policy["ownership_status"] == "DRAFT"
+        or git_output_paths
+    )
     recorded = True
     if must_audit:
+        if denied_reason:
+            event_type = "ORGANIZATION_WRITE_DENIED"
+        elif git_output_paths:
+            event_type = "ORGANIZATION_GIT_WRITE_ALLOWED"
+        else:
+            event_type = "ORGANIZATION_DRAFT_WRITE_ALLOWED"
         recorded = _organization_guard_audit(
             workforce,
             binding,
             policy,
-            event_type=("ORGANIZATION_WRITE_DENIED" if denied_reason else "ORGANIZATION_DRAFT_WRITE_ALLOWED"),
+            event_type=event_type,
             tool_name=tool_name,
             tool_use_id=payload.get("tool_use_id"),
             decision=decision,
-            reason=denied_reason or "DRAFT ownership policy applied to an owned literal path",
+            reason=(
+                denied_reason
+                or (
+                    "release-manager Git output path passed ownership boundaries"
+                    if git_output_paths
+                    else "DRAFT ownership policy applied to an owned literal path"
+                )
+            ),
             command=command,
             paths=normalized_paths,
         )
