@@ -2451,7 +2451,8 @@ class Workforce:
     def _organization_derivation_context(self) -> tuple[sqlite3.Row, Any] | None:
         row = self._db().connection.execute(
             """
-            SELECT organization.organization_id, organization.agents_section_hash,
+            SELECT organization.organization_id, organization.current_organization_version,
+                   organization.agents_section_hash,
                    version.template_id, version.template_version, version.template_hash
             FROM project_organization AS project
             JOIN organizations AS organization
@@ -2506,6 +2507,64 @@ class Workforce:
         if value["exists"] != (digest is not None):
             return None
         return value["exists"], digest
+
+    def _organization_agents_upgrade_state(self) -> dict[str, Any] | None:
+        setting = self._db().connection.execute(
+            """
+            SELECT value_json FROM project_settings
+            WHERE key = 'organization_agents_upgrade_state'
+            """
+        ).fetchone()
+        if setting is None:
+            return None
+        try:
+            value = json.loads(setting["value_json"])
+        except (TypeError, json.JSONDecodeError):
+            return None
+        required = {
+            "organization_id",
+            "from_organization_version",
+            "to_organization_version",
+            "from_template_id",
+            "from_template_version",
+            "from_agents_section_hash",
+            "to_template_id",
+            "to_template_version",
+            "to_agents_section_hash",
+            "base_exists",
+            "base_sha256",
+        }
+        if not isinstance(value, dict) or set(value) != required:
+            return None
+        string_fields = {
+            "organization_id",
+            "from_template_id",
+            "from_agents_section_hash",
+            "to_template_id",
+            "to_agents_section_hash",
+        }
+        if any(not isinstance(value[field], str) or not value[field] for field in string_fields):
+            return None
+        if any(
+            type(value[field]) is not int or value[field] < 1
+            for field in (
+                "from_organization_version",
+                "to_organization_version",
+                "from_template_version",
+                "to_template_version",
+            )
+        ):
+            return None
+        if type(value["base_exists"]) is not bool:
+            return None
+        digest = value["base_sha256"]
+        if digest is not None and (
+            not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        ):
+            return None
+        if value["base_exists"] != (digest is not None):
+            return None
+        return value
 
     def _repair_organization_derived_files(self) -> list[str]:
         """Materialize DB-authoritative organization files without rewriting user text."""
@@ -2590,39 +2649,75 @@ class Workforce:
                 expected_previous_template_version=organization["template_version"],
             )
         except OrganizationTemplateError:
-            # A missing section is recoverable only while AGENTS.md is byte-for-byte
-            # the file observed before the SQL commit.  A malformed or foreign
-            # managed section still fails in merge_shared_policy and is never
-            # overwritten.
-            try:
-                merged_agents, rendered_hash = merge_shared_policy(
-                    current_agents,
-                    template,
-                    expected_previous_hash=None,
-                    expected_previous_template_id=organization["template_id"],
-                    expected_previous_template_version=organization["template_version"],
+            transition = self._organization_agents_upgrade_state()
+            transition_matches = transition is not None and (
+                transition["organization_id"] == organization["organization_id"]
+                and transition["to_organization_version"]
+                == organization["current_organization_version"]
+                and transition["to_template_id"] == organization["template_id"]
+                and transition["to_template_version"] == organization["template_version"]
+                and transition["to_agents_section_hash"]
+                == organization["agents_section_hash"]
+            )
+            if transition_matches:
+                try:
+                    merged_agents, rendered_hash = merge_shared_policy(
+                        current_agents,
+                        template,
+                        expected_previous_hash=transition["from_agents_section_hash"],
+                        expected_previous_template_id=transition["from_template_id"],
+                        expected_previous_template_version=transition["from_template_version"],
+                    )
+                except OrganizationTemplateError as exc:
+                    raise self._translate_template_error(exc) from exc
+                base_state = (
+                    transition["base_exists"], transition["base_sha256"]
                 )
-            except OrganizationTemplateError as exc:
-                raise self._translate_template_error(exc) from exc
-            base_state = self._organization_agents_base_state()
-            if base_state is None:
-                raise WorkforceError(
-                    "AGENTS_POLICY_RECOVERY_UNSAFE",
-                    "The managed AGENTS.md section is missing and no bootstrap base fingerprint exists",
-                    details={"path": str(agents_path)},
-                )
-            if current_state != base_state:
-                raise WorkforceError(
-                    "AGENTS_POLICY_CONCURRENT_MODIFICATION",
-                    "AGENTS.md changed after bootstrap read it; the managed policy was not overwritten",
-                    details={
-                        "path": str(agents_path),
-                        "expected_exists": base_state[0],
-                        "expected_sha256": base_state[1],
-                        "observed_exists": current_state[0],
-                        "observed_sha256": current_state[1],
-                    },
-                )
+                if current_state != base_state:
+                    raise WorkforceError(
+                        "AGENTS_POLICY_CONCURRENT_MODIFICATION",
+                        "AGENTS.md changed after the upgrade cutover was prepared; the managed policy was not overwritten",
+                        details={
+                            "path": str(agents_path),
+                            "expected_exists": base_state[0],
+                            "expected_sha256": base_state[1],
+                            "observed_exists": current_state[0],
+                            "observed_sha256": current_state[1],
+                        },
+                    )
+            else:
+                # A bootstrap section is recoverable only while AGENTS.md is
+                # byte-for-byte the file observed before the SQL commit.  A
+                # malformed or foreign managed section is never overwritten.
+                try:
+                    merged_agents, rendered_hash = merge_shared_policy(
+                        current_agents,
+                        template,
+                        expected_previous_hash=None,
+                        expected_previous_template_id=organization["template_id"],
+                        expected_previous_template_version=organization["template_version"],
+                    )
+                except OrganizationTemplateError as exc:
+                    raise self._translate_template_error(exc) from exc
+                base_state = self._organization_agents_base_state()
+                if base_state is None:
+                    raise WorkforceError(
+                        "AGENTS_POLICY_RECOVERY_UNSAFE",
+                        "The managed AGENTS.md section is missing and no bootstrap base fingerprint exists",
+                        details={"path": str(agents_path)},
+                    )
+                if current_state != base_state:
+                    raise WorkforceError(
+                        "AGENTS_POLICY_CONCURRENT_MODIFICATION",
+                        "AGENTS.md changed after bootstrap read it; the managed policy was not overwritten",
+                        details={
+                            "path": str(agents_path),
+                            "expected_exists": base_state[0],
+                            "expected_sha256": base_state[1],
+                            "observed_exists": current_state[0],
+                            "observed_sha256": current_state[1],
+                        },
+                    )
             if rendered_hash != organization["agents_section_hash"]:
                 raise WorkforceError(
                     "ORGANIZATION_DERIVED_SOURCE_INVALID",
@@ -3841,11 +3936,25 @@ class Workforce:
         role_templates = {role["alias"]: role for role in snapshot["roles"]}
         agents_path = self.project_root / "AGENTS.md"
         try:
-            existing_agents = agents_path.read_text(encoding="utf-8")
+            agents_state = _file_content_state(agents_path)
+            if agents_state[0] and agents_state[1] is None:
+                raise OSError("AGENTS.md is not a regular UTF-8 file")
+            existing_agents = (
+                agents_path.read_bytes().decode("utf-8") if agents_state[0] else ""
+            )
             loaded_template = self.template_repository.load(
                 version["template_id"], version["template_version"]
             )
-            merged_agents, agents_hash = merge_shared_policy(
+            if loaded_template.template_hash != version["template_hash"]:
+                raise WorkforceError(
+                    "ORGANIZATION_TEMPLATE_DRIFT",
+                    "The installed target template changed while the upgrade was awaiting confirmation",
+                    details={
+                        "expected_hash": version["template_hash"],
+                        "observed_hash": loaded_template.template_hash,
+                    },
+                )
+            _merged_agents, agents_hash = merge_shared_policy(
                 existing_agents,
                 loaded_template,
                 expected_previous_hash=organization["agents_section_hash"],
@@ -3856,6 +3965,35 @@ class Workforce:
             raise self._translate_template_error(exc) from exc
         except (OSError, UnicodeError) as exc:
             raise WorkforceError("AGENTS_POLICY_UNREADABLE", "AGENTS.md could not be read") from exc
+
+        connection.execute(
+            """
+            INSERT INTO project_settings(key, value_json, updated_at)
+            VALUES ('organization_agents_upgrade_state', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                           updated_at = excluded.updated_at
+            """,
+            (
+                json_dumps(
+                    {
+                        "organization_id": organization["organization_id"],
+                        "from_organization_version": organization[
+                            "current_organization_version"
+                        ],
+                        "to_organization_version": upgrade["to_organization_version"],
+                        "from_template_id": active_version["template_id"],
+                        "from_template_version": active_version["template_version"],
+                        "from_agents_section_hash": organization["agents_section_hash"],
+                        "to_template_id": version["template_id"],
+                        "to_template_version": version["template_version"],
+                        "to_agents_section_hash": agents_hash,
+                        "base_exists": agents_state[0],
+                        "base_sha256": agents_state[1],
+                    }
+                ),
+                now,
+            ),
+        )
 
         for row in confirmations:
             if row["handbook_hash"] != row["current_handbook_hash"]:
@@ -3873,10 +4011,6 @@ class Workforce:
                         row["file_path"],
                         now,
                     ),
-                )
-                atomic_write_text(
-                    self._managed_path(row["file_path"], label="handbook"),
-                    json.dumps(json.loads(row["body_json"]), ensure_ascii=False, indent=2) + "\n",
                 )
                 connection.execute(
                     """
@@ -3971,10 +4105,6 @@ class Workforce:
                 """,
                 (new_id("job"), organization["organization_id"], slot_id, role_template["batch"], now, now),
             )
-            atomic_write_text(
-                self._managed_path(handbook_path, label="handbook"),
-                json.dumps(handbook, ensure_ascii=False, indent=2) + "\n",
-            )
 
         target_ownership = snapshot["default_ownership"]
         target_ownership_hash = content_hash(target_ownership)
@@ -4006,7 +4136,6 @@ class Workforce:
                 ),
             )
 
-        atomic_write_text(agents_path, merged_agents)
         connection.execute(
             """
             UPDATE organization_versions SET status = 'SUPERSEDED'
@@ -4063,6 +4192,18 @@ class Workforce:
         return True
 
     def role_handbook_sync_template(
+        self, *, session_id: str, command_id: str
+    ) -> dict[str, Any]:
+        result = self._role_handbook_sync_template_transaction(
+            session_id=session_id, command_id=command_id
+        )
+        # A committed SQLite cutover is authoritative.  Materialization runs
+        # after the transaction and is repeated for a durable command replay.
+        self._repair_organization_derived_files()
+        self.render_views()
+        return result
+
+    def _role_handbook_sync_template_transaction(
         self, *, session_id: str, command_id: str
     ) -> dict[str, Any]:
         command_id = self._normalize_command_id(command_id)
@@ -4198,7 +4339,6 @@ class Workforce:
                     now,
                 ),
             )
-        self.render_views()
         return result
 
     @staticmethod

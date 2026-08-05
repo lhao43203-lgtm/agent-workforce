@@ -6,7 +6,9 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import agent_workforce.service as service_module
 from agent_workforce.organization import TemplateRepository
 from agent_workforce.service import Workforce, WorkforceError
 
@@ -210,6 +212,130 @@ class OrganizationUpgradeTests(unittest.TestCase):
         self.assertTrue(final["organization_committed"])
         self.assertNotEqual(replacement["active_employee_id"], original)
         self.assertEqual(self.workforce.organization_status()["template_version"], 2)
+
+    def test_final_sync_file_failure_reconcile_uses_exact_prior_agents_cas(self):
+        staged = self._initiate_upgrade()
+        aliases = list(self.sessions)
+        final_alias = aliases[-1]
+        for alias in aliases[:-1]:
+            self.workforce.role_handbook_sync_template(
+                session_id=self.sessions[alias], command_id=f"recovery-sync-{alias}"
+            )
+        agents_path = self.project / "AGENTS.md"
+        prior_agents = agents_path.read_bytes()
+        real_write = service_module.atomic_write_text
+        write_calls = 0
+
+        def fail_first_publication(path, text, **kwargs):
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == 1:
+                raise OSError("injected upgrade publication failure")
+            return real_write(path, text, **kwargs)
+
+        final_command = f"recovery-sync-{final_alias}"
+        with patch.object(
+            service_module, "atomic_write_text", side_effect=fail_first_publication
+        ):
+            with self.assertRaisesRegex(OSError, "upgrade publication"):
+                self.workforce.role_handbook_sync_template(
+                    session_id=self.sessions[final_alias], command_id=final_command
+                )
+
+        connection = self.workforce.database.connection
+        status = self.workforce.organization_status()
+        self.assertEqual(status["organization_version"], 2)
+        self.assertEqual(status["template_version"], 2)
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM organization_versions WHERE status = 'ACTIVE'"
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM organization_upgrades WHERE upgrade_id = ? AND status = 'COMMITTED'",
+                (staged["upgrade_id"],),
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(agents_path.read_bytes(), prior_agents)
+
+        manually_changed = prior_agents + b"\n# concurrent manual edit\n"
+        agents_path.write_bytes(manually_changed)
+        blocked = self.workforce.reconcile()
+        self.assertIn(
+            "AGENTS_POLICY_CONCURRENT_MODIFICATION",
+            {item.get("code") for item in blocked["errors"]},
+        )
+        self.assertEqual(agents_path.read_bytes(), manually_changed)
+
+        agents_path.write_bytes(prior_agents)
+        recovered = self.workforce.reconcile()
+        self.assertEqual(recovered["organization_derived_file_issues"], [])
+        self.assertIn("AGENTS.md", recovered["repaired_organization_files"])
+        self.assertIn("version=2", agents_path.read_text(encoding="utf-8"))
+        doctor = self.workforce.doctor()
+        self.assertEqual(doctor["database_status"], "PASS")
+        self.assertEqual(doctor["organization_derived_file_issues"], [])
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM organization_versions WHERE organization_id = ?",
+                (status["organization_id"],),
+            ).fetchone()[0],
+            2,
+        )
+
+    def test_final_sync_response_interruption_replays_without_second_cutover(self):
+        staged = self._initiate_upgrade()
+        aliases = list(self.sessions)
+        final_alias = aliases[-1]
+        for alias in aliases[:-1]:
+            self.workforce.role_handbook_sync_template(
+                session_id=self.sessions[alias], command_id=f"response-sync-{alias}"
+            )
+        final_command = f"response-sync-{final_alias}"
+
+        with patch.object(
+            self.workforce,
+            "render_views",
+            side_effect=OSError("injected response interruption"),
+        ):
+            with self.assertRaisesRegex(OSError, "response interruption"):
+                self.workforce.role_handbook_sync_template(
+                    session_id=self.sessions[final_alias], command_id=final_command
+                )
+
+        connection = self.workforce.database.connection
+        before = self.workforce.organization_status()
+        self.assertEqual(before["organization_version"], 2)
+        replay = self.workforce.role_handbook_sync_template(
+            session_id=self.sessions[final_alias], command_id=final_command
+        )
+
+        self.assertTrue(replay["organization_committed"])
+        self.assertEqual(replay["upgrade_id"], staged["upgrade_id"])
+        self.assertEqual(self.workforce.organization_status()["organization_version"], 2)
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM organization_versions WHERE organization_id = ?",
+                (before["organization_id"],),
+            ).fetchone()[0],
+            2,
+        )
+        self.assertEqual(
+            connection.execute(
+                """
+                SELECT COUNT(*) FROM organization_command_results
+                WHERE scope_id = ? AND command_id = ?
+                """,
+                (before["organization_id"], final_command),
+            ).fetchone()[0],
+            1,
+        )
+        doctor = self.workforce.doctor()
+        self.assertEqual(doctor["database_status"], "PASS")
+        self.assertEqual(doctor["organization_derived_file_issues"], [])
 
 
 if __name__ == "__main__":
