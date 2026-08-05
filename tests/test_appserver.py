@@ -547,7 +547,7 @@ class CodexPlatformAdapterTests(unittest.TestCase):
                 {
                     "cwd": str(Path(".").resolve()),
                     "approvalPolicy": "never",
-                    "sandbox": "workspace-write",
+                    "sandbox": "workspaceWrite",
                 },
             )
             self.assertEqual(

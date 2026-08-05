@@ -389,7 +389,7 @@ class AppServerClient:
         cwd: str | os.PathLike[str],
         approval_policy: str = "never",
         model: str | None = None,
-        sandbox: Any = "workspace-write",
+        sandbox: Any = "workspaceWrite",
         extra: Mapping[str, Any] | None = None,
         timeout: float | None = None,
     ) -> Any:
