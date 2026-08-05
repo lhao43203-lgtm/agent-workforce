@@ -259,14 +259,17 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
         session_id: str | None = None,
         session_ids: list[str] | None = None,
         worker_args: tuple[Any, ...] = (),
+        process_count: int = PROCESS_COUNT,
     ) -> list[dict[str, Any]]:
+        if process_count < 1:
+            raise ValueError("process_count must be positive")
         if session_ids is None:
             if session_id is None:
                 raise ValueError("session_id or session_ids is required")
-            resolved_session_ids = [session_id] * PROCESS_COUNT
+            resolved_session_ids = [session_id] * process_count
         else:
-            if len(session_ids) != PROCESS_COUNT:
-                raise ValueError(f"expected {PROCESS_COUNT} session IDs")
+            if len(session_ids) != process_count:
+                raise ValueError(f"expected {process_count} session IDs")
             resolved_session_ids = session_ids
 
         context = multiprocessing.get_context("spawn")
@@ -284,7 +287,7 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                 ),
                 name=f"workforce-racer-{index:02d}",
             )
-            for index in range(PROCESS_COUNT)
+            for index in range(process_count)
         ]
 
         try:
@@ -294,7 +297,7 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
 
             results: list[dict[str, Any]] = []
             deadline = time.monotonic() + WORKER_TIMEOUT_SECONDS
-            while len(results) < PROCESS_COUNT and time.monotonic() < deadline:
+            while len(results) < process_count and time.monotonic() < deadline:
                 try:
                     results.append(output_queue.get(timeout=0.25))
                 except queue.Empty:
@@ -320,8 +323,8 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
             self.assertFalse(exit_failures, f"workers exited abnormally: {exit_failures}")
             self.assertEqual(
                 len(results),
-                PROCESS_COUNT,
-                f"expected {PROCESS_COUNT} worker reports, got {len(results)}",
+                process_count,
+                f"expected {process_count} worker reports, got {len(results)}",
             )
             failures = [result for result in results if not result.get("ok")]
             self.assertFalse(failures, f"worker failures: {failures}")
@@ -702,7 +705,9 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
             finally:
                 verifier.close()
 
-    def test_32_fresh_tasks_activate_one_organization_slot_once(self) -> None:
+    def _assert_fresh_tasks_activate_one_organization_slot_once(
+        self, process_count: int
+    ) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             project_root = Path(temporary_directory)
             workforce = Workforce(project_root)
@@ -710,23 +715,40 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
             workforce.organization_bootstrap(
                 template_id="enterprise-web-saas-14",
                 template_version=1,
-                command_id="bootstrap-slot-race",
+                command_id=f"bootstrap-slot-race-{process_count}",
                 session_id="thread-controller",
             )
             slot = workforce.organization_status()["slots"][0]
             workforce.close()
-            session_ids = [f"thread-slot-racer-{index:02d}" for index in range(PROCESS_COUNT)]
+            session_ids = [
+                f"thread-slot-racer-{process_count}-{index:02d}"
+                for index in range(process_count)
+            ]
 
             reports = self._run_competitors(
                 _ticket_and_claim_same_organization_slot,
                 project_root=project_root,
                 session_ids=session_ids,
                 worker_args=(slot["slot_id"],),
+                process_count=process_count,
             )
 
             winners = [report for report in reports if report["claimed"]]
+            fenced = [report for report in reports if not report["claimed"]]
             self.assertEqual(len(winners), 1)
+            self.assertEqual(len(fenced), process_count - 1)
             self.assertEqual(len({winner["employee_id"] for winner in winners}), 1)
+            self.assertTrue(
+                all(
+                    report["conflict_code"]
+                    in {
+                        "ORGANIZATION_ONBOARDING_IN_PROGRESS",
+                        "ORGANIZATION_SLOT_ALREADY_ACTIVE",
+                        "ORGANIZATION_SLOT_NOT_AVAILABLE",
+                    }
+                    for report in fenced
+                )
+            )
             verifier = Workforce(project_root)
             try:
                 connection = verifier.database.connection
@@ -735,20 +757,73 @@ class WorkforceMultiprocessConcurrencyTests(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual(role["status"], "ACTIVE")
                 self.assertEqual(role["active_employee_id"], winners[0]["employee_id"])
-                self.assertEqual(connection.execute(
-                    "SELECT COUNT(*) FROM employees WHERE role_id = ? AND status = 'ACTIVE'",
-                    (slot["role_id"],),
-                ).fetchone()[0], 1)
-                self.assertEqual(connection.execute(
-                    "SELECT COUNT(*) FROM employee_sessions WHERE status = 'ACTIVE' AND employee_id = ?",
-                    (winners[0]["employee_id"],),
-                ).fetchone()[0], 1)
+                self.assertEqual(role["routing_epoch"], 1)
+                active_slot = connection.execute(
+                    "SELECT * FROM organization_slots WHERE slot_id = ?",
+                    (slot["slot_id"],),
+                ).fetchone()
+                self.assertEqual(active_slot["status"], "ACTIVE")
+                self.assertEqual(
+                    active_slot["current_employee_id"], winners[0]["employee_id"]
+                )
+                self.assertEqual(
+                    connection.execute(
+                        """
+                        SELECT COUNT(*) FROM employees
+                        WHERE role_id = ? AND status = 'ACTIVE'
+                        """,
+                        (slot["role_id"],),
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM employees WHERE role_id = ?",
+                        (slot["role_id"],),
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        """
+                        SELECT COUNT(*) FROM employee_sessions
+                        WHERE status = 'ACTIVE' AND employee_id = ?
+                        """,
+                        (winners[0]["employee_id"],),
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        """
+                        SELECT COUNT(*) FROM audit_events
+                        WHERE event_type = 'ORGANIZATION_SLOT_ACTIVATED' AND role_id = ?
+                        """,
+                        (slot["role_id"],),
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        """
+                        SELECT COUNT(*) FROM organization_command_results
+                        WHERE command_type = 'ROLE_TEMPLATE_CLAIM'
+                        """
+                    ).fetchone()[0],
+                    1,
+                )
                 self.assertEqual(
                     verifier.database.integrity(),
                     {"foreign_key_violations": [], "integrity": "ok"},
                 )
             finally:
                 verifier.close()
+
+    def test_32_fresh_tasks_activate_one_organization_slot_once(self) -> None:
+        self._assert_fresh_tasks_activate_one_organization_slot_once(PROCESS_COUNT)
+
+    def test_64_fresh_tasks_activate_one_organization_slot_once(self) -> None:
+        self._assert_fresh_tasks_activate_one_organization_slot_once(64)
 
 
 if __name__ == "__main__":
