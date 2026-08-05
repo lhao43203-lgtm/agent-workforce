@@ -16,6 +16,11 @@ from typing import Any
 
 from .archive import PortableArchiveBuilder
 from .db import Database, SCHEMA_VERSION, SchemaVersionError, json_dumps
+from .organization import (
+    OrganizationTemplateError,
+    TemplateRepository,
+    merge_shared_policy,
+)
 
 
 TASK_STATUSES = {"BACKLOG", "READY", "IN_PROGRESS", "BLOCKED", "DONE", "CANCELLED"}
@@ -376,6 +381,7 @@ class Workforce:
         *,
         device_id: str | None = None,
         device_state_root: str | Path | None = None,
+        template_root: str | Path | None = None,
     ):
         self.project_root = Path(project_root).resolve()
         self.state_root = self.project_root / ".agent-workforce"
@@ -392,6 +398,11 @@ class Workforce:
         )
         self.device_state_root = _validate_device_state_root(
             self.project_root, configured_device_state_root
+        )
+        self.template_repository = (
+            TemplateRepository(template_root)
+            if template_root is not None
+            else TemplateRepository.default()
         )
         self.database: Database | None = None
         self._ownership_bypass_depth = 0
@@ -447,6 +458,28 @@ class Workforce:
             try:
                 database.write_guard = self._assert_project_writable
                 self._bootstrap_project_ownership()
+                if not sealed_export and previous_schema_version < SCHEMA_VERSION:
+                    marker_path = self.state_root / "project.json"
+                    try:
+                        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+                        raise WorkforceError(
+                            "PROJECT_MARKER_INVALID",
+                            "project.json is unreadable after the database schema upgrade",
+                            details={"path": str(marker_path)},
+                        ) from exc
+                    if not isinstance(marker, dict):
+                        raise WorkforceError(
+                            "PROJECT_MARKER_INVALID",
+                            "project.json must contain an object",
+                            details={"path": str(marker_path)},
+                        )
+                    marker["schema_version"] = SCHEMA_VERSION
+                    marker["updated_at"] = utc_now()
+                    atomic_write_text(
+                        marker_path,
+                        json.dumps(marker, ensure_ascii=False, indent=2) + "\n",
+                    )
                 if sealed_export:
                     try:
                         marker_state = json.loads(
@@ -2251,6 +2284,529 @@ class Workforce:
             raise WorkforceError("ROLE_NOT_FOUND", f"Unknown role: {address}")
         return row
 
+    @staticmethod
+    def _translate_template_error(error: OrganizationTemplateError) -> WorkforceError:
+        return WorkforceError(error.code, error.message, details=error.details)
+
+    def organization_template_list(self) -> list[dict[str, Any]]:
+        try:
+            return self.template_repository.list_templates()
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+
+    def organization_template_show(
+        self, template_id: str, template_version: int
+    ) -> dict[str, Any]:
+        try:
+            return self.template_repository.show(template_id, template_version)
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+
+    @staticmethod
+    def _replay_organization_command(
+        connection: sqlite3.Connection,
+        *,
+        scope_id: str,
+        command_id: str,
+        command_type: str,
+        payload_hash: str,
+    ) -> dict[str, Any] | None:
+        existing = connection.execute(
+            """
+            SELECT command_type, payload_hash, result_json
+            FROM organization_command_results
+            WHERE scope_id = ? AND command_id = ?
+            """,
+            (scope_id, command_id),
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["command_type"] != command_type or existing["payload_hash"] != payload_hash:
+            raise WorkforceError(
+                "IDEMPOTENCY_CONFLICT",
+                "The command_id was already used with a different organization command or payload",
+                details={
+                    "command_id": command_id,
+                    "existing_command_type": existing["command_type"],
+                    "requested_command_type": command_type,
+                },
+            )
+        try:
+            result = json.loads(existing["result_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise WorkforceError(
+                "COMMAND_RESULT_CORRUPT",
+                "The persisted organization command result is invalid",
+                details={"command_id": command_id},
+            ) from exc
+        if not isinstance(result, dict):
+            raise WorkforceError(
+                "COMMAND_RESULT_CORRUPT",
+                "The persisted organization command result is invalid",
+                details={"command_id": command_id},
+            )
+        return result
+
+    @staticmethod
+    def _store_organization_command(
+        connection: sqlite3.Connection,
+        *,
+        scope_id: str,
+        command_id: str,
+        command_type: str,
+        payload_hash: str,
+        result: dict[str, Any],
+        created_at: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO organization_command_results(
+                scope_id, command_id, command_type, payload_hash, result_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope_id,
+                command_id,
+                command_type,
+                payload_hash,
+                json_dumps(result),
+                created_at,
+            ),
+        )
+
+    @staticmethod
+    def _template_handbook(
+        role: dict[str, Any], *, template_id: str, template_version: int, template_hash: str
+    ) -> dict[str, Any]:
+        return {
+            "template_provenance": {
+                "template_id": template_id,
+                "template_version": template_version,
+                "template_hash": template_hash,
+                "role_alias": role["alias"],
+            },
+            "mission": role["mission"],
+            "responsibilities": role["responsibilities"],
+            "decision_rights": role["decision_rights"],
+            "boundaries": role["boundaries"],
+            "write_scopes": role["write_scopes"],
+            "collaboration": role["collaboration"],
+            "quality_gates": role["quality_gates"],
+            "handoff_requirements": role["handoff_requirements"],
+        }
+
+    def organization_bootstrap(
+        self,
+        *,
+        template_id: str,
+        template_version: int,
+        command_id: str,
+        session_id: str,
+    ) -> dict[str, Any]:
+        database = self._db()
+        command_id = self._normalize_command_id(command_id)
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise WorkforceError("IDENTITY_REQUIRED", "A current root task identity is required")
+        try:
+            template = self.template_repository.load(template_id, template_version)
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+
+        ownership = database.connection.execute(
+            "SELECT project_id FROM project_ownership WHERE singleton_id = 1"
+        ).fetchone()
+        if ownership is None:
+            raise WorkforceError("PROJECT_OWNERSHIP_INVALID", "Project ownership is missing")
+        scope_id = ownership["project_id"]
+        payload = {
+            "template_id": template_id,
+            "template_version": template_version,
+            "template_hash": template.template_hash,
+            "session_id": session_id,
+        }
+        payload_digest = content_hash(payload)
+        now = utc_now()
+
+        agents_path = self.project_root / "AGENTS.md"
+        try:
+            existing_agents = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
+            merged_agents, agents_section_hash = merge_shared_policy(
+                existing_agents, template, expected_previous_hash=None
+            )
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+        except (OSError, UnicodeError) as exc:
+            raise WorkforceError(
+                "AGENTS_POLICY_UNREADABLE", "AGENTS.md could not be read", details={"path": str(agents_path)}
+            ) from exc
+
+        role_records: list[dict[str, Any]] = []
+        for role in template.snapshot["roles"]:
+            role_id = new_id("role")
+            handbook = self._template_handbook(
+                role,
+                template_id=template_id,
+                template_version=template_version,
+                template_hash=template.template_hash,
+            )
+            handbook_body = json_dumps(handbook)
+            role_records.append(
+                {
+                    "role": role,
+                    "role_id": role_id,
+                    "slot_id": new_id("slot"),
+                    "job_id": new_id("job"),
+                    "handbook": handbook,
+                    "handbook_body": handbook_body,
+                    "handbook_hash": content_hash(handbook_body),
+                    "handbook_relative": f"handbooks/{role_id}/v1.json",
+                }
+            )
+
+        with database.immediate() as connection:
+            replay = self._replay_organization_command(
+                connection,
+                scope_id=scope_id,
+                command_id=command_id,
+                command_type="ORG_BOOTSTRAP",
+                payload_hash=payload_digest,
+            )
+            if replay is not None:
+                return replay
+            if connection.execute(
+                "SELECT 1 FROM employee_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone() is not None:
+                raise WorkforceError(
+                    "SESSION_ALREADY_BOUND", "Organization bootstrap requires an unbound root task"
+                )
+            configured = connection.execute(
+                """
+                SELECT organization_id FROM project_organization WHERE singleton_id = 1
+                """
+            ).fetchone()
+            if configured is not None:
+                raise WorkforceError(
+                    "ORGANIZATION_TEMPLATE_CONFLICT",
+                    "This project already adopted an organization template",
+                    details={"organization_id": configured["organization_id"]},
+                )
+            counts = {
+                table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("roles", "employees", "tasks")
+            }
+            if any(counts.values()):
+                raise WorkforceError(
+                    "ORGANIZATION_NOT_EMPTY",
+                    "Organization bootstrap requires a project with no existing workforce records",
+                    details=counts,
+                )
+
+            organization_id = new_id("org")
+            connection.execute(
+                """
+                INSERT INTO organizations(
+                    organization_id, template_id, status, current_organization_version,
+                    ownership_status, ownership_revision, agents_section_hash, created_at, updated_at
+                ) VALUES (?, ?, 'ONBOARDING', 1, 'DRAFT', 1, ?, ?, ?)
+                """,
+                (organization_id, template_id, agents_section_hash, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO project_organization(singleton_id, organization_id, created_at, updated_at)
+                VALUES (1, ?, ?, ?)
+                """,
+                (organization_id, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO organization_versions(
+                    organization_id, organization_version, template_id, template_version,
+                    template_hash, snapshot_json, status, created_at, activated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                """,
+                (
+                    organization_id,
+                    template_id,
+                    template_version,
+                    template.template_hash,
+                    json_dumps(template.snapshot),
+                    now,
+                    now,
+                ),
+            )
+            ownership_body = template.snapshot["default_ownership"]
+            connection.execute(
+                """
+                INSERT INTO organization_ownership_policies(
+                    organization_id, revision, status, body_json, content_hash,
+                    approvals_json, created_at
+                ) VALUES (?, 1, 'DRAFT', ?, ?, '[]', ?)
+                """,
+                (
+                    organization_id,
+                    json_dumps(ownership_body),
+                    content_hash(ownership_body),
+                    now,
+                ),
+            )
+            mode_row = connection.execute(
+                "SELECT value_json FROM project_settings WHERE key = 'mode'"
+            ).fetchone()
+            mode = json.loads(mode_row["value_json"]) if mode_row is not None else "fallback"
+            for record in role_records:
+                role = record["role"]
+                connection.execute(
+                    """
+                    INSERT INTO roles(
+                        role_id, alias, display_name, status, active_employee_id,
+                        routing_epoch, work_revision, handbook_version, handbook_hash,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, 'PAUSED', NULL, 1, 0, 1, ?, ?, ?)
+                    """,
+                    (
+                        record["role_id"],
+                        role["alias"],
+                        role["display_name"],
+                        record["handbook_hash"],
+                        now,
+                        now,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO handbook_versions(
+                        role_id, version, body_json, content_hash, file_path, created_at
+                    ) VALUES (?, 1, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["role_id"],
+                        record["handbook_body"],
+                        record["handbook_hash"],
+                        record["handbook_relative"],
+                        now,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO organization_slots(
+                        slot_id, organization_id, alias, role_id, batch_no, status,
+                        expected_template_version, expected_handbook_hash,
+                        row_version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'MISSING', ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        record["slot_id"],
+                        organization_id,
+                        role["alias"],
+                        record["role_id"],
+                        role["batch"],
+                        template_version,
+                        record["handbook_hash"],
+                        now,
+                        now,
+                    ),
+                )
+                initial_job_status = (
+                    "WAITING_MANUAL" if mode != "auto" else ("PENDING" if role["batch"] == 1 else "BLOCKED")
+                )
+                connection.execute(
+                    """
+                    INSERT INTO organization_onboarding_jobs(
+                        onboarding_job_id, organization_id, slot_id, batch_no, status,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["job_id"],
+                        organization_id,
+                        record["slot_id"],
+                        role["batch"],
+                        initial_job_status,
+                        now,
+                        now,
+                    ),
+                )
+                if mode == "auto" and role["batch"] == 1:
+                    connection.execute(
+                        """
+                        INSERT INTO outbox_actions(
+                            action_id, action_type, aggregate_id, idempotency_key,
+                            payload_json, status, available_at, created_at, updated_at
+                        ) VALUES (?, 'ONBOARD_ROLE_SLOT', ?, ?, ?, 'PENDING', ?, ?, ?)
+                        """,
+                        (
+                            new_id("action"),
+                            record["slot_id"],
+                            f"organization-onboard:{record['slot_id']}",
+                            json_dumps(
+                                {
+                                    "organization_id": organization_id,
+                                    "slot_id": record["slot_id"],
+                                    "onboarding_job_id": record["job_id"],
+                                }
+                            ),
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+                atomic_write_text(
+                    self._managed_path(record["handbook_relative"], label="handbook"),
+                    json.dumps(record["handbook"], ensure_ascii=False, indent=2) + "\n",
+                )
+            atomic_write_text(agents_path, merged_agents)
+            result = {
+                "organization_id": organization_id,
+                "template_id": template_id,
+                "template_version": template_version,
+                "template_hash": template.template_hash,
+                "status": "ONBOARDING",
+                "ownership_status": "DRAFT",
+                "missing_roles": 14,
+                "slots": [
+                    {
+                        "slot_id": record["slot_id"],
+                        "role_id": record["role_id"],
+                        "alias": record["role"]["alias"],
+                        "batch": record["role"]["batch"],
+                    }
+                    for record in role_records
+                ],
+            }
+            self._store_organization_command(
+                connection,
+                scope_id=scope_id,
+                command_id=command_id,
+                command_type="ORG_BOOTSTRAP",
+                payload_hash=payload_digest,
+                result=result,
+                created_at=now,
+            )
+            connection.execute(
+                """
+                INSERT INTO audit_events(audit_id, event_type, details_json, created_at)
+                VALUES (?, 'ORGANIZATION_BOOTSTRAPPED', ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    json_dumps(
+                        {
+                            "organization_id": organization_id,
+                            "template_id": template_id,
+                            "template_version": template_version,
+                            "template_hash": template.template_hash,
+                            "command_id": command_id,
+                        }
+                    ),
+                    now,
+                ),
+            )
+        self.render_views()
+        return result
+
+    def organization_status(self) -> dict[str, Any]:
+        connection = self._db().connection
+        organization = connection.execute(
+            """
+            SELECT organization.*, version.template_version, version.template_hash,
+                   version.snapshot_json
+            FROM project_organization AS project
+            JOIN organizations AS organization ON organization.organization_id = project.organization_id
+            JOIN organization_versions AS version
+              ON version.organization_id = organization.organization_id
+             AND version.organization_version = organization.current_organization_version
+            WHERE project.singleton_id = 1
+            """
+        ).fetchone()
+        if organization is None:
+            raise WorkforceError("ORGANIZATION_NOT_CONFIGURED", "No organization template is configured")
+        slots = connection.execute(
+            """
+            SELECT slot.slot_id, slot.alias, slot.batch_no, slot.status AS slot_status,
+                   slot.expected_template_version, slot.expected_handbook_hash, slot.row_version,
+                   role.role_id, role.status AS role_status, role.active_employee_id,
+                   role.handbook_version, role.handbook_hash, role.routing_epoch,
+                   employee.status AS employee_status
+            FROM organization_slots AS slot
+            JOIN roles AS role ON role.role_id = slot.role_id
+            LEFT JOIN employees AS employee ON employee.employee_id = role.active_employee_id
+            WHERE slot.organization_id = ?
+            ORDER BY slot.batch_no, role.created_at, slot.slot_id
+            """,
+            (organization["organization_id"],),
+        ).fetchall()
+        rendered_slots: list[dict[str, Any]] = []
+        missing = 0
+        for row in slots:
+            active = (
+                row["slot_status"] == "ACTIVE"
+                and row["role_status"] == "ACTIVE"
+                and row["active_employee_id"] is not None
+                and row["employee_status"] == "ACTIVE"
+            )
+            if active:
+                state = "ACTIVE"
+            elif row["slot_status"] == "PROVISIONING":
+                state = "PROVISIONING"
+            else:
+                state = "MISSING"
+            if state != "ACTIVE":
+                missing += 1
+            rendered_slots.append(
+                {
+                    "slot_id": row["slot_id"],
+                    "alias": row["alias"],
+                    "batch": row["batch_no"],
+                    "state": state,
+                    "role_id": row["role_id"],
+                    "employee_id": row["active_employee_id"],
+                    "routing_epoch": row["routing_epoch"],
+                    "handbook_version": row["handbook_version"],
+                    "handbook_hash": row["handbook_hash"],
+                    "template_drift": row["handbook_hash"] != row["expected_handbook_hash"],
+                    "row_version": row["row_version"],
+                }
+            )
+        ownership = connection.execute(
+            """
+            SELECT revision, status, content_hash, body_json
+            FROM organization_ownership_policies
+            WHERE organization_id = ? AND revision = ?
+            """,
+            (organization["organization_id"], organization["ownership_revision"]),
+        ).fetchone()
+        upgrade = (
+            connection.execute(
+                "SELECT * FROM organization_upgrades WHERE upgrade_id = ?",
+                (organization["pending_upgrade_id"],),
+            ).fetchone()
+            if organization["pending_upgrade_id"]
+            else None
+        )
+        return {
+            "organization_id": organization["organization_id"],
+            "template_id": organization["template_id"],
+            "template_version": organization["template_version"],
+            "template_hash": organization["template_hash"],
+            "organization_version": organization["current_organization_version"],
+            "status": organization["status"],
+            "ownership": {
+                "status": organization["ownership_status"],
+                "revision": organization["ownership_revision"],
+                "hash": ownership["content_hash"] if ownership is not None else None,
+                "entries": json.loads(ownership["body_json"]) if ownership is not None else [],
+            },
+            "agents_section_hash": organization["agents_section_hash"],
+            "missing_roles": missing,
+            "current_batch": min(
+                (slot["batch"] for slot in rendered_slots if slot["state"] != "ACTIVE"),
+                default=None,
+            ),
+            "upgrade": dict(upgrade) if upgrade is not None else None,
+            "slots": rendered_slots,
+        }
+
     def register_role(
         self,
         *,
@@ -2260,6 +2816,13 @@ class Workforce:
         session_id: str,
     ) -> dict[str, Any]:
         database = self._db()
+        if database.connection.execute(
+            "SELECT 1 FROM project_organization WHERE singleton_id = 1"
+        ).fetchone() is not None:
+            raise WorkforceError(
+                "ORGANIZATION_TEMPLATE_ENFORCED",
+                "Template projects must fill approved organization slots; ordinary role registration is disabled",
+            )
         alias = self._validate_alias(alias)
         display_name = display_name.strip()
         if not display_name or len(display_name) > 256:
@@ -6803,6 +7366,41 @@ class Workforce:
             atomic_write_text(
                 self.state_root / "views" / "task-table.md",
                 "\n".join(task_lines) + "\n",
+            )
+
+            try:
+                organization = self.organization_status()
+            except WorkforceError as exc:
+                if exc.code != "ORGANIZATION_NOT_CONFIGURED":
+                    raise
+                organization_lines = [
+                    "# Organization Status",
+                    "",
+                    "No organization template is configured.",
+                ]
+            else:
+                organization_lines = [
+                    "# Organization Status",
+                    "",
+                    f"- Organization ID: `{organization['organization_id']}`",
+                    f"- Template: `{organization['template_id']}` v{organization['template_version']}",
+                    f"- Template hash: `{organization['template_hash']}`",
+                    f"- Status: `{organization['status']}`",
+                    f"- Ownership: `{organization['ownership']['status']}` revision {organization['ownership']['revision']}",
+                    f"- Missing roles: {organization['missing_roles']}",
+                    "",
+                    "| Batch | Slot ID | Alias | Role ID | Employee ID | State | Handbook | Drift |",
+                    "|---:|---|---|---|---|---|---|---|",
+                ]
+                for slot in organization["slots"]:
+                    organization_lines.append(
+                        f"| {slot['batch']} | {slot['slot_id']} | {slot['alias']} | {slot['role_id']} | "
+                        f"{slot['employee_id'] or ''} | {slot['state']} | v{slot['handbook_version']} | "
+                        f"{'YES' if slot['template_drift'] else 'NO'} |"
+                    )
+            atomic_write_text(
+                self.state_root / "views" / "organization-status.md",
+                "\n".join(organization_lines) + "\n",
             )
     @staticmethod
     def _assert_outbox_lease(

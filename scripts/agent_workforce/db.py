@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 SCHEMA = """
@@ -111,6 +111,154 @@ CREATE TABLE IF NOT EXISTS employee_sessions (
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_session_per_employee
 ON employee_sessions(employee_id) WHERE status = 'ACTIVE';
+
+CREATE TABLE IF NOT EXISTS organizations (
+    organization_id TEXT PRIMARY KEY,
+    template_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ONBOARDING', 'ACTIVE', 'UPGRADING', 'DEGRADED')),
+    current_organization_version INTEGER NOT NULL CHECK (current_organization_version >= 1),
+    pending_upgrade_id TEXT,
+    ownership_status TEXT NOT NULL CHECK (ownership_status IN ('DRAFT', 'FINAL')),
+    ownership_revision INTEGER NOT NULL CHECK (ownership_revision >= 1),
+    agents_section_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_organization (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    organization_id TEXT NOT NULL UNIQUE REFERENCES organizations(organization_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS organization_versions (
+    organization_id TEXT NOT NULL REFERENCES organizations(organization_id) ON DELETE RESTRICT,
+    organization_version INTEGER NOT NULL CHECK (organization_version >= 1),
+    template_id TEXT NOT NULL,
+    template_version INTEGER NOT NULL CHECK (template_version >= 1),
+    template_hash TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('STAGED', 'ACTIVE', 'SUPERSEDED')),
+    created_at TEXT NOT NULL,
+    activated_at TEXT,
+    PRIMARY KEY (organization_id, organization_version),
+    UNIQUE (organization_id, template_id, template_version)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_organization_version
+ON organization_versions(organization_id) WHERE status = 'ACTIVE';
+
+CREATE TABLE IF NOT EXISTS organization_slots (
+    slot_id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL REFERENCES organizations(organization_id) ON DELETE RESTRICT,
+    alias TEXT NOT NULL COLLATE NOCASE,
+    role_id TEXT NOT NULL UNIQUE REFERENCES roles(role_id) ON DELETE RESTRICT,
+    batch_no INTEGER NOT NULL CHECK (batch_no BETWEEN 1 AND 3),
+    status TEXT NOT NULL CHECK (status IN ('MISSING', 'PROVISIONING', 'ACTIVE', 'UPGRADE_PENDING')),
+    expected_template_version INTEGER NOT NULL CHECK (expected_template_version >= 1),
+    expected_handbook_hash TEXT NOT NULL,
+    current_employee_id TEXT REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (organization_id, alias)
+);
+
+CREATE TABLE IF NOT EXISTS organization_command_results (
+    scope_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    command_type TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (scope_id, command_id)
+);
+
+CREATE TABLE IF NOT EXISTS organization_onboarding_jobs (
+    onboarding_job_id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL REFERENCES organizations(organization_id) ON DELETE RESTRICT,
+    slot_id TEXT NOT NULL UNIQUE REFERENCES organization_slots(slot_id) ON DELETE RESTRICT,
+    batch_no INTEGER NOT NULL CHECK (batch_no BETWEEN 1 AND 3),
+    status TEXT NOT NULL CHECK (status IN (
+        'BLOCKED', 'PENDING', 'PROVISIONING', 'WAITING_MANUAL', 'ACTIVE', 'FAILED'
+    )),
+    claim_token_hash TEXT,
+    candidate_employee_id TEXT REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    candidate_session_id TEXT REFERENCES employee_sessions(session_id) ON DELETE RESTRICT,
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    ticket_expires_at TEXT,
+    last_error_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS organization_upgrades (
+    upgrade_id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL REFERENCES organizations(organization_id) ON DELETE RESTRICT,
+    from_organization_version INTEGER NOT NULL CHECK (from_organization_version >= 1),
+    to_organization_version INTEGER NOT NULL CHECK (to_organization_version >= 2),
+    template_id TEXT NOT NULL,
+    template_version INTEGER NOT NULL CHECK (template_version >= 1),
+    template_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('SYNCING', 'COMMITTED', 'FAILED')),
+    request_id TEXT NOT NULL,
+    source_task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    initiated_by_employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    approvals_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    committed_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (organization_id, to_organization_version),
+    UNIQUE (organization_id, template_id, template_version)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_organization_upgrade
+ON organization_upgrades(organization_id) WHERE status = 'SYNCING';
+
+CREATE TABLE IF NOT EXISTS organization_handbook_staging (
+    upgrade_id TEXT NOT NULL REFERENCES organization_upgrades(upgrade_id) ON DELETE RESTRICT,
+    role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    target_handbook_version INTEGER NOT NULL CHECK (target_handbook_version >= 1),
+    handbook_hash TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFIRMED', 'COMMITTED')),
+    confirmed_employee_id TEXT REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    confirmed_routing_epoch INTEGER,
+    confirmed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (upgrade_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS organization_approval_evidence (
+    approval_id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL REFERENCES organizations(organization_id) ON DELETE RESTRICT,
+    approval_kind TEXT NOT NULL CHECK (approval_kind IN ('OWNERSHIP', 'TEMPLATE_UPGRADE')),
+    request_id TEXT NOT NULL,
+    target_hash TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE REFERENCES messages(message_id) ON DELETE RESTRICT,
+    approver_role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE RESTRICT,
+    approver_employee_id TEXT NOT NULL REFERENCES employees(employee_id) ON DELETE RESTRICT,
+    evidence_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (organization_id, approval_kind, request_id, approver_role_id)
+);
+
+CREATE TABLE IF NOT EXISTS organization_ownership_policies (
+    organization_id TEXT NOT NULL REFERENCES organizations(organization_id) ON DELETE RESTRICT,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    status TEXT NOT NULL CHECK (status IN ('DRAFT', 'FINAL')),
+    body_json TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    adr_task_id TEXT REFERENCES tasks(task_id) ON DELETE RESTRICT,
+    approvals_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    finalized_at TEXT,
+    PRIMARY KEY (organization_id, revision),
+    UNIQUE (organization_id, content_hash)
+);
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,

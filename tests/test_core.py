@@ -36,9 +36,9 @@ class WorkforceCoreTests(unittest.TestCase):
         self.assertTrue((state / "project.json").is_file())
         self.assertTrue((state / "workforce.sqlite3").is_file())
         marker = json.loads((state / "project.json").read_text(encoding="utf-8"))
-        self.assertEqual(marker["schema_version"], 8)
+        self.assertEqual(marker["schema_version"], 9)
         migration = self.workforce.database.connection.execute(
-            "SELECT 1 FROM schema_migrations WHERE version = 8"
+            "SELECT 1 FROM schema_migrations WHERE version = 9"
         ).fetchone()
         command_results = self.workforce.database.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'command_results'"
@@ -52,13 +52,13 @@ class WorkforceCoreTests(unittest.TestCase):
         self.assertIn("Employee Registry", (state / "views" / "employee-registry.md").read_text(encoding="utf-8"))
         self.assertIn("Task Table", (state / "views" / "task-table.md").read_text(encoding="utf-8"))
 
-    def test_open_upgrades_an_existing_v3_project_to_v8_before_commands(self):
+    def test_open_upgrades_an_existing_v3_project_to_v9_before_commands(self):
         state = self.project / ".agent-workforce"
         self.register_role()
         connection = self.workforce.database.connection
         connection.execute("DROP TABLE command_results")
         connection.execute("ALTER TABLE employee_sessions DROP COLUMN compaction_baseline_json")
-        connection.execute("DELETE FROM schema_migrations WHERE version = 8")
+        connection.execute("DELETE FROM schema_migrations WHERE version = 9")
         connection.execute(
             "DELETE FROM project_settings WHERE key = 'managed_paths_version'"
         )
@@ -86,13 +86,17 @@ class WorkforceCoreTests(unittest.TestCase):
 
         self.assertEqual(doctor["database_status"], "PASS")
         self.assertEqual(task["objective"], "Use the automatically migrated schema")
+        migrated_marker = json.loads(
+            (state / "project.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(migrated_marker["schema_version"], 9)
         versions = {
             row[0]
             for row in self.workforce.database.connection.execute(
                 "SELECT version FROM schema_migrations"
             )
         }
-        self.assertEqual(versions, {3, 8})
+        self.assertEqual(versions, {3, 9})
         command_results = self.workforce.database.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'command_results'"
         ).fetchone()
@@ -141,7 +145,7 @@ class WorkforceCoreTests(unittest.TestCase):
     def test_open_rejects_a_database_from_a_future_schema_version(self):
         connection = self.workforce.database.connection
         connection.execute(
-            "INSERT INTO schema_migrations(version, applied_at) VALUES (9, 'future')"
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (10, 'future')"
         )
         self.workforce.close()
 
@@ -151,7 +155,7 @@ class WorkforceCoreTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "SCHEMA_VERSION_UNSUPPORTED")
         self.assertEqual(
             raised.exception.details,
-            {"database_version": 9, "supported_version": 8},
+            {"database_version": 10, "supported_version": 9},
         )
 
     def test_register_role_keeps_role_id_separate_from_employee_id(self):
