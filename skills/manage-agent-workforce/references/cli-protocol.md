@@ -16,7 +16,7 @@ Failure is:
 
 Exit codes distinguish usage/input (`2`), identity/fencing (`3`), missing records (`4`), conflicts (`5`), and retryable failures (`6`). Do not parse human prose.
 
-Invoke the bundled script with the current trusted Python interpreter and an explicit absolute project root. JSON bodies come from stdin or `--input <path>` and are limited to 1 MiB. No command accepts a sender/session argument; identity comes from `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. `role register`, template-slot claim, and `device claim` establish a `session_capability`; coordinator-created onboarding supplies one before claim. Normal employee mutations require it in `AGENT_WORKFORCE_SESSION_CAPABILITY`; handoff/template claim and fallback ticket credentials use ephemeral stdin JSON and reject secret-bearing `--input` files. The database stores only capability hashes and still applies employee/epoch fencing.
+Invoke the bundled script with the current trusted Python interpreter and an explicit absolute project root. JSON bodies come from stdin or `--input <path>` and are limited to 1 MiB. No command accepts a sender/session argument; identity comes from `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. `role register`, organization bootstrap, template-slot claim, and `device claim` establish a `session_capability`; coordinator-created onboarding supplies one before claim. Normal employee mutations and fallback-ticket issuance require the issuer capability in `AGENT_WORKFORCE_SESSION_CAPABILITY`; handoff/template claim and returned ticket credentials use ephemeral stdin JSON and reject secret-bearing `--input` files. The database stores only capability hashes and still applies employee/epoch fencing.
 
 ## Project and roles
 
@@ -54,17 +54,17 @@ Read [organization protocol](organization-protocol.md) before using these comman
 {"command_id":"org-bootstrap-enterprise-v1"}
 ```
 
-Run bootstrap once from a fresh unbound organization-controller root after `init` and `doctor`. It creates 14 PAUSED roles, 14 MISSING slots, and no employees. The controller remains unbound. Automatic mode onboards the saved slots in governance 6, development 4, then operations 4.
+Run bootstrap once from a fresh unbound organization-controller root after `init` and `doctor`. It creates 14 PAUSED roles, 14 MISSING slots, and no employees. The controller remains unbound and receives a controller `session_capability`; keep it only in that root and use it through `AGENT_WORKFORCE_SESSION_CAPABILITY`. For first-response-loss recovery, a fresh `session_` UUID4 capability may be pre-seeded in that ephemeral environment before the first call. Only its hash is stored. An unauthenticated exact replay never returns or rotates the secret; an authenticated exact replay rotates it and fences the old value. Automatic mode onboards the saved slots in governance 6, development 4, then operations 4.
 
 `organization status` has no body. It returns the organization/template ID, version/hash, state, ownership state/revision, slot/employee status, missing-role count, and pending-upgrade state.
 
-`organization onboarding ticket <slot_id>` is fallback-only and must run from the original bootstrap controller, or the current active `delivery-manager`, after a fresh independent target root exists:
+`organization onboarding ticket <slot_id>` is fallback-only and must run with the issuer's current `AGENT_WORKFORCE_SESSION_CAPABILITY` from the original bootstrap controller, or the current active `delivery-manager`, after a fresh independent target root exists:
 
 ```json
 {"command_id":"ticket-<slot_id>-1","target_session_id":"<host-supplied fresh target task id>"}
 ```
 
-The response contains one-time claim credentials and the exact nine-field organization acceptance tuple. Do not echo or persist them. The issuer cannot claim the slot; the target must be fresh, unbound, independently rooted, and in an unlocked batch. Do not use `--input`.
+The response contains one-time claim credentials and the exact nine-field organization acceptance tuple. Do not echo or persist them. The issuer cannot claim the slot; the target must be fresh, unbound, independently rooted, and in an unlocked batch. Do not use `--input`. If the ticket expires, run `reconcile`; after the slot returns to a retryable state, issue a new command for a new target. The expired claim token and target capability remain fenced.
 
 `role claim-template <slot_id>` runs only inside the exact pre-bound automatic or ticket target:
 
@@ -264,7 +264,7 @@ Run one claim from each fresh unbound target root task using the exact plugin/sc
 - `ORGANIZATION_NOT_CONFIGURED` / `ORGANIZATION_ALREADY_CONFIGURED`: adopt a template exactly once or use the existing saved organization.
 - `ORGANIZATION_TEMPLATE_ENFORCED`: fill an approved organization slot; do not register a template-external role.
 - `ORGANIZATION_BATCH_LOCKED`: activate and hash-verify every earlier batch before onboarding this slot.
-- `ORGANIZATION_TICKET_*` / `ORGANIZATION_SLOT_*`: inspect organization status and use the original controller or current active `delivery-manager` plus a fresh exact target; never reuse a secret or task identity.
+- `ORGANIZATION_TICKET_*` / `ORGANIZATION_SLOT_*`: inspect organization status and use the original controller or current active `delivery-manager` with its current capability plus a fresh exact target; run `reconcile` after expiry and never reuse a secret or task identity.
 - `ORGANIZATION_APPROVAL_*` / `SELF_APPROVAL_FORBIDDEN`: gather explicit ACKed decisions from current required employees for the same request/task/hash/evidence.
 - `AGENTS_POLICY_MODIFIED`: stop the ownership/upgrade cutover and review the human-modified managed `AGENTS.md` section.
 - `SUCCESSOR_NOT_PREBOUND`: keep the rotation pending until App Server or another trusted lifecycle path binds the fresh successor task.

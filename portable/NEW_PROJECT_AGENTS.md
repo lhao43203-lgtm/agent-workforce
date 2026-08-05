@@ -6,7 +6,7 @@
 
 - 永久岗位根任务在实质工作前必须调用 `$agent-workforce:manage-agent-workforce`。
 - `.agent-workforce/` 不存在时，先以 `auto` 模式执行 `init`，随后立即运行 `doctor`。
-- 由一个未绑定员工的独立组织控制任务执行 `organization bootstrap enterprise-web-saas-14 --version 1`；控制任务不得兼任永久岗位。
+- 由一个未绑定员工的独立组织控制任务执行 `organization bootstrap enterprise-web-saas-14 --version 1`；控制任务不得兼任永久岗位，并且只能在该任务中保存 bootstrap 返回的 controller session capability。后续人工入职出票必须同时验证控制任务身份与该 capability。
 - 每个永久岗位只能由一个独立根任务承载；禁止使用 fork 或临时 subagent 承载永久岗位。
 - 岗位跨代保留稳定 `role_id`；每代员工使用新的 `employee_id`，第 31 个唯一根任务压缩事件触发换代。
 - 所有跨岗位通信只按规范 `role_id` 路由。接收岗位创建自己的 `task_id` 后再 ACK；发送岗位不得修改接收岗位任务。

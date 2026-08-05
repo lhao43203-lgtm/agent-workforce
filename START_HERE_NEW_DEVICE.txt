@@ -104,6 +104,10 @@ Codex 不得代替用户批准 Hook 信任。
    bootstrap 正文必须包含稳定 command_id。它必须只预建 14 个 PAUSED 岗位和 14 个
    MISSING 槽位，
    保存模板快照/哈希并生成受管 AGENTS.md 章节；不得伪造员工。
+   bootstrap 返回的 controller session capability 只保留在当前组织控制任务中，后续人工
+   出票时通过 AGENT_WORKFORCE_SESSION_CAPABILITY 提供。为防首次响应丢失，可在首次
+   bootstrap 前于该任务的临时环境预生成 session_ UUID4 capability；数据库只保存哈希。
+   无 capability 的重放不得返回或轮换该秘密。
 8. 自动模式按以下顺序用 thread/start 创建 14 个全新独立根任务，禁止 fork：
 
    第一批治理 6 岗：
@@ -132,14 +136,16 @@ Codex 不得代替用户批准 Hook 信任。
 1. 在原组织控制任务或当前在岗 delivery-manager 任务运行 organization status，选取当前已解锁的 missing slot_id。
 2. 让用户在同一项目创建一个全新的独立 target 根任务，禁止 fork；取得该任务由宿主
    提供的真实 CODEX_THREAD_ID/CODEX_SESSION_ID。
-3. 由原 bootstrap 控制任务或当前在岗 delivery-manager 调用 organization onboarding ticket <slot_id>，通过临时
-   stdin 提交稳定 command_id 和 target_session_id。签票岗位不能给自己签票，也不能
-   使用用户随意编造的 ID。
+3. 由原 bootstrap 控制任务或当前在岗 delivery-manager 使用其当前
+   AGENT_WORKFORCE_SESSION_CAPABILITY 调用 organization onboarding ticket <slot_id>，
+   通过临时 stdin 提交稳定 command_id 和 target_session_id。签票岗位不能给自己签票，
+   也不能使用用户随意编造的 ID。
 4. 将返回的一次性 claim token、session capability 和精确 acceptance 只放入该 target
    任务的临时领取输入。不得写入文件、消息、任务、日志或用户可见答复。
 5. target 调用 role claim-template <slot_id>，正文只能来自临时 stdin，不得使用 --input。
 6. 确认该槽位 ACTIVE 后再签下一个；上一批未全 ACTIVE 时不得进入下一批。失败、过期、
-   重复或错误任务的票据不得重用，运行 reconcile 并重新查看 organization status。
+   重复或错误任务的票据不得重用；先运行 reconcile，再用新的 command_id 和新的 target
+   重新签票，并重新查看 organization status。
 
 工程所有权与组织治理
 --------------------
@@ -178,7 +184,8 @@ Codex 不得代替用户批准 Hook 信任。
 请安装并验证 Agent Workforce 0.2.0，提醒我重启 Codex Desktop 并审查/信任 Hooks。
 随后在目标项目的新独立组织控制任务中使用 $agent-workforce:manage-agent-workforce：
 1. 以 auto 模式 init 并运行 doctor，报告真实 gate 状态。
-2. bootstrap enterprise-web-saas-14 version 1，使用稳定 command_id。
+2. bootstrap enterprise-web-saas-14 version 1，使用稳定 command_id；只在控制任务中保留
+   controller session capability，后续人工出票必须同时验证该 capability。
 3. 自动按治理 6 岗、研发 4 岗、运营 4 岗创建独立根任务并完成领取；禁止 fork。
 4. 自动能力不可用时保留槽位，并指导我逐槽创建独立 target，由原控制任务或当前在岗 delivery-manager 签一次性票据。
 5. 最后报告 organization status、14 个 role_id、当前 employee_id、缺岗数和所有权状态；

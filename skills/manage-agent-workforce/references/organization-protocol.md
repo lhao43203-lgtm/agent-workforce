@@ -23,6 +23,8 @@ Bootstrap reads the final command body from stdin:
 {"command_id":"org-bootstrap-enterprise-v1"}
 ```
 
+Bootstrap returns a controller `session_capability` once. Keep it only in the controller root and supply it through `AGENT_WORKFORCE_SESSION_CAPABILITY` for later ticket issuance. To survive a lost first response, the controller may pre-generate a fresh `session_` UUID4 capability in its ephemeral environment before bootstrap; only its hash is persisted. An exact replay without the current capability returns only the non-secret saved result. An exact replay with the current capability atomically rotates it and fences the old value.
+
 It stores an immutable UTF-8 template snapshot and SHA-256, creates `org_` and 14 `slot_` identities, creates 14 PAUSED permanent roles and versioned handbooks, writes the hash-managed project `AGENTS.md` section, creates onboarding jobs, and generates `views/organization-status.md`. It does not create or bind employees.
 
 Automatic onboarding uses App Server `thread/start`, never `thread/fork`, and proceeds in strict batches:
@@ -66,16 +68,16 @@ If automatic App Server coordination or trusted Hooks are unavailable, keep miss
 
 1. From the original unbound root that bootstrapped this organization, or the current active `delivery-manager`, run `organization status` and choose an unlocked missing `slot_id`.
 2. Have the user create a new independent target root in the same project. Never fork. Obtain its actual host-supplied task/session identity.
-3. From that authorized issuer, call `organization onboarding ticket <slot_id>` with ephemeral stdin:
+3. From that authorized issuer, set its own current capability in `AGENT_WORKFORCE_SESSION_CAPABILITY`, then call `organization onboarding ticket <slot_id>` with ephemeral stdin:
 
 ```json
 {"command_id":"ticket-<slot_id>-attempt-1","target_session_id":"<actual fresh target task id>"}
 ```
 
 4. Deliver the returned claim token, target session capability, and acceptance only inside that exact target task. Do not store or echo them. The target executes the claim body shown above and ends its claim turn.
-5. Confirm the slot is ACTIVE through `organization status` before issuing another ticket. Obey batch order. On expiry or interruption, run `reconcile` and inspect status; do not reuse credentials from another target or attempt.
+5. Confirm the slot is ACTIVE through `organization status` before issuing another ticket. Obey batch order. On expiry or interruption, run `reconcile`, confirm the slot is retryable, then use a new `command_id` and a new target; never reuse expired credentials or the old target.
 
-The issuer cannot issue a ticket to itself. Before `delivery-manager` is active, only the original bootstrap controller is authorized; the current active `delivery-manager` is also authorized afterward. A target session must be fresh and unbound. `--input` is forbidden for ticket and claim bodies.
+The issuer cannot issue a ticket to itself. Before `delivery-manager` is active, only the original bootstrap controller plus its controller capability is authorized; the current active `delivery-manager` plus its employee capability is also authorized afterward. Session IDs are addresses, not secrets. A target session must be fresh and unbound. `--input` is forbidden for ticket and claim bodies.
 
 ## Role boundaries and default ownership
 

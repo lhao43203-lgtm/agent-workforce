@@ -65,6 +65,9 @@ class BootstrapKitTests(unittest.TestCase):
             self.assertIn("0.1.1", text)
             self.assertIn("0.2.0", text)
             self.assertIn("role claim-template", text)
+            self.assertIn("AGENT_WORKFORCE_SESSION_CAPABILITY", text)
+        self.assertIn("controller session capability", guide)
+        self.assertIn("controller `session_capability`", readme)
 
 
 if __name__ == "__main__":
