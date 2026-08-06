@@ -16,7 +16,9 @@ PLUGIN_NAME = "agent-workforce"
 INCLUDED_TOP_LEVEL = {
     ".codex-plugin",
     ".gitignore",
+    "LICENSE",
     "README.md",
+    "README.zh-CN.md",
     "START_HERE_NEW_DEVICE.txt",
     "agent_workforce",
     "hooks",
@@ -28,6 +30,8 @@ INCLUDED_TOP_LEVEL = {
 }
 REQUIRED_PATHS = {
     ".codex-plugin/plugin.json",
+    "LICENSE",
+    "README.zh-CN.md",
     "START_HERE_NEW_DEVICE.txt",
     "hooks/hooks.json",
     "portable/NEW_PROJECT_AGENTS.md",

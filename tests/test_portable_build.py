@@ -34,6 +34,12 @@ class PortableBuildTests(unittest.TestCase):
                 self.assertIn(
                     "agent-workforce/scripts/install_personal_marketplace.py", names
                 )
+                self.assertIn("agent-workforce/LICENSE", names)
+                self.assertIn("agent-workforce/README.zh-CN.md", names)
+                self.assertIn(
+                    "MIT License",
+                    archive.read("agent-workforce/LICENSE").decode("utf-8"),
+                )
                 self.assertNotIn("agent-workforce/.git/config", names)
                 self.assertTrue(
                     archive.read("agent-workforce/START_HERE_NEW_DEVICE.txt").decode("utf-8")
