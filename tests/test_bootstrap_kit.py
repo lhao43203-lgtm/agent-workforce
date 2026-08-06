@@ -85,6 +85,16 @@ class BootstrapKitTests(unittest.TestCase):
         self.assertIn("有什么用", chinese)
         self.assertIn("不是什么", chinese)
 
+    def test_repository_has_mit_license(self):
+        license_text = (PLUGIN_ROOT / "LICENSE").read_text(encoding="utf-8")
+        english = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        chinese = (PLUGIN_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+
+        self.assertTrue(license_text.startswith("MIT License\n"))
+        self.assertIn("Copyright (c) 2026 lhao43203-lgtm", license_text)
+        self.assertIn("[MIT License](LICENSE)", english)
+        self.assertIn("[MIT License](LICENSE)", chinese)
+
 
 if __name__ == "__main__":
     unittest.main()

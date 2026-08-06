@@ -139,3 +139,7 @@ git diff --check
 Set `AGENT_WORKFORCE_FULL_STRESS=1` to include the optional 1000-rotation stress test.
 
 Version 0.2 remains single-machine, one local SQLite database per Monorepo, one writable device, and at most three mutually non-overlapping writing roles in the shared worktree. It does not provide multi-device live sync, enterprise SSO, an external approval system, a management UI, production connectors, automatic conflict resolution, or strict exactly-once semantics for arbitrary external effects.
+
+## License
+
+Released under the [MIT License](LICENSE).

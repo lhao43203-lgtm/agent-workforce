@@ -238,7 +238,7 @@ $env:AGENT_WORKFORCE_FULL_STRESS = "1"
 python -m unittest tests.test_full_rotation_stress
 ```
 
-当前源码回归运行 208 项测试（206 项通过、2 项按设计跳过）；v0.2.0 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
+当前源码常规回归通过；v0.2.0 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
 
 ## 进一步资料
 
@@ -248,3 +248,7 @@ python -m unittest tests.test_full_rotation_stress
 - [生命周期协议](skills/manage-agent-workforce/references/lifecycle-protocol.md)
 - [企业组织协议](skills/manage-agent-workforce/references/organization-protocol.md)
 - [架构与不变量](skills/manage-agent-workforce/references/architecture.md)
+
+## 开源许可证
+
+本项目采用 [MIT License](LICENSE) 开源。
