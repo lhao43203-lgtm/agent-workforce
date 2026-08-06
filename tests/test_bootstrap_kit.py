@@ -69,6 +69,22 @@ class BootstrapKitTests(unittest.TestCase):
         self.assertIn("controller session capability", guide)
         self.assertIn("controller `session_capability`", readme)
 
+    def test_bilingual_readmes_explain_the_user_value_and_limits(self):
+        english = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        chinese = (PLUGIN_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+
+        self.assertIn("[简体中文](README.zh-CN.md)", english)
+        self.assertIn("What is it for?", english)
+        self.assertIn("[English](README.md)", chinese)
+        for text in (english, chinese):
+            self.assertIn("role_id", text)
+            self.assertIn("employee_id", text)
+            self.assertIn("enterprise-web-saas-14", text)
+            self.assertIn("$agent-workforce:manage-agent-workforce", text)
+            self.assertIn("1000", text)
+        self.assertIn("有什么用", chinese)
+        self.assertIn("不是什么", chinese)
+
 
 if __name__ == "__main__":
     unittest.main()

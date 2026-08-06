@@ -1,5 +1,22 @@
 # Agent Workforce 0.2.0
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+## What is it for?
+
+Agent Workforce turns a collection of disposable Codex tasks into a durable, governed software team. Think of a permanent function such as “backend engineer” as a job position: the position keeps the same `role_id`, while each employee generation receives a new `employee_id`. When a long-running employee accumulates too much compacted context, it writes a sealed handoff, retires, and a fresh root task takes over the same position without inheriting the old chat.
+
+Use it when a project needs more than one short-lived coding conversation:
+
+- Keep responsibilities, tasks, checkpoints, approvals, and messages in a project-local SQLite ledger instead of relying on chat memory.
+- Route work to a stable function by `role_id`, even after the employee holding that function has rotated.
+- Prevent a retired or stale employee from updating tasks, acknowledging messages, or reclaiming its former role.
+- Bootstrap a governed 14-role Web/SaaS organization with product, architecture, security, frontend, backend, data, QA, SRE, release, and documentation responsibilities.
+- Enforce directory ownership and release evidence while keeping ambiguous script behavior auditable rather than pretending every side effect can be parsed.
+- Carry the plugin and a sealed project to another device through verified, offline packages and explicit ownership transfer.
+
+It is a local coordination and continuity layer—not a hosted multi-agent service, enterprise identity provider, or production deployment platform.
+
 `agent-workforce` is a local Codex plugin for long-lived functional roles. A role keeps one stable `role_id`; every generation gets a new `employee_id` and an independent root task. Tasks, role-ID-routed messages, compaction events, handoffs, organization approvals, and visible-history archives live in the project-local schema 9 SQLite ledger.
 
 Version 0.2.0 adds the reusable `enterprise-web-saas-14` version 1 organization template for a single-owner, multi-tenant cloud SaaS Monorepo. It creates governed slots for 14 permanent roles, onboards them in three batches, enforces directory ownership and release evidence, and supports controlled template upgrades. Projects that do not adopt a template keep the original free-form role workflow.
@@ -105,7 +122,7 @@ The delivery manager calls `organization upgrade enterprise-web-saas-14 --versio
 
 ## Rotation, history, and device movement
 
-The 31st unique root-task compaction changes the employee from `ACTIVE` to `DRAINING`, seals a versioned handoff, starts a fresh root successor, and atomically retires the predecessor when the exact handoff acceptance is claimed. `role_id` never changes; `employee_id` always changes. Archives are audit-only and never startup context.
+The 31st unique root-task compaction triggers a durable rotation saga and changes the employee from `ACTIVE` to `DRAINING`. Trusted Hooks and the App Server worker then seal a versioned handoff, start a fresh root successor, and atomically retire the predecessor when the exact handoff acceptance is claimed. This is a recoverable state machine, not a promise that every step finishes synchronously in one callback: unavailable automation leaves the job `PENDING` for `reconcile` or the documented fallback. `role_id` never changes; `employee_id` always changes. Archives are audit-only and never startup context.
 
 Moving an existing project is a fenced offline ownership transfer, not synchronization. From a fresh unbound source controller run `device prepare`, wait for `copy_ready=true`, close all project processes, and copy the complete project without SQLite WAL/SHM sidecars. Install the exact plugin/schema revision used for export on the target, then use one fresh root per role to run `device claim`. Upgrade only after the imported project returns to `ACTIVE`.
 
