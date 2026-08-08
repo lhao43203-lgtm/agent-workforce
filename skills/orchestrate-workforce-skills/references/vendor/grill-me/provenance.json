@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "active_skill": false,
+  "repository": "mattpocock/skills",
+  "repository_url": "https://github.com/mattpocock/skills",
+  "repository_commit": "84fdeffd12f2ee307994d1eb6feb48173b6e0502",
+  "dependency_closure": ["grill-me", "grilling"],
+  "issue": "https://github.com/mattpocock/skills/issues/685",
+  "license": {
+    "expression": "MIT",
+    "copyright": "Copyright (c) 2026 Matt Pocock",
+    "path": "LICENSE",
+    "sha256": "0e7ac423bf2c6e223b7c5b156f8cf72da49d748e56a1641402c31f22ad07dbb5"
+  },
+  "artifacts": {
+    "grill-me-reference.md": {
+      "source_path": "skills/productivity/grill-me/SKILL.md",
+      "sha256": "6189dfceb7304a6e5558f75d87e68fa3bc7fcf7ba120e44f21f8a61fe01eba54"
+    },
+    "grill-me-openai-reference.txt": {
+      "source_path": "skills/productivity/grill-me/agents/openai.yaml",
+      "sha256": "c061e39c3e0f9d865fb1b97556d485704af2a8a58f4b8221a8917a5c2074a32b"
+    },
+    "grilling-reference.md": {
+      "source_path": "skills/productivity/grilling/SKILL.md",
+      "sha256": "fa5c1e5ee76b1c8f1ae56101f52c9e239de75d5c578adc61227b92d10b7e52ef"
+    },
+    "grilling-openai-reference.txt": {
+      "source_path": "skills/productivity/grilling/agents/openai.yaml",
+      "sha256": "1411d7df7d99b7e621a1ff8283c8133cc2464be63d064e52d8ce169c6800ee9b"
+    }
+  }
+}

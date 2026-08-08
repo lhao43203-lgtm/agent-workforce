@@ -20,6 +20,7 @@ from .organization import (
     OrganizationTemplateError,
     TemplateRepository,
     merge_shared_policy,
+    runtime_profile_for_alias,
     validate_ownership_entries,
 )
 
@@ -3266,6 +3267,18 @@ class Workforce:
         ).fetchone()
         if organization is None:
             raise WorkforceError("ORGANIZATION_NOT_CONFIGURED", "No organization template is configured")
+        try:
+            snapshot = json.loads(organization["snapshot_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise WorkforceError(
+                "ORGANIZATION_TEMPLATE_DRIFT",
+                "The active organization template snapshot is invalid",
+            ) from exc
+        runtime_policy = (
+            snapshot.get("project_profile", {}).get("runtime_policy")
+            if organization["template_version"] == 3
+            else None
+        )
         slots = connection.execute(
             """
             SELECT slot.slot_id, slot.alias, slot.batch_no, slot.status AS slot_status,
@@ -3298,21 +3311,37 @@ class Workforce:
                 state = "MISSING"
             if state != "ACTIVE":
                 missing += 1
-            rendered_slots.append(
-                {
-                    "slot_id": row["slot_id"],
-                    "alias": row["alias"],
-                    "batch": row["batch_no"],
-                    "state": state,
-                    "role_id": row["role_id"],
-                    "employee_id": row["active_employee_id"],
-                    "routing_epoch": row["routing_epoch"],
-                    "handbook_version": row["handbook_version"],
-                    "handbook_hash": row["handbook_hash"],
-                    "template_drift": row["handbook_hash"] != row["expected_handbook_hash"],
-                    "row_version": row["row_version"],
-                }
-            )
+            rendered = {
+                "slot_id": row["slot_id"],
+                "alias": row["alias"],
+                "batch": row["batch_no"],
+                "state": state,
+                "role_id": row["role_id"],
+                "employee_id": row["active_employee_id"],
+                "routing_epoch": row["routing_epoch"],
+                "handbook_version": row["handbook_version"],
+                "handbook_hash": row["handbook_hash"],
+                "template_drift": row["handbook_hash"] != row["expected_handbook_hash"],
+                "row_version": row["row_version"],
+            }
+            if runtime_policy is not None:
+                profile = runtime_profile_for_alias(snapshot, row["alias"])
+                if profile is None:
+                    raise WorkforceError(
+                        "ORGANIZATION_TEMPLATE_INVALID",
+                        "A v3 role has no runtime profile",
+                        details={"alias": row["alias"]},
+                    )
+                rendered.update(
+                    {
+                        "controller_model": profile["model"],
+                        "controller_effort": profile["effort"],
+                        "execution_mode": profile["execution_mode"],
+                        "execution_skill_state": profile["execution_skill_state"],
+                        "runtime_profile": profile,
+                    }
+                )
+            rendered_slots.append(rendered)
         ownership = connection.execute(
             """
             SELECT revision, status, content_hash, body_json
@@ -3329,7 +3358,7 @@ class Workforce:
             if organization["pending_upgrade_id"]
             else None
         )
-        return {
+        result = {
             "organization_id": organization["organization_id"],
             "template_id": organization["template_id"],
             "template_version": organization["template_version"],
@@ -3351,6 +3380,22 @@ class Workforce:
             "upgrade": dict(upgrade) if upgrade is not None else None,
             "slots": rendered_slots,
         }
+        if runtime_policy is not None:
+            result["runtime_policy"] = runtime_policy
+        return result
+
+    def runtime_profile_for_role(self, address: str) -> dict[str, Any] | None:
+        """Return the v3 Sol controller profile for a role without changing legacy behavior."""
+
+        context = self._organization_derivation_context()
+        if context is None:
+            return None
+        _organization, template = context
+        role = self._role_by_address(self._db().connection, address)
+        profile = runtime_profile_for_alias(template.snapshot, role["alias"])
+        if profile is None:
+            return None
+        return {"role_alias": role["alias"], **profile}
 
     @staticmethod
     def _validate_organization_approval_messages(

@@ -26,18 +26,18 @@ class BootstrapKitTests(unittest.TestCase):
         self.assertIn("15 个永久岗位", guide)
         self.assertIn("不要自动安装任何可选依赖", guide)
 
-    def test_new_device_prompt_defaults_to_v2_and_requires_optional_approval(self):
+    def test_new_device_prompt_defaults_to_v3_and_requires_optional_approval(self):
         guide = (PLUGIN_ROOT / "START_HERE_NEW_DEVICE.txt").read_text(encoding="utf-8-sig")
 
         expected = """请完整读取 START_HERE_NEW_DEVICE.txt。
-安装并校验 Agent Workforce 0.3.0。
+安装并校验 Agent Workforce 0.4.0。
 在当前项目执行 init、doctor，并 bootstrap
-enterprise-web-saas-14 version 2。
+enterprise-web-saas-14 version 3。
 不要自动安装任何可选依赖，先报告需要我批准的项目。"""
         self.assertIn(expected, guide)
         self.assertIn("$agent-workforce:orchestrate-workforce-skills", guide)
         self.assertIn("Graphify", guide)
-        self.assertIn("version 1 的 14 岗模板保持兼容", guide)
+        self.assertIn("version 1 和 version 2 模板保持不可变兼容", guide)
 
     def test_user_facing_prompts_use_the_namespaced_skill_name(self):
         paths = [
@@ -68,7 +68,7 @@ enterprise-web-saas-14 version 2。
             encoding="utf-8"
         )
 
-        self.assertEqual(manifest["version"], "0.3.0")
+        self.assertEqual(manifest["version"], "0.4.0")
         self.assertIn("本项目使用", agents)
         self.assertIn("企业工程规范", agents)
         self.assertIn(CANONICAL_SKILL, agents)
@@ -100,10 +100,67 @@ enterprise-web-saas-14 version 2。
             self.assertIn("enterprise-web-saas-14", text)
             self.assertIn("$agent-workforce:manage-agent-workforce", text)
             self.assertIn("$agent-workforce:orchestrate-workforce-skills", text)
-            self.assertIn("version 2", text)
+            self.assertIn("version 3", text)
             self.assertIn("1000", text)
         self.assertIn("有什么用", chinese)
         self.assertIn("不是什么", chinese)
+
+    def test_v040_grill_provenance_and_execution_checkpoint_are_documented(self):
+        english = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        chinese = (PLUGIN_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+        guide = (PLUGIN_ROOT / "START_HERE_NEW_DEVICE.txt").read_text(
+            encoding="utf-8-sig"
+        )
+        pinned_commit = "84fdeffd12f2ee307994d1eb6feb48173b6e0502"
+
+        for text in (english, chinese):
+            self.assertIn("grill-me", text)
+            self.assertIn("grilling", text)
+            self.assertIn(pinned_commit, text)
+            self.assertIn("MIT", text)
+            self.assertIn("implementation-contract SHA-256", text)
+            self.assertIn("clientThreadId", text)
+            self.assertIn("PENDING", text)
+        self.assertIn("provenance-only", english)
+        self.assertIn("非活动", chinese)
+        self.assertIn("grill-me/provenance.json", guide)
+        self.assertIn("grill-me/LICENSE.txt", guide)
+
+    def test_v040_portable_project_policy_defaults_to_exact_v3_runtime(self):
+        policy = (PLUGIN_ROOT / "portable" / "NEW_PROJECT_AGENTS.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("version 3", policy)
+        self.assertIn("--version 3", policy)
+        self.assertNotIn("--version 2", policy)
+        self.assertIn("gpt-5.6-sol", policy)
+        self.assertIn("ultra", policy)
+        self.assertIn("execute-sol-luna-work", policy)
+        self.assertIn("frontend-engineer", policy)
+        self.assertIn("site-reliability-engineer", policy)
+        self.assertIn("fixed-snapshot", policy)
+        self.assertIn("每轮只问一个", policy)
+        self.assertIn("PENDING", policy)
+        self.assertIn("不得回退", policy)
+        self.assertIn("version 1 和 version 2", policy)
+
+    def test_v040_protocol_examples_and_ownership_scope_are_current(self):
+        protocol = (
+            PLUGIN_ROOT
+            / "skills"
+            / "manage-agent-workforce"
+            / "references"
+            / "organization-protocol.md"
+        ).read_text(encoding="utf-8")
+        guide = (PLUGIN_ROOT / "START_HERE_NEW_DEVICE.txt").read_text(
+            encoding="utf-8-sig"
+        )
+
+        self.assertNotIn('"template_version":2', protocol)
+        self.assertIn('"template_version":3', protocol)
+        self.assertNotIn("version 2 的 ownership 未 FINAL", guide)
+        self.assertIn("version 2 或 version 3 的 ownership 未 FINAL", guide)
 
     def test_manage_skill_routes_capability_orchestration_to_its_sibling(self):
         manage = (

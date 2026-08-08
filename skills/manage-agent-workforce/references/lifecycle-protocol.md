@@ -12,7 +12,7 @@ Fallback uses provisional evidence as the available durable count. When App Serv
 
 ## Enterprise organization onboarding
 
-Organization bootstrap is a separate initial-onboarding saga; it never fakes a predecessor rotation or employee. It saves one immutable `enterprise-web-saas-14` snapshot. Version 2 creates 15 PAUSED roles with MISSING slots and inserts durable `ONBOARD_ROLE_SLOT` work for the seven governance slots; explicit version 1 retains its historical 14 roles and six governance jobs. The coordinator:
+Organization bootstrap is a separate initial-onboarding saga; it never fakes a predecessor rotation or employee. It saves one immutable `enterprise-web-saas-14` snapshot. Version 3 creates 15 PAUSED roles with MISSING slots and inserts durable `ONBOARD_ROLE_SLOT` work for the seven governance slots; explicit versions 1 and 2 retain their legacy behavior. The coordinator:
 
 1. leases one slot action and confirms all prior batches are ACTIVE with exact expected handbooks;
 2. calls App Server `thread/start` for a fresh independent root—never `thread/fork`;
@@ -21,7 +21,7 @@ Organization bootstrap is a separate initial-onboarding saga; it never fakes a p
 5. accepts the first exact claimant in one fenced transaction, making employee, role pointer, slot, and onboarding job ACTIVE; and
 6. archives and retries candidates that fail, duplicate, or finish without claiming.
 
-For version 2, after all seven governance slots activate, the same transaction unlocks the four development jobs; after those activate, it unlocks the four operations jobs. Only after all 15 activate does the organization become ACTIVE. Version 1 retains its 6 + 4 + 4 rule. A thread response, turn response, or missing wake is never treated as role activation without the database claim.
+For version 3, after all seven governance slots activate, the same transaction unlocks the four development jobs; after those activate, it unlocks the four operations jobs. Only after all 15 activate does the organization become ACTIVE. Versions 1 and 2 retain their saved batch behavior. A thread response, turn response, or missing wake is never treated as role activation without the database claim. Every v3 dispatch carries the exact Sol/ultra profile; the six code aliases also receive the execution Skill, while the orchestrator receives the orchestration Skill.
 
 Fallback keeps slots and jobs durable. The original unbound bootstrap controller, or the current active `delivery-manager`, may issue a one-time ticket only after a fresh independent target exists, binding the ticket to that host-supplied target session. The target receives credentials ephemerally and runs the same claim-only protocol. The issuer cannot target itself, no caller may invent identity, `--input` is forbidden, and batch order still applies. See [organization protocol](organization-protocol.md).
 

@@ -304,7 +304,7 @@ class AppServerClient:
                     "clientInfo": {
                         "name": "agent-workforce",
                         "title": "Agent Workforce",
-                        "version": "0.3.0",
+                        "version": "0.4.0",
                     }
                 },
             )
@@ -437,6 +437,20 @@ class AppServerClient:
         if cursor is not None:
             params["cursor"] = cursor
         return self.request("thread/list", params, timeout=timeout)
+
+    def model_list(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+        timeout: float | None = None,
+    ) -> Any:
+        if limit < 1 or limit > 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        params: dict[str, Any] = {"limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        return self.request("model/list", params, timeout=timeout)
 
     def thread_archive(self, thread_id: str, *, timeout: float | None = None) -> Any:
         return self.request("thread/archive", {"threadId": thread_id}, timeout=timeout)
@@ -680,6 +694,7 @@ class CodexAppServerPlatform:
         self.turn_completion_timeout = turn_completion_timeout
         self.warnings: list[dict[str, Any]] = []
         self._started_thread_ids: set[str] = set()
+        self._model_capabilities: dict[str, frozenset[str]] | None = None
 
     @classmethod
     def from_environment(
@@ -711,10 +726,127 @@ class CodexAppServerPlatform:
             raise AppServerError("APP_SERVER_PROTOCOL_ERROR", f"{label} response must be an object.")
         return value
 
-    def create_thread(self, *, cwd: str, title: str) -> str:
+    @staticmethod
+    def _model_efforts(model: Mapping[str, Any]) -> frozenset[str]:
+        raw = model.get("supportedReasoningEfforts")
+        if raw is None:
+            raw = model.get("supported_reasoning_efforts")
+        if raw is None:
+            raw = model.get("reasoningEfforts")
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+            return frozenset()
+        efforts: set[str] = set()
+        for item in raw:
+            if isinstance(item, str):
+                value = item
+            elif isinstance(item, Mapping):
+                value = item.get("reasoningEffort")
+                if value is None:
+                    value = item.get("effort")
+                if value is None:
+                    value = item.get("name")
+            else:
+                continue
+            if isinstance(value, str) and value:
+                efforts.add(value)
+        return frozenset(efforts)
+
+    def _load_model_capabilities(self) -> dict[str, frozenset[str]]:
+        if self._model_capabilities is not None:
+            return self._model_capabilities
+        capabilities: dict[str, frozenset[str]] = {}
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            try:
+                response = self._mapping(
+                    self.client.model_list(cursor=cursor, limit=100), "model/list"
+                )
+            except AppServerError as exc:
+                if exc.retryable:
+                    raise
+                raise AppServerError(
+                    "MODEL_LIST_FAILED",
+                    str(exc),
+                    retryable=True,
+                    details={"cause": getattr(exc, "details", {})},
+                ) from exc
+            data = response.get("data")
+            if data is None:
+                data = response.get("models")
+            if not isinstance(data, Sequence) or isinstance(data, (str, bytes, bytearray)):
+                raise AppServerError(
+                    "MODEL_LIST_INVALID",
+                    "model/list data must be an array",
+                    retryable=True,
+                )
+            for item in data:
+                if not isinstance(item, Mapping) or not isinstance(item.get("id"), str):
+                    raise AppServerError(
+                        "MODEL_LIST_INVALID",
+                        "model/list entries must expose a model id",
+                        retryable=True,
+                    )
+                if item.get("hidden") is True or item.get("visibility") == "hidden":
+                    continue
+                model_id = item["id"]
+                if model_id in capabilities:
+                    raise AppServerError(
+                        "MODEL_LIST_INVALID",
+                        "model/list contains a duplicate visible model id",
+                        retryable=True,
+                        details={"model": model_id},
+                    )
+                capabilities[model_id] = self._model_efforts(item)
+            next_cursor = response.get("nextCursor")
+            if next_cursor is None:
+                next_cursor = response.get("next_cursor")
+            if next_cursor is None:
+                break
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                raise AppServerError(
+                    "MODEL_LIST_INVALID",
+                    "model/list returned an invalid cursor",
+                    retryable=True,
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        self._model_capabilities = capabilities
+        return capabilities
+
+    def ensure_model_capability(self, model: str, effort: str | None = None) -> None:
+        if not isinstance(model, str) or not model:
+            raise AppServerError(
+                "MODEL_PROFILE_INVALID", "A model id is required", retryable=False
+            )
+        if effort is not None and (not isinstance(effort, str) or not effort):
+            raise AppServerError(
+                "MODEL_PROFILE_INVALID", "An effort is required when supplied", retryable=False
+            )
+        capabilities = self._load_model_capabilities()
+        if model not in capabilities:
+            raise AppServerError(
+                "MODEL_NOT_VISIBLE",
+                f"Required model {model!r} is not visible in model/list",
+                retryable=True,
+                details={"model": model},
+            )
+        if effort is not None and effort not in capabilities[model]:
+            raise AppServerError(
+                "MODEL_EFFORT_UNSUPPORTED",
+                f"Required effort {effort!r} is not supported by model {model!r}",
+                retryable=True,
+                details={"model": model, "effort": effort},
+            )
+
+    def create_thread(self, *, cwd: str, title: str, model: str | None = None) -> str:
+        if model is not None:
+            self.ensure_model_capability(model)
         recovered = False
         try:
-            response = self._mapping(self.client.thread_start(cwd=cwd), "thread/start")
+            response = self._mapping(
+                self.client.thread_start(cwd=cwd, model=model), "thread/start"
+            )
             thread = self._mapping(response.get("thread"), "thread/start thread")
         except AppServerTimeout as start_error:
             def is_untracked_started_thread(notification: AppServerNotification) -> bool:
@@ -773,21 +905,69 @@ class CodexAppServerPlatform:
         return thread_id
 
     @staticmethod
-    def _turn_items(prompt: str, skill_path: str) -> list[dict[str, Any]]:
-        return [
-            {"type": "text", "text": prompt, "text_elements": []},
-            {
-                "type": "skill",
-                "name": "manage-agent-workforce",
-                "path": skill_path,
-            },
+    def _turn_items(
+        prompt: str,
+        skill_path: str | None = None,
+        skills: Sequence[Mapping[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = [
+            {"type": "text", "text": prompt, "text_elements": []}
         ]
+        raw_skills: Sequence[Mapping[str, Any]]
+        if skills is None:
+            raw_skills = (
+                ({"name": "manage-agent-workforce", "path": skill_path},)
+                if skill_path is not None
+                else ()
+            )
+        else:
+            raw_skills = skills
+        for skill in raw_skills:
+            if not isinstance(skill, Mapping):
+                raise AppServerError("APP_SERVER_PROTOCOL_ERROR", "Skill input must be an object")
+            name = skill.get("name")
+            path = skill.get("path")
+            if not isinstance(name, str) or not name or not isinstance(path, str) or not path:
+                raise AppServerError(
+                    "APP_SERVER_PROTOCOL_ERROR", "Skill input requires an exact name and path"
+                )
+            item = dict(skill)
+            item["type"] = "skill"
+            items.append(item)
+        return items
 
-    def start_turn(self, *, thread_id: str, prompt: str, skill_path: str) -> dict[str, Any]:
-        response = self._mapping(
-            self.client.turn_start(thread_id, self._turn_items(prompt, skill_path)),
-            "turn/start",
-        )
+    def start_turn(
+        self,
+        *,
+        thread_id: str,
+        prompt: str,
+        skill_path: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skills: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if (model is None) != (effort is None):
+            raise AppServerError(
+                "MODEL_PROFILE_INVALID",
+                "model and effort must be supplied together",
+            )
+        if model is not None:
+            self.ensure_model_capability(model, effort)
+        turn_items = self._turn_items(prompt, skill_path, skills)
+        if model is not None and effort is not None:
+            response = self._mapping(
+                self.client.turn_start(
+                    thread_id,
+                    turn_items,
+                    extra={"model": model, "effort": effort},
+                ),
+                "turn/start",
+            )
+        else:
+            response = self._mapping(
+                self.client.turn_start(thread_id, turn_items),
+                "turn/start",
+            )
         turn = self._mapping(response.get("turn"), "turn/start turn")
         turn_id = turn.get("id")
         if not isinstance(turn_id, str) or not turn_id:
@@ -811,9 +991,32 @@ class CodexAppServerPlatform:
             )
         return dict(completed)
 
-    def wake_thread(self, *, thread_id: str, prompt: str, skill_path: str) -> dict[str, Any]:
+    def wake_thread(
+        self,
+        *,
+        thread_id: str,
+        prompt: str,
+        skill_path: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skills: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if (model is None) != (effort is None):
+            raise AppServerError(
+                "MODEL_PROFILE_INVALID",
+                "model and effort must be supplied together",
+            )
+        if model is not None:
+            self.ensure_model_capability(model, effort)
         self.client.thread_resume(thread_id)
-        return self.start_turn(thread_id=thread_id, prompt=prompt, skill_path=skill_path)
+        return self.start_turn(
+            thread_id=thread_id,
+            prompt=prompt,
+            skill_path=skill_path,
+            model=model,
+            effort=effort,
+            skills=skills,
+        )
 
     def read_thread(self, *, thread_id: str, include_turns: bool) -> dict[str, Any]:
         response = self._mapping(

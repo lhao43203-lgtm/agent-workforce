@@ -42,7 +42,7 @@ Use this shape:
         {
           "namespace": "agent-workforce",
           "name": "manage-agent-workforce",
-          "version": "0.3.0",
+          "version": "0.4.0",
           "content_hash": "<sha256-of-raw-skill-bytes>",
           "availability_state": "AVAILABLE_NOW",
           "selection": "PRIMARY",
@@ -86,6 +86,42 @@ Use this shape:
   "next_actions": ["..."]
 }
 ```
+
+## Intake gate
+
+Before user confirmation, add an `intake` object to the packet and keep the packet
+`DRAFT`:
+
+```json
+{
+  "intake": {
+    "snapshot_hash": "<sha256-of-canonical-fixed-snapshot>",
+    "decision_tree": [
+      {
+        "decision_id": "decision-1",
+        "question": "...",
+        "prerequisites": [],
+        "state": "SETTLED | BLOCKED | OPEN",
+        "answer": null,
+        "recommended_answer": "...",
+        "rationale": "...",
+        "evidence": []
+      }
+    ],
+    "decision_log": [],
+    "shared_understanding_confirmed": false
+  }
+}
+```
+
+Capture one fixed snapshot per user turn and ask exactly one highest-impact
+currently-unblocked question with a recommended answer and rationale. Use
+read-only tools to find facts; never dispatch a subagent for facts. Do not route
+implementation or emit a `SKILL_RECOMMENDATION` until the user explicitly
+confirms shared understanding. At confirmation, freeze the decision log, set
+`shared_understanding_confirmed` to `true`, and convert the settled log into the
+workstreams below. A packet before confirmation may contain only intake and
+draft context, not a dispatch authorization.
 
 Use `PRIMARY` once and `SUPPORTING` at most twice in each workstream. Use one of the four availability statuses defined by the Skill. Include `candidate_risks` only for external discovery evidence; never turn a candidate into `AVAILABLE_NOW` before a fresh catalog proves it is installed and callable.
 

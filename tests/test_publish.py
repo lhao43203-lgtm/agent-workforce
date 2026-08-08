@@ -49,6 +49,14 @@ class SafePublisherTests(unittest.TestCase):
             PLUGIN_ROOT / ".codex-plugin" / "plugin.json",
             self.source / ".codex-plugin" / "plugin.json",
         )
+        plugin = json.loads(
+            (self.source / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+        plugin["version"] = "0.3.0"
+        (self.source / ".codex-plugin" / "plugin.json").write_text(
+            json.dumps(plugin, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         shutil.copy2(PLUGIN_ROOT / ".gitattributes", self.source / ".gitattributes")
         for relative in (
             "LICENSE",
@@ -71,6 +79,10 @@ class SafePublisherTests(unittest.TestCase):
                 dirs_exist_ok=True,
             )
         orchestrator = self.source / "skills" / "orchestrate-workforce-skills"
+        shutil.rmtree(
+            orchestrator / "references" / "vendor" / "grill-me",
+            ignore_errors=True,
+        )
         template_root = self.source / "templates" / "enterprise-web-saas-14"
         template_root.mkdir(parents=True, exist_ok=True)
         for version in (1, 2):
@@ -332,7 +344,7 @@ class SafePublisherTests(unittest.TestCase):
     def test_repository_v030_source_contract_is_valid(self):
         plugin = publish_plugin._validate_source(PLUGIN_ROOT)
 
-        self.assertEqual(plugin, {"name": "agent-workforce", "version": "0.3.0"})
+        self.assertEqual(plugin, {"name": "agent-workforce", "version": "0.4.0"})
 
     def test_source_inventory_scandir_failure_is_structured(self):
         with mock.patch(

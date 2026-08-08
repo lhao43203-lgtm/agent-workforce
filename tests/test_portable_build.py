@@ -14,6 +14,7 @@ from unittest import mock
 
 from scripts.build_portable import (
     V030_REQUIRED_PATHS,
+    V040_REQUIRED_PATHS,
     build_portable,
     tracked_portable_files,
 )
@@ -131,7 +132,7 @@ class PortableBuildTests(unittest.TestCase):
             extra.write_text("raise RuntimeError('must not ship')\n", encoding="utf-8")
 
             with self.assertRaisesRegex(
-                RuntimeError, "Unexpected v0.3 namespace file"
+                RuntimeError, "Unexpected v0.4 namespace file"
             ):
                 build_portable(
                     copied_root,
@@ -294,12 +295,17 @@ class PortableBuildTests(unittest.TestCase):
                     "agent-workforce/templates/enterprise-web-saas-14/v2.json", names
                 )
                 self.assertIn(
+                    "agent-workforce/templates/enterprise-web-saas-14/v3.json", names
+                )
+                self.assertIn(
                     "agent-workforce/skills/orchestrate-workforce-skills/SKILL.md", names
                 )
                 self.assertIn(
                     "agent-workforce/.codex-plugin/release-integrity.json", names
                 )
                 for relative in V030_REQUIRED_PATHS:
+                    self.assertIn(f"agent-workforce/{relative}", names)
+                for relative in V040_REQUIRED_PATHS:
                     self.assertIn(f"agent-workforce/{relative}", names)
                 self.assertIn(
                     "agent-workforce/scripts/install_personal_marketplace.py", names

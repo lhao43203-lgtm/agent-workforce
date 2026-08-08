@@ -487,5 +487,278 @@ class OrganizationUpgradeTests(unittest.TestCase):
         self.assertEqual(doctor["organization_derived_file_issues"], [])
 
 
+class OrganizationV2ToV3UpgradeTests(unittest.TestCase):
+    def test_active_v2_to_v3_preserves_all_identities_final_ownership_and_row_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            template_root = project / "template-repository"
+            source = PLUGIN_ROOT / "templates" / "enterprise-web-saas-14"
+            target = template_root / "enterprise-web-saas-14"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, target)
+            workforce = Workforce(project, template_root=template_root)
+            workforce.initialize(mode="fallback")
+            try:
+                bootstrap = workforce.organization_bootstrap(
+                    template_id="enterprise-web-saas-14",
+                    template_version=2,
+                    command_id="bootstrap-v2-for-v3-upgrade",
+                    session_id="v2-v3-controller",
+                )
+                sessions: dict[str, str] = {}
+                for slot in workforce.organization_status()["slots"]:
+                    session_id = f"v2-v3-{slot['alias']}"
+                    ticket = workforce.organization_onboarding_ticket(
+                        slot_id=slot["slot_id"],
+                        command_id=f"v2-v3-ticket-{slot['alias']}",
+                        issuer_session_id="v2-v3-controller",
+                        issuer_session_capability=bootstrap["session_capability"],
+                        target_session_id=session_id,
+                    )
+                    workforce.claim_template_role(
+                        slot_id=slot["slot_id"],
+                        session_id=session_id,
+                        claim_token=ticket["claim_token"],
+                        session_capability=ticket["session_capability"],
+                        acceptance=ticket["acceptance"],
+                        command_id=f"v2-v3-claim-{slot['alias']}",
+                    )
+                    sessions[slot["alias"]] = session_id
+
+                custom_ownership = json.loads(
+                    json.dumps(
+                        workforce.organization_status()["ownership"]["entries"],
+                        ensure_ascii=False,
+                    )
+                )
+                frontend = next(
+                    item
+                    for item in custom_ownership
+                    if item["owner_role"] == "frontend-engineer"
+                )
+                frontend["paths"] = [
+                    "apps/customer-console/**",
+                    "packages/customer-ui/**",
+                ]
+                ownership_task = workforce.create_task(
+                    session_id=sessions["solution-architect"],
+                    objective="Finalize custom v2 ownership before v3 upgrade",
+                    acceptance_criteria=["Exact custom ownership receives both approvals"],
+                    status="IN_PROGRESS",
+                )
+                ownership_request = "v2-v3-final-ownership"
+                ownership_hash = content_hash(custom_ownership)
+                ownership_approvals: list[str] = []
+                for alias in ("platform-engineer", "security-engineer"):
+                    decision = {
+                        "request_id": ownership_request,
+                        "source_task_id": ownership_task["task_id"],
+                        "target_hash": ownership_hash,
+                        "decision": "APPROVED",
+                        "evidence": [f"{alias} approved custom v2 ownership"],
+                    }
+                    sent = workforce.send_message(
+                        session_id=sessions["solution-architect"],
+                        recipient=alias,
+                        body=json.dumps(decision, ensure_ascii=False),
+                        idempotency_key=f"{ownership_request}:{alias}",
+                        task_id=ownership_task["task_id"],
+                    )
+                    received = workforce.receive_messages(
+                        session_id=sessions[alias],
+                        message_id=sent["message_id"],
+                    )[0]
+                    workforce.ack_message(
+                        session_id=sessions[alias],
+                        message_id=sent["message_id"],
+                        attempt_token=received["attempt_token"],
+                        handler="v2-v3-ownership-approval",
+                        result=decision,
+                    )
+                    ownership_approvals.append(sent["message_id"])
+                finalized = workforce.organization_ownership_finalize(
+                    session_id=sessions["solution-architect"],
+                    command_id="v2-v3-finalize-custom-ownership",
+                    request_id=ownership_request,
+                    adr_task_id=ownership_task["task_id"],
+                    ownership=custom_ownership,
+                    approval_message_ids=ownership_approvals,
+                )
+                self.assertEqual(finalized["status"], "FINAL")
+
+                before = workforce.organization_status()
+                connection = workforce.database.connection
+                identities_before = {
+                    slot["alias"]: {
+                        "slot_id": slot["slot_id"],
+                        "role_id": slot["role_id"],
+                        "employee_id": slot["employee_id"],
+                        "routing_epoch": slot["routing_epoch"],
+                    }
+                    for slot in before["slots"]
+                }
+                counts_before = {
+                    "roles": connection.execute("SELECT COUNT(*) FROM roles").fetchone()[0],
+                    "slots": connection.execute(
+                        "SELECT COUNT(*) FROM organization_slots"
+                    ).fetchone()[0],
+                    "jobs": connection.execute(
+                        "SELECT COUNT(*) FROM organization_onboarding_jobs"
+                    ).fetchone()[0],
+                    "employees": connection.execute(
+                        "SELECT COUNT(*) FROM employees"
+                    ).fetchone()[0],
+                }
+                ownership_row_before = dict(
+                    connection.execute(
+                        """
+                        SELECT revision, status, content_hash, body_json
+                        FROM organization_ownership_policies
+                        WHERE organization_id = ? AND revision = ?
+                        """,
+                        (before["organization_id"], before["ownership"]["revision"]),
+                    ).fetchone()
+                )
+                ownership_bytes_before = ownership_row_before["body_json"].encode("utf-8")
+
+                upgrade_task = workforce.create_task(
+                    session_id=sessions["delivery-manager"],
+                    objective="Upgrade active v2 organization to v3",
+                    acceptance_criteria=["All 15 incumbents confirm the exact v3 hash"],
+                    status="IN_PROGRESS",
+                )
+                target_hash = TemplateRepository(template_root).load(
+                    "enterprise-web-saas-14", 3
+                ).template_hash
+                upgrade_request = "v2-v3-template-upgrade"
+                upgrade_approvals: list[str] = []
+                for alias in (
+                    "product-manager",
+                    "solution-architect",
+                    "compliance-auditor",
+                ):
+                    decision = {
+                        "request_id": upgrade_request,
+                        "source_task_id": upgrade_task["task_id"],
+                        "target_hash": target_hash,
+                        "decision": "APPROVED",
+                        "evidence": [f"{alias} approved exact v3 hash"],
+                    }
+                    sent = workforce.send_message(
+                        session_id=sessions["delivery-manager"],
+                        recipient=alias,
+                        body=json.dumps(decision, ensure_ascii=False),
+                        idempotency_key=f"{upgrade_request}:{alias}",
+                        task_id=upgrade_task["task_id"],
+                    )
+                    received = workforce.receive_messages(
+                        session_id=sessions[alias],
+                        message_id=sent["message_id"],
+                    )[0]
+                    workforce.ack_message(
+                        session_id=sessions[alias],
+                        message_id=sent["message_id"],
+                        attempt_token=received["attempt_token"],
+                        handler="v2-v3-template-approval",
+                        result=decision,
+                    )
+                    upgrade_approvals.append(sent["message_id"])
+                workforce.organization_upgrade(
+                    session_id=sessions["delivery-manager"],
+                    template_id="enterprise-web-saas-14",
+                    template_version=3,
+                    command_id="stage-v2-v3-upgrade",
+                    request_id=upgrade_request,
+                    source_task_id=upgrade_task["task_id"],
+                    approval_message_ids=upgrade_approvals,
+                )
+
+                staged = workforce.organization_status()
+                self.assertEqual(staged["status"], "UPGRADING")
+                self.assertEqual(staged["template_version"], 2)
+                self.assertNotIn("runtime_policy", staged)
+                aliases = list(sessions)
+                for alias in aliases[:-1]:
+                    result = workforce.role_handbook_sync_template(
+                        session_id=sessions[alias],
+                        command_id=f"v2-v3-sync-{alias}",
+                    )
+                    self.assertFalse(result["organization_committed"])
+                    self.assertEqual(workforce.organization_status()["template_version"], 2)
+                final = workforce.role_handbook_sync_template(
+                    session_id=sessions[aliases[-1]],
+                    command_id=f"v2-v3-sync-{aliases[-1]}",
+                )
+                self.assertTrue(final["organization_committed"])
+
+                after = workforce.organization_status()
+                identities_after = {
+                    slot["alias"]: {
+                        "slot_id": slot["slot_id"],
+                        "role_id": slot["role_id"],
+                        "employee_id": slot["employee_id"],
+                        "routing_epoch": slot["routing_epoch"],
+                    }
+                    for slot in after["slots"]
+                }
+                counts_after = {
+                    "roles": connection.execute("SELECT COUNT(*) FROM roles").fetchone()[0],
+                    "slots": connection.execute(
+                        "SELECT COUNT(*) FROM organization_slots"
+                    ).fetchone()[0],
+                    "jobs": connection.execute(
+                        "SELECT COUNT(*) FROM organization_onboarding_jobs"
+                    ).fetchone()[0],
+                    "employees": connection.execute(
+                        "SELECT COUNT(*) FROM employees"
+                    ).fetchone()[0],
+                }
+                ownership_row_after = dict(
+                    connection.execute(
+                        """
+                        SELECT revision, status, content_hash, body_json
+                        FROM organization_ownership_policies
+                        WHERE organization_id = ? AND revision = ?
+                        """,
+                        (after["organization_id"], after["ownership"]["revision"]),
+                    ).fetchone()
+                )
+
+                self.assertEqual(after["status"], "ACTIVE")
+                self.assertEqual(after["template_version"], 3)
+                self.assertEqual(after["missing_roles"], 0)
+                self.assertEqual(len(after["slots"]), 15)
+                self.assertEqual(identities_after, identities_before)
+                self.assertEqual(counts_before, counts_after)
+                self.assertEqual(counts_after, {"roles": 15, "slots": 15, "jobs": 15, "employees": 15})
+                self.assertEqual(after["ownership"]["status"], "FINAL")
+                self.assertEqual(after["ownership"]["revision"], before["ownership"]["revision"])
+                self.assertEqual(after["ownership"]["hash"], before["ownership"]["hash"])
+                self.assertEqual(after["ownership"]["entries"], before["ownership"]["entries"])
+                self.assertEqual(ownership_row_after, ownership_row_before)
+                self.assertEqual(
+                    ownership_row_after["body_json"].encode("utf-8"),
+                    ownership_bytes_before,
+                )
+                self.assertEqual(
+                    after["runtime_policy"]["controller"],
+                    {"model": "gpt-5.6-sol", "effort": "ultra"},
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM organization_slots WHERE status = 'ACTIVE'"
+                    ).fetchone()[0],
+                    15,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM organization_onboarding_jobs WHERE status = 'ACTIVE'"
+                    ).fetchone()[0],
+                    15,
+                )
+            finally:
+                workforce.close()
+
+
 if __name__ == "__main__":
     unittest.main()

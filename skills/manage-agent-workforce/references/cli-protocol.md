@@ -46,15 +46,15 @@ Read [organization protocol](organization-protocol.md) before using these comman
 
 `organization template list` has no body.
 
-`organization template show enterprise-web-saas-14 --version 2` has no body and returns the validated canonical snapshot/hash. Version 1 remains available only when explicitly requested.
+`organization template show enterprise-web-saas-14 --version 3` has no body and returns the validated canonical snapshot/hash. Versions 1 and 2 remain available only when explicitly requested.
 
-`organization bootstrap enterprise-web-saas-14 --version 2`
+`organization bootstrap enterprise-web-saas-14 --version 3`
 
 ```json
-{"command_id":"org-bootstrap-enterprise-v2"}
+{"command_id":"org-bootstrap-enterprise-v3"}
 ```
 
-Run bootstrap once from a fresh unbound organization-controller root after `init` and `doctor`. Version 2 creates 15 PAUSED roles, 15 MISSING slots, and no employees. The controller remains unbound and receives a controller `session_capability`; keep it only in that root and use it through `AGENT_WORKFORCE_SESSION_CAPABILITY`. For first-response-loss recovery, a fresh `session_` UUID4 capability may be pre-seeded in that ephemeral environment before the first call. Only its hash is stored. An unauthenticated exact replay never returns or rotates the secret; an authenticated exact replay rotates it and fences the old value. Automatic mode onboards the saved slots in governance 7, development 4, then operations 4. Explicit version 1 retains its historical 14-slot 6 + 4 + 4 behavior.
+Run bootstrap once from a fresh unbound organization-controller root after `init` and `doctor`. Version 3 creates 15 PAUSED roles, 15 MISSING slots, and no employees. The controller remains unbound and receives a controller `session_capability`; keep it only in that root and use it through `AGENT_WORKFORCE_SESSION_CAPABILITY`. For first-response-loss recovery, a fresh `session_` UUID4 capability may be pre-seeded in that ephemeral environment before the first call. Only its hash is stored. An unauthenticated exact replay never returns or rotates the secret; an authenticated exact replay rotates it and fences the old value. Automatic mode onboards the saved slots in governance 7, development 4, then operations 4. Explicit versions 1 and 2 retain their legacy behavior.
 
 `organization status` has no body. It returns the organization/template ID, version/hash, state, ownership state/revision, slot/employee status, missing-role count, and pending-upgrade state.
 

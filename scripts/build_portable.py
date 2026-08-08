@@ -62,6 +62,7 @@ def _load_publisher_module():
 _PUBLISHER = _load_publisher_module()
 PublishError = _PUBLISHER.PublishError
 V030_REQUIRED_PATHS = _PUBLISHER.V030_REQUIRED_PATHS
+V040_REQUIRED_PATHS = _PUBLISHER.V040_REQUIRED_PATHS
 _read_json_for_integrity = _PUBLISHER._read_json_for_integrity
 _validate_source = _PUBLISHER._validate_source
 
@@ -122,14 +123,22 @@ def _required_paths(root: Path, manifest: dict[str, object]) -> set[str]:
     version = str(manifest["version"])
     parts = version.split("-", 1)[0].split("+", 1)[0].split(".")
     if len(parts) == 3 and all(part.isdigit() for part in parts):
-        if tuple(int(part) for part in parts) >= (0, 3, 0):
+        version_tuple = tuple(int(part) for part in parts)
+        if version_tuple >= (0, 4, 0):
+            required.update(V040_REQUIRED_PATHS)
+            integrity_error = "v0.4 release integrity manifest is missing or invalid"
+        elif version_tuple >= (0, 3, 0):
             required.update(V030_REQUIRED_PATHS)
+            integrity_error = "v0.3 release integrity manifest is missing or invalid"
+        else:
+            integrity_error = "release integrity manifest is missing or invalid"
+        if version_tuple >= (0, 3, 0):
             integrity_path = root / ".codex-plugin" / "release-integrity.json"
             try:
                 integrity = json.loads(integrity_path.read_text(encoding="utf-8"))
                 files = integrity["files"]
             except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
-                raise PortableBuildError("v0.3 release integrity manifest is missing or invalid") from exc
+                raise PortableBuildError(integrity_error) from exc
             if not isinstance(files, dict) or any(not isinstance(path, str) for path in files):
                 raise PortableBuildError("v0.3 release integrity file inventory is invalid")
             required.update(files)
@@ -163,6 +172,7 @@ def _run_git(plugin_root: Path, *args: str) -> bytes:
 
 def tracked_portable_files(plugin_root: Path) -> list[str]:
     manifest = _validate_portable_source(plugin_root)
+    required = _required_paths(plugin_root, manifest)
     raw = _run_git(plugin_root, "ls-files", "-z")
     paths = [item.decode("utf-8") for item in raw.split(b"\0") if item]
     selected: list[str] = []
@@ -175,7 +185,12 @@ def tracked_portable_files(plugin_root: Path) -> list[str]:
         if path.name.endswith((".pyc", ".pyo")) or path.name == ".publish-manifest.json":
             continue
         selected.append(path.as_posix())
-    missing = sorted(_required_paths(plugin_root, manifest) - set(selected))
+    selected.extend(
+        relative
+        for relative in sorted(required)
+        if relative not in selected
+    )
+    missing = sorted(required - set(selected))
     if missing:
         raise PortableBuildError("Portable source is missing required tracked files: " + ", ".join(missing))
     return sorted(set(selected))

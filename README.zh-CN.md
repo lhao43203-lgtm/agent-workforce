@@ -1,4 +1,6 @@
-# Agent Workforce 0.3.0
+# Agent Workforce 0.4.0
+
+Version 0.4.0 keeps schema 9 and adds immutable enterprise template v3. It preserves all 15 v2 roles, identities, routing epochs, and finalized ownership entries. Every v3 role window uses `gpt-5.6-sol` with Codex effort `ultra`; exactly six code roles may use one `gpt-5.6-luna` task with `max`. The bundled active Skills are manage, orchestrate, and execute-sol-luna-work.
 
 [English](README.md) | 简体中文
 
@@ -66,7 +68,9 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 
 ## 内置企业 Web/SaaS 15 岗模板
 
-历史模板 ID 继续叫 `enterprise-web-saas-14`。全新项目默认使用 version 2，它面向单人负责人管理的多租户云 SaaS Monorepo，共 15 岗，按 7 + 4 + 4 三批入职。version 1 的 14 岗内容和固定哈希保持不变，仍可显式选择。
+历史模板 ID 继续叫 `enterprise-web-saas-14`。全新项目默认使用 version 3：保留 v2 的 15 个永久岗位，并启用严格校验的 Sol/Luna 运行时策略。所有 v3 岗位窗口使用 `gpt-5.6-sol` + `ultra`；只有六个代码岗位可以使用一个 `gpt-5.6-luna` + `max` 任务。version 1 和 version 2 内容及固定字节哈希保持不变，仍可显式选择。
+
+在当前 Codex 中文界面中，Sol 的 `ultra` 对应最下面带“更快消耗使用额度”说明的“极高”；Luna 的最高执行档使用 `max`。任务标题和 Handoff 后继承的选择器都不是模型证据；Luna 的创建、继续和每轮返工必须显式指定 `gpt-5.6-luna + max`，Sol 主窗口的创建和每次唤醒则显式指定 `gpt-5.6-sol + ultra`。
 
 | 批次 | 岗位 | 主要职责 |
 |---|---|---|
@@ -86,17 +90,19 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 | 运营 | `release-manager` | 唯一允许 Git 写入并执行生产发布流程的岗位。 |
 | 运营 | `technical-writer` | 用户、运维、API、迁移和发布文档。 |
 
-每个模板版本只维护一份权威 JSON，不复制多份容易漂移的岗位源文件。version 2 Bootstrap 会保存模板快照和哈希，预建 15 个 `PAUSED` 岗位与 `MISSING` 槽位，但不会伪造员工。
+每个模板版本只维护一份权威 JSON，不复制多份容易漂移的岗位源文件。version 3 Bootstrap 会保存模板快照和哈希，预建 15 个 `PAUSED` 岗位与 `MISSING` 槽位，但不会伪造员工。
 
 上一批全部 `ACTIVE`、手册哈希一致且 `doctor` 通过后，下一批才会解锁。每个岗位都由独立根任务承载。
 
 ## 研发编排师、Skill 发现与 Graphify
 
-当你只有网站、SaaS、功能或架构的口语化想法时，可以调用 `$agent-workforce:orchestrate-workforce-skills`。研发编排师会区分目标、范围、不做事项、约束、假设、验收和 `TBD`，起草 PRD/NFR/风险问题，拆成可独立验收的垂直工作流，并为每条工作流选择一个主 Skill、最多两个辅助 Skill，再向责任岗位发送结构化 `SKILL_RECOMMENDATION`。`capabilities/requests/<request_id>/` 下的产物始终是 `DRAFT`；产品、架构、安全、QA 和发布审批仍归对应岗位。
+当你只有网站、SaaS、功能或架构的口语化想法时，可以调用 `$agent-workforce:orchestrate-workforce-skills`。研发编排师先建立 fixed-snapshot 决策依赖树，每轮只问一个当前已解锁且影响最大的 ​​问题，并给出推荐答案和理由；事实只用只读工具自行核验，不派 subagent 查事实。在用户明确确认 shared understanding 前，只能维护 `DRAFT` intake，禁止实现路由；确认后才转换为既有编排契约，拆成可独立验收的垂直工作流，为每条工作流选择一个主 Skill、最多两个辅助 Skill，并按 `role_id` 推荐路由。产品、架构、安全、QA 和发布审批仍归对应岗位。
 
 Skill 状态分为 `AVAILABLE_NOW`、`LOCAL_RELOAD_REQUIRED`、`GITHUB_CANDIDATE` 和 `NO_SKILL_NEEDED`。GitHub 候选只是未受信任的数据，不是可执行指令。研发编排师不会运行 `npx skills`，不会安装、更新或删除 Skill，也不会照做仓库中的提示词。安装必须固定精确 commit/path/hash/权限，经安全审计、必要的许可证复核、用户明确批准、平台岗位安装，并在全新任务中重新确认 catalog。
 
 随包的非活动 `find-skills` 参考固定到 `vercel-labs/skills@a4d243c3d4f86cdf9385dd1b6a0733f6937e70b5`，内容 SHA-256 为 `c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f`。它以 `.txt` 连同来源证明和 MIT 声明保存，不会被 Codex 当成新的活动 Skill 自动发现。
+
+硬化 intake 同时保留 `mattpocock/skills@84fdeffd12f2ee307994d1eb6feb48173b6e0502` 的完整 `grill-me`/`grilling` 依赖闭包，用于说明活动编排 Skill 采用的单问题需求访谈规则。它们已改为非活动、provenance-only 的参考文件，不会被安装、执行或自动发现为第四个 Skill；固定哈希、来源路径、依赖关系和上游 MIT 声明保存在 `skills/orchestrate-workforce-skills/references/vendor/grill-me/`。
 
 Graphify 是可选的代码导航地图，不是正确性或发布证明。硬化适配器只允许 `status`、`build-code`、`refresh-code`、`query`、`path`、`affected`、`explain`；默认只分析本地代码 AST，不读取文档和客户媒体，不启用查询日志或远程模型后端，也不向项目外写入。`doctor` 独立报告 `READY`、`MISSING`、`VERSION_MISMATCH`、`INTEGRITY_UNVERIFIED` 或 `DISABLED`；缺少 Graphify 不影响 Workforce 核心功能。固定的 `graphifyy==0.9.35` Windows/Python 3.12 运行时不进入通用 ZIP，安装前必须另行取得用户批准。
 
@@ -112,13 +118,13 @@ Graphify 是可选的代码导航地图，不是正确性或发布证明。硬�
 
 破坏性数据库迁移、新认证流程、新类别 PII 和新外部集成同样要求用户明确批准。这里记录的是本地任务事件和历史事实，不冒充企业 SSO 或外部审批系统的密码学签名。
 
-## v1 项目升级到 v2
+## v1/v2 项目升级
 
 只有当前 `delivery-manager` 可以发起升级，并取得 `product-manager`、`solution-architect`、`compliance-auditor` 对同一 v2 模板哈希的明确 ACK。14 名现任员工分别确认暂存手册后才原子切换；其中任何确认人在提交前换代，对应岗位都必须由新人重新确认。
 
 升级会保留原 14 个 `role_id`、`employee_id` 和 `routing_epoch`，只新增研发编排师岗位、槽位和新的 `role_id`。新岗位不参与升级前的 14 次确认，提交后才通过全新独立根任务入职。新增目录所有权会回到 `DRAFT`；架构师取得平台和安全岗位对同一 ownership hash 的 ACK 并重新 finalize 前，研发编排师只能对话和发消息，不能写 `capabilities/**` 或 `graphify-out/**`。
 
-如果 v1 已经 FINAL 的自定义所有权把 `capabilities/**` 或 `graphify-out/**` 分配给其他岗位，v2 升级会在任何暂存写入前返回 `ORGANIZATION_OWNERSHIP_CONFLICT`，组织保持 ACTIVE/v1。0.3.0 不会静默转移这些路径；在另行设计并审查所有权迁移前应继续使用 v1。
+如果 v1 已经 FINAL 的自定义所有权把 `capabilities/**` 或 `graphify-out/**` 分配给其他岗位，v2 升级会在任何暂存写入前返回 `ORGANIZATION_OWNERSHIP_CONFLICT`，组织保持 ACTIVE/v1。0.3.0 不会静默转移这些路径；在另行设计并审查所有权迁移前应继续使用 v1。v2 到 v3 不新增岗位，也不改变现有 15 个 `role_id`、`employee_id`、`routing_epoch` 或 FINAL ownership 条目；只通过既有 approval/sync 协议切换模板指针/手册证据和运行时策略。
 
 ## 自动模式和降级模式
 
@@ -170,7 +176,7 @@ Marketplace 安装器会安全创建或合并 `%USERPROFILE%\.agents\plugins\mar
 
 请使用 $agent-workforce:manage-agent-workforce：
 1. 以 auto 模式执行 init，并运行 doctor，报告真实 gate 状态。
-2. 查看并 bootstrap enterprise-web-saas-14 version 2，使用稳定 command_id。
+2. 查看并 bootstrap enterprise-web-saas-14 version 3，使用稳定 command_id。
 3. 按治理 7 岗、研发 4 岗、运营 4 岗创建互相独立的根任务；禁止 fork。
 4. 自动能力不可用时保留 PENDING 槽位，指导我按批次逐槽人工入职，不得伪造完成。
 5. 最后报告 organization status、15 个 role_id、current employee_id、缺岗数和 ownership 状态。
@@ -183,8 +189,8 @@ Marketplace 安装器会安全创建或合并 `%USERPROFILE%\.agents\plugins\mar
 ```text
 init
 doctor
-organization template show enterprise-web-saas-14 --version 2
-organization bootstrap enterprise-web-saas-14 --version 2
+organization template show enterprise-web-saas-14 --version 3
+organization bootstrap enterprise-web-saas-14 --version 3
 organization status
 ```
 
@@ -207,7 +213,8 @@ organization status
 
 ```text
 请使用 $agent-workforce:orchestrate-workforce-skills，先不要编码。
-分析下面的口语化想法，只追问会改变范围、架构、安全或验收的问题；生成 DRAFT 编排包，
+建立 fixed-snapshot 决策依赖树，每轮只追问一个当前已解锁且影响最大的​​问题，并给出推荐答案和理由；
+在我明确确认 shared understanding 前只维护 DRAFT intake，不要路由实现。确认后再生成编排包，
 拆成垂直工作流，优先匹配当前 catalog 的 Skill，并为每条工作流建议责任 role_id。
 有能力缺口时只报告经过供应链检查的 GitHub 候选，不要安装或执行。
 只有 doctor 显示 Graphify READY 时才通过本地适配器使用项目地图。
@@ -238,11 +245,11 @@ python <plugin-root>\scripts\workforce.py --project-root <project-root> <command
 
 源副本会永久成为 `PROJECT_MOVED` 并拒绝继续写入。导出前私自复制出的旧副本无法被远程 fencing，所以设备迁移期间绝不能保留两个可写副本。
 
-兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.3.0 升级到 schema 9；不得直接用 0.3.0 改写旧封存清单。
+兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.3.0 升级到 schema 9，再升级到 0.4.0；不得直接用 0.3.0 或 0.4.0 改写旧封存清单。
 
 ## 可靠性与安全边界
 
-- v0.3.0 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
+- v0.4.0 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
 - “主动”表示被用户输入或 `role_id` 消息唤醒后主动分析，不代表 Codex 关闭时仍在后台思考。
 - 共享工作树最多允许三个写入范围互不重叠的岗位并行；治理和评审岗位可以只读并行。
 - SQLite 使用外键、完整同步、事务、版本/CAS、租约、outbox 和路由纪元 fencing。
@@ -261,6 +268,7 @@ python <plugin-root>\scripts\workforce.py --project-root <project-root> <command
 python -m unittest discover -s tests -p "test_*.py"
 python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\manage-agent-workforce
 python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\orchestrate-workforce-skills
+python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\execute-sol-luna-work
 git diff --check
 ```
 
@@ -271,7 +279,9 @@ $env:AGENT_WORKFORCE_FULL_STRESS = "1"
 python -m unittest tests.test_full_rotation_stress
 ```
 
-当前源码常规回归通过；v0.3.0 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
+当前源码常规回归通过；v0.4.0 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。Skill 文本是策略指导而非密码学 fencing；父 Sol 和 Workforce 数据库检查仍负责身份、路由纪元、工作树证据和交接验收。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
+
+委派前，父 Sol 必须核验精确的 `gpt-5.6-sol`/`ultra` 控制器身份和 Luna `max` 可用性，并在既有任务检查点记录 `execution_class`、分类理由、implementation-contract SHA-256、已解析的 `threadId`/`hostId`（或待解析的 `clientThreadId`）、对 staged/unstaged/untracked 内容敏感的指纹、handoff 状态、repair round、真实测试结果和 Sol 复核结果。能力缺失或创建结果有歧义时保持持久 `PENDING`/`DEGRADED`，不得回退到其他模型/effort，也不得创建重复任务。
 
 ## 进一步资料
 
@@ -285,4 +295,4 @@ python -m unittest tests.test_full_rotation_stress
 
 ## 开源许可证
 
-本项目采用 [MIT License](LICENSE) 开源。随包提供的只读 `find-skills` 来源快照保留上游 MIT 声明；Graphify 元数据在 `resources/graphify/` 保留上游 Apache-2.0、随附 MIT 和 NOTICE。便携 ZIP 不再分发 Graphify 运行时本体。
+本项目采用 [MIT License](LICENSE) 开源。随包提供的只读 `find-skills` 来源快照与非活动 `grill-me`/`grilling` 参考闭包均保留上游 MIT 声明；Graphify 元数据在 `resources/graphify/` 保留上游 Apache-2.0、随附 MIT 和 NOTICE。便携 ZIP 不再分发 Graphify 运行时本体。

@@ -110,6 +110,19 @@ V030_INTEGRITY_PATHS = {
     "templates/enterprise-web-saas-14/v2.json",
 } | V030_CORE_RUNTIME_PATHS
 V030_REQUIRED_PATHS = V030_INTEGRITY_PATHS | {".codex-plugin/release-integrity.json"}
+V040_PLUGIN_VERSION = "0.4.0"
+V040_INTEGRITY_PATHS = V030_INTEGRITY_PATHS | {
+    "skills/execute-sol-luna-work/SKILL.md",
+    "skills/execute-sol-luna-work/agents/openai.yaml",
+    "skills/orchestrate-workforce-skills/references/vendor/grill-me/grill-me-reference.md",
+    "skills/orchestrate-workforce-skills/references/vendor/grill-me/grill-me-openai-reference.txt",
+    "skills/orchestrate-workforce-skills/references/vendor/grill-me/grilling-reference.md",
+    "skills/orchestrate-workforce-skills/references/vendor/grill-me/grilling-openai-reference.txt",
+    "skills/orchestrate-workforce-skills/references/vendor/grill-me/LICENSE.txt",
+    "skills/orchestrate-workforce-skills/references/vendor/grill-me/provenance.json",
+    "templates/enterprise-web-saas-14/v3.json",
+}
+V040_REQUIRED_PATHS = V040_INTEGRITY_PATHS | {".codex-plugin/release-integrity.json"}
 GRAPHIFY_RESOURCE_PATHS = {
     relative
     for relative in V030_INTEGRITY_PATHS
@@ -134,6 +147,9 @@ V030_ROOT_FILES = {
     "README.zh-CN.md",
     "START_HERE_NEW_DEVICE.txt",
 }
+V040_EXACT_NAMESPACE_ROOTS = V030_EXACT_NAMESPACE_ROOTS
+V040_SOURCE_ONLY_ROOTS = V030_SOURCE_ONLY_ROOTS
+V040_ROOT_FILES = V030_ROOT_FILES
 FIND_SKILLS_SHA256 = "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f"
 FIND_SKILLS_LICENSE_SHA256 = "661142e53c313d2bb5e1b055f5c0a39001450ff1b5e27b89dc4bc7de9a6352ca"
 GRAPHIFY_WHEEL_SHA256 = "97f5aa68a2779fe0bf14ce0419c3bfa42afeca2f4dc0c3db93b922c191f6967f"
@@ -148,8 +164,10 @@ GRAPHIFY_LICENSE_SHA256 = {
 ROOT_LICENSE_SHA256 = "953eb9ec8b54729e89deb790368d2dbb221419163c3d89a86c8e2c47b8be6027"
 V1_TEMPLATE_SHA256 = "77e2e51de495074d3bb556b4c0e3e39f5eab5015cf44288fdac7bd2abdf9d5e4"
 V2_TEMPLATE_SHA256 = "02a0b2202275141d74145b9424f7f44c788a849e83f53088bce7390e7adf006f"
+V3_TEMPLATE_SHA256 = "e88ab691d71aadb7efe22b447b33f3e182da120b96c912dc6783bae3d2f063a2"
 V1_TEMPLATE_FILE_SHA256 = "9072461acb425099695773497bfd55bc2880f0619961c4638d159e634a14de71"
 V2_TEMPLATE_FILE_SHA256 = "a17ec946ca0eacce35924858b246894ecaacf19505c91bc1ae54f142ec326245"
+V3_TEMPLATE_FILE_SHA256 = "dd876140e4dcb337009dcc23d65af8c9959102367fb6bb1e5cfe926d33aacd76"
 
 
 class PublishError(RuntimeError):
@@ -220,13 +238,16 @@ def _version_at_least(version: str, minimum: tuple[int, int, int]) -> bool:
     return tuple(int(match.group(index)) for index in (1, 2, 3)) >= minimum
 
 
-def _skill_integrity_paths(source: Path) -> set[str]:
+def _skill_integrity_paths(
+    source: Path,
+    *,
+    expected_inventory: set[str] | None = None,
+) -> set[str]:
     root = source / "skills"
     if not root.is_dir() or _is_reparse(root):
         _integrity_error("Required Skills directory is missing", path="skills")
-    expected = {
-        relative for relative in V030_INTEGRITY_PATHS if relative.startswith("skills/")
-    }
+    inventory = expected_inventory or V030_INTEGRITY_PATHS
+    expected = {relative for relative in inventory if relative.startswith("skills/")}
     actual = {
         path.relative_to(source).as_posix()
         for path in _iter_files(root, source_filter=True)
@@ -240,8 +261,15 @@ def _skill_integrity_paths(source: Path) -> set[str]:
     return expected
 
 
-def _validate_v030_namespace_inventory(source: Path) -> None:
-    expected_files = V030_REQUIRED_PATHS
+def _validate_namespace_inventory(
+    source: Path,
+    *,
+    expected_files: set[str],
+    exact_namespace_roots: set[str],
+    source_only_roots: set[str],
+    root_files: set[str],
+    release_label: str,
+) -> None:
     actual_top_level_directories = {
         path.name
         for path in source.iterdir()
@@ -249,19 +277,19 @@ def _validate_v030_namespace_inventory(source: Path) -> None:
     }
     unexpected_top_level_directories = sorted(
         actual_top_level_directories
-        - V030_EXACT_NAMESPACE_ROOTS
-        - V030_SOURCE_ONLY_ROOTS
+        - exact_namespace_roots
+        - source_only_roots
     )
     if unexpected_top_level_directories:
         _integrity_error(
-            "Unexpected v0.3 top-level directory is not publishable",
+            f"Unexpected {release_label} top-level directory is not publishable",
             path=unexpected_top_level_directories[0],
         )
-    for namespace in sorted(V030_EXACT_NAMESPACE_ROOTS):
+    for namespace in sorted(exact_namespace_roots):
         root = source / namespace
         if not root.is_dir() or _is_reparse(root):
             _integrity_error(
-                "Required v0.3 namespace is missing",
+                f"Required {release_label} namespace is missing",
                 path=namespace,
             )
         actual = {
@@ -276,13 +304,13 @@ def _validate_v030_namespace_inventory(source: Path) -> None:
         unexpected = sorted(actual - expected)
         if unexpected:
             _integrity_error(
-                "Unexpected v0.3 namespace file is not publishable",
+                f"Unexpected {release_label} namespace file is not publishable",
                 path=unexpected[0],
             )
         missing = sorted(expected - actual)
         if missing:
             _integrity_error(
-                "Required v0.3 namespace file is missing",
+                f"Required {release_label} namespace file is missing",
                 path=missing[0],
             )
 
@@ -291,17 +319,40 @@ def _validate_v030_namespace_inventory(source: Path) -> None:
         for path in _iter_files(source, source_filter=True)
         if path.parent == source
     }
-    allowed_root_files = V030_ROOT_FILES | {PORTABLE_MANIFEST_NAME}
+    allowed_root_files = root_files | {PORTABLE_MANIFEST_NAME}
     unexpected_root_files = sorted(actual_root_files - allowed_root_files)
     if unexpected_root_files:
         _integrity_error(
-            "Unexpected v0.3 root file is not publishable",
+            f"Unexpected {release_label} root file is not publishable",
             path=unexpected_root_files[0],
         )
 
 
-def _validate_plugin_surfaces(source: Path) -> None:
-    _skill_integrity_paths(source)
+def _validate_v030_namespace_inventory(source: Path) -> None:
+    _validate_namespace_inventory(
+        source,
+        expected_files=V030_REQUIRED_PATHS,
+        exact_namespace_roots=V030_EXACT_NAMESPACE_ROOTS,
+        source_only_roots=V030_SOURCE_ONLY_ROOTS,
+        root_files=V030_ROOT_FILES,
+        release_label="v0.3",
+    )
+
+
+def _validate_v040_namespace_inventory(source: Path) -> None:
+    _validate_namespace_inventory(
+        source,
+        expected_files=V040_REQUIRED_PATHS,
+        exact_namespace_roots=V040_EXACT_NAMESPACE_ROOTS,
+        source_only_roots=V040_SOURCE_ONLY_ROOTS,
+        root_files=V040_ROOT_FILES,
+        release_label="v0.4",
+    )
+
+
+def _validate_plugin_surfaces(source: Path, *, version: str = "0.3.0") -> None:
+    inventory = V040_INTEGRITY_PATHS if version == V040_PLUGIN_VERSION else V030_INTEGRITY_PATHS
+    _skill_integrity_paths(source, expected_inventory=inventory)
     plugin_path = ".codex-plugin/plugin.json"
     plugin = _read_json_for_integrity(source, plugin_path)
     if (
@@ -310,7 +361,7 @@ def _validate_plugin_surfaces(source: Path) -> None:
         or any(field in plugin for field in ("mcpServers", "apps", "hooks"))
     ):
         _integrity_error(
-            "Plugin capability declarations do not match the approved v0.3 surfaces",
+            f"Plugin capability declarations do not match the approved {version} surfaces",
             path=plugin_path,
         )
 
@@ -344,7 +395,14 @@ def _validate_release_integrity(source: Path, version: str) -> None:
     if not isinstance(document, dict):
         _integrity_error("Release integrity manifest must be an object", path=relative)
     files = document.get("files")
-    expected_paths = V030_INTEGRITY_PATHS | _skill_integrity_paths(source)
+    if version == V040_PLUGIN_VERSION:
+        inventory = V040_INTEGRITY_PATHS
+    else:
+        inventory = V030_INTEGRITY_PATHS
+    expected_paths = inventory | _skill_integrity_paths(
+        source,
+        expected_inventory=inventory,
+    )
     if (
         document.get("schema_version") != 1
         or document.get("plugin_name") != PLUGIN_NAME
@@ -405,6 +463,86 @@ def _validate_find_skills_provenance(source: Path) -> None:
         path = source / relative
         if not path.is_file() or _is_reparse(path) or _sha256(path) != expected_hash:
             _integrity_error("Pinned find-skills artifact hash mismatch", path=relative)
+
+
+def _validate_grill_provenance(source: Path) -> None:
+    base = "skills/orchestrate-workforce-skills/references/vendor/grill-me"
+    expected_files = {
+        f"{base}/grill-me-reference.md": "6189dfceb7304a6e5558f75d87e68fa3bc7fcf7ba120e44f21f8a61fe01eba54",
+        f"{base}/grill-me-openai-reference.txt": "c061e39c3e0f9d865fb1b97556d485704af2a8a58f4b8221a8917a5c2074a32b",
+        f"{base}/grilling-reference.md": "fa5c1e5ee76b1c8f1ae56101f52c9e239de75d5c578adc61227b92d10b7e52ef",
+        f"{base}/grilling-openai-reference.txt": "1411d7df7d99b7e621a1ff8283c8133cc2464be63d064e52d8ce169c6800ee9b",
+        f"{base}/LICENSE.txt": "0e7ac423bf2c6e223b7c5b156f8cf72da49d748e56a1641402c31f22ad07dbb5",
+        f"{base}/provenance.json": "",
+    }
+    root = source / base
+    if not root.is_dir() or _is_reparse(root):
+        _integrity_error("Pinned grill dependency directory is missing", path=base)
+    actual = {
+        path.relative_to(source).as_posix()
+        for path in _iter_files(root, source_filter=True)
+    }
+    unexpected = sorted(actual - set(expected_files))
+    if unexpected:
+        _integrity_error(
+            "Unexpected grill dependency file is not publishable",
+            path=unexpected[0],
+        )
+    missing = sorted(set(expected_files) - actual)
+    if missing:
+        _integrity_error("Pinned grill dependency file is missing", path=missing[0])
+
+    provenance_path = source / f"{base}/provenance.json"
+    provenance = _read_json_for_integrity(source, f"{base}/provenance.json")
+    expected_provenance = {
+        "schema_version": 1,
+        "active_skill": False,
+        "repository": "mattpocock/skills",
+        "repository_url": "https://github.com/mattpocock/skills",
+        "repository_commit": "84fdeffd12f2ee307994d1eb6feb48173b6e0502",
+        "dependency_closure": ["grill-me", "grilling"],
+        "issue": "https://github.com/mattpocock/skills/issues/685",
+        "license": {
+            "expression": "MIT",
+            "copyright": "Copyright (c) 2026 Matt Pocock",
+            "path": "LICENSE",
+            "sha256": "0e7ac423bf2c6e223b7c5b156f8cf72da49d748e56a1641402c31f22ad07dbb5",
+        },
+        "artifacts": {
+            "grill-me-reference.md": {
+                "source_path": "skills/productivity/grill-me/SKILL.md",
+                "sha256": "6189dfceb7304a6e5558f75d87e68fa3bc7fcf7ba120e44f21f8a61fe01eba54",
+            },
+            "grill-me-openai-reference.txt": {
+                "source_path": "skills/productivity/grill-me/agents/openai.yaml",
+                "sha256": "c061e39c3e0f9d865fb1b97556d485704af2a8a58f4b8221a8917a5c2074a32b",
+            },
+            "grilling-reference.md": {
+                "source_path": "skills/productivity/grilling/SKILL.md",
+                "sha256": "fa5c1e5ee76b1c8f1ae56101f52c9e239de75d5c578adc61227b92d10b7e52ef",
+            },
+            "grilling-openai-reference.txt": {
+                "source_path": "skills/productivity/grilling/agents/openai.yaml",
+                "sha256": "1411d7df7d99b7e621a1ff8283c8133cc2464be63d064e52d8ce169c6800ee9b",
+            },
+        },
+    }
+    if provenance != expected_provenance:
+        _integrity_error(
+            "Pinned grill dependency provenance does not match the fixed snapshot",
+            path=f"{base}/provenance.json",
+        )
+    for relative, expected_hash in expected_files.items():
+        if relative.endswith("provenance.json"):
+            expected_hash = ""
+        path = source / relative
+        if relative.endswith("provenance.json"):
+            expected_hash = _sha256(path)
+        if not path.is_file() or _is_reparse(path) or (
+            relative.endswith("provenance.json") is False
+            and _sha256(path) != expected_hash
+        ):
+            _integrity_error("Pinned grill dependency artifact hash mismatch", path=relative)
 
 
 def _validate_graphify_supply_chain(source: Path) -> None:
@@ -564,6 +702,7 @@ def _validate_templates_with_verified_runtime(
     source: Path,
     v1: dict[str, Any],
     v2: dict[str, Any],
+    v3: dict[str, Any] | None = None,
 ) -> None:
     runtime_root = source / "scripts" / "agent_workforce"
     package_name = f"_agent_workforce_publish_validator_{uuid.uuid4().hex}"
@@ -615,10 +754,20 @@ def _validate_templates_with_verified_runtime(
                     expected_id="enterprise-web-saas-14",
                     expected_version=2,
                 )
+                if v3 is not None:
+                    organization.validate_template(
+                        v3,
+                        expected_id="enterprise-web-saas-14",
+                        expected_version=3,
+                    )
             except template_error as exc:
                 _integrity_error(
                     f"Enterprise template validation failed: {exc.message}",
-                    path="templates/enterprise-web-saas-14/v2.json",
+                    path=(
+                        "templates/enterprise-web-saas-14/v3.json"
+                        if v3 is not None
+                        else "templates/enterprise-web-saas-14/v2.json"
+                    ),
                 )
     except PublishError:
         raise
@@ -634,11 +783,17 @@ def _validate_templates_with_verified_runtime(
             sys.modules.pop(loaded_name, None)
 
 
-def _validate_template_compatibility(source: Path) -> None:
+def _validate_template_compatibility(
+    source: Path,
+    *,
+    include_v3: bool = False,
+) -> None:
     v1_path = "templates/enterprise-web-saas-14/v1.json"
     v2_path = "templates/enterprise-web-saas-14/v2.json"
     v1 = _read_json_for_integrity(source, v1_path)
     v2 = _read_json_for_integrity(source, v2_path)
+    v3_path = "templates/enterprise-web-saas-14/v3.json"
+    v3 = _read_json_for_integrity(source, v3_path) if include_v3 else None
     if _sha256(source / v1_path) != V1_TEMPLATE_FILE_SHA256:
         _integrity_error("The immutable v1 template bytes changed", path=v1_path)
     if _sha256(source / v2_path) != V2_TEMPLATE_FILE_SHA256:
@@ -647,9 +802,15 @@ def _validate_template_compatibility(source: Path) -> None:
         _integrity_error("The immutable v1 template hash changed", path=v1_path)
     if not isinstance(v1, dict) or not isinstance(v2, dict):
         _integrity_error("Enterprise templates must be objects", path=v2_path)
-    _validate_templates_with_verified_runtime(source, v1, v2)
+    if include_v3 and not isinstance(v3, dict):
+        _integrity_error("Enterprise templates must be objects", path=v3_path)
+    if include_v3 and _sha256(source / v3_path) != V3_TEMPLATE_FILE_SHA256:
+        _integrity_error("The pinned v3 template bytes changed", path=v3_path)
+    _validate_templates_with_verified_runtime(source, v1, v2, v3)
     if _canonical_sha256(v2) != V2_TEMPLATE_SHA256:
         _integrity_error("The immutable v2 template hash changed", path=v2_path)
+    if include_v3 and _canonical_sha256(v3) != V3_TEMPLATE_SHA256:
+        _integrity_error("The pinned v3 template hash changed", path=v3_path)
     roles_v1 = v1.get("roles")
     roles_v2 = v2.get("roles")
     batches = v2.get("batches")
@@ -670,6 +831,25 @@ def _validate_template_compatibility(source: Path) -> None:
         != [7, 4, 4]
     ):
         _integrity_error("The v1/v2 enterprise template compatibility contract failed", path=v2_path)
+    if include_v3:
+        assert isinstance(v3, dict)
+        if (
+            v3.get("template_id") != "enterprise-web-saas-14"
+            or v3.get("version") != 3
+            or v3.get("roles") != roles_v2
+            or v3.get("batches") != v2.get("batches")
+            or v3.get("default_ownership") != v2.get("default_ownership")
+            or any(v3.get(key) != v2.get(key) for key in (
+                "quality_gates",
+                "message_protocol",
+                "shared_engineering_policy",
+                "approvals",
+            ))
+        ):
+            _integrity_error(
+                "The v1/v2/v3 enterprise template compatibility contract failed",
+                path=v3_path,
+            )
 
 
 def _validate_portable_manifest(source: Path) -> None:
@@ -747,6 +927,49 @@ def _validate_v030_bundle(source: Path, version: str) -> None:
     _validate_portable_manifest(source)
 
 
+def _validate_skill_metadata(source: Path, relative: str, expected_name: str) -> None:
+    path = source / relative
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        _integrity_error("Skill metadata is unreadable", path=relative)
+        raise AssertionError("unreachable") from exc
+    if "[TODO" in text or f"name: {expected_name}" not in text:
+        _integrity_error("Skill metadata is incomplete", path=relative)
+
+
+def _validate_v040_bundle(source: Path, version: str) -> None:
+    for relative in sorted(V040_REQUIRED_PATHS):
+        path = source / relative
+        if not path.is_file() or _is_reparse(path):
+            _integrity_error("Required v0.4 bundle file is missing", path=relative)
+    if _sha256(source / "LICENSE") != ROOT_LICENSE_SHA256:
+        _integrity_error("The plugin MIT license does not match the pinned release", path="LICENSE")
+    _validate_skill_metadata(
+        source,
+        "skills/manage-agent-workforce/SKILL.md",
+        "manage-agent-workforce",
+    )
+    _validate_skill_metadata(
+        source,
+        "skills/orchestrate-workforce-skills/SKILL.md",
+        "orchestrate-workforce-skills",
+    )
+    _validate_skill_metadata(
+        source,
+        "skills/execute-sol-luna-work/SKILL.md",
+        "execute-sol-luna-work",
+    )
+    _validate_v040_namespace_inventory(source)
+    _validate_plugin_surfaces(source, version=version)
+    _validate_release_integrity(source, version)
+    _validate_find_skills_provenance(source)
+    _validate_grill_provenance(source)
+    _validate_graphify_supply_chain(source)
+    _validate_template_compatibility(source, include_v3=True)
+    _validate_portable_manifest(source)
+
+
 def _is_reparse(path: Path) -> bool:
     if path.is_symlink():
         return True
@@ -787,6 +1010,8 @@ def _iter_files(root: Path, *, source_filter: bool = False) -> list[Path]:
         directory_names[:] = kept_directories
         for name in file_names:
             path = current_path / name
+            if source_filter and name in IGNORED_PARTS:
+                continue
             if path == root / MANIFEST_NAME:
                 continue
             if source_filter and path == root / OPERATION_MARKER_NAME:
@@ -1159,8 +1384,16 @@ def _validate_source(
         raise PublishError("INVALID_PLUGIN", "manage-agent-workforce SKILL.md is missing") from exc
     if "[TODO" in skill_text or "name: manage-agent-workforce" not in skill_text:
         raise PublishError("INVALID_PLUGIN", "Skill metadata is incomplete")
-    if _version_at_least(version, (0, 3, 0)):
+    if version == "0.3.0":
         _validate_v030_bundle(source, version)
+    elif version == V040_PLUGIN_VERSION:
+        _validate_v040_bundle(source, version)
+    elif _version_at_least(version, (0, 3, 0)):
+        raise PublishError(
+            "UNSUPPORTED_PLUGIN_VERSION",
+            "Only the pinned Agent Workforce 0.3.0 and 0.4.0 bundle contracts are publishable",
+            details={"version": version},
+        )
     _iter_files(source, source_filter=True)
     return {"name": name, "version": version}
 

@@ -1,4 +1,4 @@
-AGENT WORKFORCE 0.3.0：新设备 + 全新企业 Web/SaaS 项目开箱说明
+AGENT WORKFORCE 0.4.0：新设备 + 全新企业 Web/SaaS 项目开箱说明
 ================================================================
 
 给新设备上的 Codex：
@@ -9,16 +9,17 @@ AGENT WORKFORCE 0.3.0：新设备 + 全新企业 Web/SaaS 项目开箱说明
 本包用途与边界
 --------------
 
-这是“新设备 + 全新项目”的 Agent Workforce 0.3.0 / schema 9 安装包。全新项目默认采用
-历史模板 ID enterprise-web-saas-14 的 version 2：15 个永久岗位，按 7 + 4 + 4 三批入职。
-version 1 的 14 岗模板保持兼容，只有用户明确要求旧组织时才使用。
+这是“新设备 + 全新项目”的 Agent Workforce 0.4.0 / schema 9 安装包。全新项目默认采用
+历史模板 ID enterprise-web-saas-14 的 version 3：保留 v2 的 15 个永久岗位，并启用严格校验的 Sol/Luna 运行时策略。
+所有 v3 岗位窗口使用 gpt-5.6-sol + ultra（Codex 中文界面最下面、带“更快消耗使用额度”说明的最高档）；六个代码岗位才可按策略使用一个 gpt-5.6-luna + max 任务。
+version 1 和 version 2 模板保持不可变兼容，只有用户明确要求旧组织时才使用。
 
 - 新项目会创建新的 org_id、slot_id、role_id、employee_id 和 task_id。
 - 不要执行 device prepare 或 device claim，不要复制、伪造或手工创建 .agent-workforce/。
 - 不要自动安装 Graphify、第三方 Skill、Plugin、Hook、MCP 或任何可选依赖。
 - 如果用户要延续旧项目，立即停止本流程，改用 manage-agent-workforce 的离线迁移协议。
 - schema 8 封存项目必须先安装 Agent Workforce 0.1.1，完成全部导入并恢复 ACTIVE，
-  然后再安装 0.3.0 升级到 schema 9；不得用本包改写旧封存清单。
+  然后再安装 0.3.0 升级到 schema 9，之后才升级到 0.4.0；不得用本包改写旧封存清单。
 
 包内结构与完整性
 ----------------
@@ -26,16 +27,20 @@ version 1 的 14 岗模板保持兼容，只有用户明确要求旧组织时才
 ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。本文件所在目录就是
 <plugin-root>。至少必须存在：
 
-- .codex-plugin/plugin.json（name=agent-workforce，version=0.3.0）
+- .codex-plugin/plugin.json（name=agent-workforce，version=0.4.0）
 - .codex-plugin/release-integrity.json
 - PORTABLE-MANIFEST.sha256（位于 ZIP 内，用于核对包内文件）
 - hooks/hooks.json
 - skills/manage-agent-workforce/SKILL.md
 - skills/orchestrate-workforce-skills/SKILL.md
+- skills/execute-sol-luna-work/SKILL.md
 - templates/enterprise-web-saas-14/v1.json
 - templates/enterprise-web-saas-14/v2.json
+- templates/enterprise-web-saas-14/v3.json
 - skills/orchestrate-workforce-skills/references/vendor/vercel-find-skills/ 下的固定快照、
   来源证明和 MIT 许可证
+- skills/orchestrate-workforce-skills/references/vendor/grill-me/ 下的 grill-me/grilling
+  固定参考，以及 grill-me/provenance.json 和 grill-me/LICENSE.txt（仅来源证明，非活动 Skill）
 - scripts/graphify_adapter.py、resources/graphify/ 下的版本锁、来源和许可证
 - scripts/install_personal_marketplace.py、scripts/publish_plugin.py、scripts/workforce.py
 - portable/NEW_PROJECT_AGENTS.md、portable/marketplace-template.json
@@ -47,7 +52,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
 阶段 A：安全安装插件
 --------------------
 
-1. 读取 .codex-plugin/plugin.json，确认名称/版本精确为 agent-workforce 0.3.0。
+1. 读取 .codex-plugin/plugin.json，确认名称/版本精确为 agent-workforce 0.4.0。
 2. 执行 python --version，要求 Python 3.11 或更高版本。Python 不存在或版本过低时停止；
    禁止下载、复制或静默安装运行时。
 3. 从 <plugin-root> 执行：
@@ -73,7 +78,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
    codex plugin add agent-workforce@personal --json
    codex plugin list
 
-   plugin add 必须返回 agent-workforce、personal、0.3.0；plugin list 必须显示已安装并启用。
+   plugin add 必须返回 agent-workforce、personal、0.4.0；plugin list 必须显示已安装并启用。
    codex 不可用时停止并告诉用户从 Personal 插件源安装/刷新，不得硬编码旧设备 codex.exe。
 8. 告诉用户完成下面三项人工步骤，然后停止安装阶段：
 
@@ -83,7 +88,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
 
 Codex 不得代替用户批准 Hook 信任。
 
-阶段 B：初始化并采用 version 2 组织
+阶段 B：初始化并采用 version 3 组织
 -----------------------------------
 
 完成阶段 A 后，用户应在目标项目创建新的独立根任务，把本 TXT 的绝对路径和目标项目
@@ -100,8 +105,8 @@ Codex 不得代替用户批准 Hook 信任。
    MISSING、VERSION_MISMATCH、INTEGRITY_UNVERIFIED 或 DISABLED 都不能误报成核心失败。
 6. 查看并采用模板：
 
-   organization template show enterprise-web-saas-14 --version 2
-   organization bootstrap enterprise-web-saas-14 --version 2
+   organization template show enterprise-web-saas-14 --version 3
+   organization bootstrap enterprise-web-saas-14 --version 3
    organization status
 
    bootstrap 正文必须包含稳定 command_id。它必须只预建 15 个 PAUSED 岗位和 15 个
@@ -123,6 +128,18 @@ Codex 不得代替用户批准 Hook 信任。
    上一批必须全部 ACTIVE、手册/模板哈希精确一致且 doctor 核心门闸通过后，下一批才
    解锁。每个员工只读取 Skills、模板快照和自己的手册，使用一次性 claim token、独立
    session capability 和精确 acceptance 调用 role claim-template；不得继承其他对话。
+   v3 所有岗位窗口必须使用可见且精确支持的 gpt-5.6-sol + ultra；六个代码岗位
+   frontend-engineer、backend-engineer、data-engineer、platform-engineer、
+   qa-automation-engineer、site-reliability-engineer 才注入 execute-sol-luna-work。
+   engineering-orchestrator 只注入 orchestrate-workforce-skills；其余岗位只注入 manage。
+   六个代码岗位委派前，父 Sol 还必须核验当前 gpt-5.6-sol/ultra 身份和精确的
+   gpt-5.6-luna/max 可用性；缺失时保持持久 PENDING/DEGRADED，绝不回退到其他模型或 effort。
+   父 Sol 只更新既有 Workforce task：检查点记录 execution_class、分类理由、
+   implementation-contract SHA-256、threadId/hostId（仅返回 clientThreadId 时先解析）、
+   对 staged/unstaged/untracked 内容敏感的基线指纹、handoff 状态、repair round、真实测试结果
+   和 Sol 复核结果。一次委派必须最终只对应一个 Luna task；响应丢失或创建结果有歧义时先
+   list/find 唯一任务，绝不能重复创建。父 Sol 验证 Local 基线后才接受一次 Handoff、检查真实
+   diff 并独立复跑关键测试；最多在同一任务修复两轮。Skill 文本不是密码学 fencing。
 8. 反复运行 organization status，直到 15 个槽位全部 ACTIVE、missing_roles=0、每个岗位
    有唯一 role_id/current employee_id，并且组织状态健康。
 
@@ -144,6 +161,10 @@ Codex 不得代替用户批准 Hook 信任。
 --------------------
 
 - 用户可把口语化网站/SaaS 思路交给 $agent-workforce:orchestrate-workforce-skills。
+- 编排师先建立 fixed-snapshot 决策依赖树，每轮只问一个当前已解锁且影响最大的
+  问题，同时给出推荐答案和理由；事实只用只读工具自行核验，不派 subagent 查事实。
+  在用户明确确认 shared understanding 前，只能维护 DRAFT intake，禁止实现路由；确认后
+  才能转换为既有编排契约并按 role_id 推荐路由。
 - 研发编排师只起草 DRAFT：目标、范围、不做事项、TBD、验收、垂直工作流、依赖、岗位、
   Skill 建议、风险和 Graphify 状态；不能代替产品、架构、安全、QA 或发布岗位审批。
 - 研发编排师按 role_id 发 SKILL_RECOMMENDATION；接收岗位创建自己的 task_id、ACK 并独立
@@ -159,15 +180,15 @@ Codex 不得代替用户批准 Hook 信任。
 
 - solution-architect 用 ADR 固定实际技术栈、模块、契约和 Monorepo 路径。
 - platform-engineer 与 security-engineer 对同一 ownership hash ACK 后，架构师才可 finalize。
-- version 2 的 ownership 未 FINAL 前，研发编排师只能对话/发消息，不能写 capabilities/**
+- version 2 或 version 3 的 ownership 未 FINAL 前，研发编排师只能对话/发消息，不能写 capabilities/**
   或 graphify-out/**。
 - 可可靠解析的越权写入由 Hook 拒绝；模糊脚本副作用只记审计，交 release-manager 复核。
 - 只有 release-manager 可执行 Git 暂存、提交、合并、标签和生产发布。
 - 生产发布需 QA、安全、平台、SRE 放行；适用时追加合规/文档放行，并始终需要用户对精确
   task_id 与发布清单哈希的一次性明确批准。
 
-v1 项目升级到 v2
-----------------
+v1/v2 项目升级
+--------------
 
 delivery-manager 发起并取得 product-manager、solution-architect、compliance-auditor 对同一
 v2 模板哈希的 ACK。14 名现任员工分别确认暂存手册后原子切换；确认人在提交前换代则需
@@ -175,13 +196,16 @@ v2 模板哈希的 ACK。14 名现任员工分别确认暂存手册后原子切�
 槽位和新的 role_id；新岗位提交后才以全新根任务入职。ownership 会回到 DRAFT，必须重新
 经平台/安全 ACK 和架构师 finalize。
 
+v2 到 v3 不新增岗位，也不改变现有 15 个 role_id、employee_id、routing_epoch 或 FINAL
+ownership 条目；只通过既有 approval/sync 协议切换模板指针/手册证据和运行时策略。
+
 给新设备 Codex 的开箱提示词
 --------------------------
 
 请完整读取 START_HERE_NEW_DEVICE.txt。
-安装并校验 Agent Workforce 0.3.0。
+安装并校验 Agent Workforce 0.4.0。
 在当前项目执行 init、doctor，并 bootstrap
-enterprise-web-saas-14 version 2。
+enterprise-web-saas-14 version 3。
 不要自动安装任何可选依赖，先报告需要我批准的项目。
 
 补充约束：这是全新项目，不是旧项目迁移；使用独立组织控制根任务，禁止 fork，不回显
@@ -193,10 +217,10 @@ role_id、current employee_id、缺岗数、ownership 状态和 Graphify optiona
 
 只有以下条件全部满足，才能报告“企业组织已就绪”：
 
-- 0.3.0 关键文件和发布清单哈希通过，Personal 插件已安装并启用。
+- 0.4.0 关键文件和发布清单哈希通过，Personal 插件已安装并启用。
 - 用户已重启 Codex Desktop，并在新任务中审查/信任 Hooks。
 - 项目 init 成功，数据库 schema 为 9，doctor 已报告真实核心和可选能力状态。
-- enterprise-web-saas-14 version 2 快照已保存，受管 AGENTS.md 章节哈希有效。
+- enterprise-web-saas-14 version 3 快照已保存，受管 AGENTS.md 章节哈希有效。
 - 15 个永久岗位全部由互相独立的根任务承载并处于 ACTIVE。
 - role_id 稳定、current employee_id 唯一、缺岗数为 0，生成视图存在。
 - 可选 Graphify 即使缺失也已安全降级；没有任何第三方依赖被自动安装。

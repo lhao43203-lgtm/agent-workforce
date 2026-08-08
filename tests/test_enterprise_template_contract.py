@@ -157,8 +157,8 @@ class EnterpriseTemplateContractTests(unittest.TestCase):
             [
                 {
                     "template_id": "enterprise-web-saas-14",
-                    "versions": [1, 2],
-                    "latest_version": 2,
+                    "versions": [1, 2, 3],
+                    "latest_version": 3,
                 }
             ],
         )

@@ -48,6 +48,27 @@ REQUIRED_ROLE_KEYS = {
     "handoff_requirements",
 }
 REQUIRED_GATE_IDS = {"qa", "security", "platform", "reliability", "compliance", "docs"}
+V3_RUNTIME_POLICY_KEYS = {
+    "controller",
+    "luna",
+    "dispatch_only_alias",
+    "execution_skill",
+    "orchestration_skill",
+    "luna_enabled_aliases",
+}
+V3_LUNA_ENABLED_ALIASES = (
+    "frontend-engineer",
+    "backend-engineer",
+    "data-engineer",
+    "platform-engineer",
+    "qa-automation-engineer",
+    "site-reliability-engineer",
+)
+V3_DISPATCH_ONLY_ALIAS = "engineering-orchestrator"
+V3_CONTROLLER_PROFILE = {"model": "gpt-5.6-sol", "effort": "ultra"}
+V3_LUNA_PROFILE = {"model": "gpt-5.6-luna", "effort": "max"}
+V3_EXECUTION_SKILL = "agent-workforce:execute-sol-luna-work"
+V3_ORCHESTRATION_SKILL = "agent-workforce:orchestrate-workforce-skills"
 
 
 class OrganizationTemplateError(RuntimeError):
@@ -95,6 +116,100 @@ def _string_list(value: Any, label: str, *, allow_empty: bool = False) -> list[s
             f"{label} must be a list of non-empty strings",
         )
     return value
+
+
+def validate_runtime_policy(
+    project_profile: Any, *, role_aliases: set[str], expected_version: int
+) -> dict[str, Any] | None:
+    """Validate the opt-in v3 runtime policy without changing legacy semantics."""
+
+    if expected_version != 3:
+        return None
+    required_profile_keys = {
+        "deployment",
+        "operator_model",
+        "product",
+        "repository",
+        "security_baseline",
+        "technology_selection",
+        "tenancy",
+        "workspace_model",
+        "runtime_policy",
+    }
+    if not isinstance(project_profile, dict) or set(project_profile) != required_profile_keys:
+        raise OrganizationTemplateError(
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "v3 project_profile must contain the exact enterprise runtime policy shape",
+        )
+    policy = project_profile["runtime_policy"]
+    if not isinstance(policy, dict) or set(policy) != V3_RUNTIME_POLICY_KEYS:
+        raise OrganizationTemplateError(
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "v3 runtime_policy has an invalid shape",
+        )
+    for name, expected in (("controller", V3_CONTROLLER_PROFILE), ("luna", V3_LUNA_PROFILE)):
+        value = policy[name]
+        if not isinstance(value, dict) or set(value) != {"model", "effort"} or value != expected:
+            raise OrganizationTemplateError(
+                "ORGANIZATION_TEMPLATE_INVALID",
+                f"v3 runtime_policy.{name} must use the exact model and effort",
+            )
+    if policy["dispatch_only_alias"] != V3_DISPATCH_ONLY_ALIAS:
+        raise OrganizationTemplateError(
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "v3 runtime_policy.dispatch_only_alias is invalid",
+        )
+    if policy["execution_skill"] != V3_EXECUTION_SKILL:
+        raise OrganizationTemplateError(
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "v3 runtime_policy.execution_skill is invalid",
+        )
+    if policy["orchestration_skill"] != V3_ORCHESTRATION_SKILL:
+        raise OrganizationTemplateError(
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "v3 runtime_policy.orchestration_skill is invalid",
+        )
+    enabled = policy["luna_enabled_aliases"]
+    if (
+        not isinstance(enabled, list)
+        or enabled != list(V3_LUNA_ENABLED_ALIASES)
+        or len(enabled) != len(set(enabled))
+        or not set(enabled).issubset(role_aliases)
+        or policy["dispatch_only_alias"] not in role_aliases
+    ):
+        raise OrganizationTemplateError(
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "v3 runtime_policy.luna_enabled_aliases is invalid",
+            details={"expected": list(V3_LUNA_ENABLED_ALIASES), "actual": enabled},
+        )
+    return policy
+
+
+def runtime_profile_for_alias(snapshot: dict[str, Any], alias: str) -> dict[str, Any] | None:
+    """Return the validated v3 controller profile for one role, or None for v1/v2."""
+
+    if snapshot.get("version") != 3:
+        return None
+    policy = snapshot["project_profile"]["runtime_policy"]
+    if alias in policy["luna_enabled_aliases"]:
+        execution_mode = "SOL_LUNA"
+        execution_skill_state = "AVAILABLE"
+        skills = ["manage-agent-workforce", "execute-sol-luna-work"]
+    elif alias == policy["dispatch_only_alias"]:
+        execution_mode = "DISPATCH_ONLY"
+        execution_skill_state = "NOT_APPLICABLE"
+        skills = ["manage-agent-workforce", "orchestrate-workforce-skills"]
+    else:
+        execution_mode = "SOL_DIRECT"
+        execution_skill_state = "NOT_APPLICABLE"
+        skills = ["manage-agent-workforce"]
+    return {
+        "model": policy["controller"]["model"],
+        "effort": policy["controller"]["effort"],
+        "execution_mode": execution_mode,
+        "execution_skill_state": execution_skill_state,
+        "skills": skills,
+    }
 
 
 def _ownership_base(raw_path: str) -> tuple[str, bool]:
@@ -236,6 +351,9 @@ def validate_template(snapshot: Any, *, expected_id: str, expected_version: int)
         raise OrganizationTemplateError(
             "ORGANIZATION_TEMPLATE_INVALID", "Role aliases must be unique"
         )
+    validate_runtime_policy(
+        snapshot["project_profile"], role_aliases=set(aliases), expected_version=expected_version
+    )
 
     batches = snapshot["batches"]
     if not isinstance(batches, list) or len(batches) != 3:
@@ -460,5 +578,7 @@ __all__ = [
     "TemplateRepository",
     "merge_shared_policy",
     "render_shared_policy_section",
+    "runtime_profile_for_alias",
     "validate_ownership_entries",
+    "validate_runtime_policy",
 ]

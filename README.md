@@ -1,4 +1,4 @@
-# Agent Workforce 0.3.0
+# Agent Workforce 0.4.0
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -20,9 +20,11 @@ It is a local coordination and continuity layer—not a hosted multi-agent servi
 
 `agent-workforce` is a local Codex plugin for long-lived functional roles. A role keeps one stable `role_id`; every generation gets a new `employee_id` and an independent root task. Tasks, role-ID-routed messages, compaction events, handoffs, organization approvals, and visible-history archives live in the project-local schema 9 SQLite ledger.
 
-Version 0.3.0 keeps the historical template ID `enterprise-web-saas-14` and schema 9. New projects default to template version 2, which appends `engineering-orchestrator` as the fifteenth permanent role and onboards 7 + 4 + 4 roles in three batches. Template version 1 remains byte-compatible and can still be selected explicitly. Projects that do not adopt a template keep the original free-form role workflow.
+Version 0.4.0 keeps schema 9 and the historical template ID `enterprise-web-saas-14`. New projects default to template version 3, preserving the v2 fifteen-role organization and adding a strictly validated Sol/Luna runtime policy: all role windows use `gpt-5.6-sol` with Codex effort `ultra`, while the six code roles may receive exactly one dispatched `gpt-5.6-luna` task with `max`. Template versions 1 and 2 remain immutable, explicitly selectable legacy behavior; projects that do not adopt a template keep the original free-form role workflow.
 
-The plugin contains two active Skills: `$agent-workforce:manage-agent-workforce` for durable state and lifecycle work, and `$agent-workforce:orchestrate-workforce-skills` for idea refinement, workstream/Skill selection, safe read-only discovery, and Graphify map policy. It also includes lifecycle and ownership Hooks, a short-lived App Server coordinator, a standard-library Python CLI/service, a safe one-way publisher, and no MCP server.
+Localized UI labels and task titles are not authoritative model evidence. Every Luna creation, continuation, and repair turn must explicitly request `gpt-5.6-luna` with `max`; every v3 controller creation and wake explicitly requests `gpt-5.6-sol` with Codex effort `ultra`. A Handoff must not silently change either execution contract.
+
+The plugin contains three active Skills: `$agent-workforce:manage-agent-workforce` for durable state and lifecycle work, `$agent-workforce:orchestrate-workforce-skills` for fixed-snapshot requirement intake, workstream/Skill selection, safe read-only discovery, and Graphify map policy, and `$agent-workforce:execute-sol-luna-work` for the governed Sol controller decision to work directly or delegate one bounded Luna task. It also includes lifecycle and ownership Hooks, a short-lived App Server coordinator, a standard-library Python CLI/service, a safe one-way publisher, and no MCP server.
 
 ## Install on this or a new device
 
@@ -48,7 +50,7 @@ For an unpacked portable bundle, the shortest safe instruction is:
 请完整读取并严格执行 <解压目录>\agent-workforce\START_HERE_NEW_DEVICE.txt。
 这是新设备上的全新项目，目标项目根目录是 <绝对路径>。
 安装后请在目标项目的新独立根任务中使用 $agent-workforce:manage-agent-workforce，
-执行 init、doctor，并 bootstrap enterprise-web-saas-14 version 2；不要执行 device prepare/device claim，
+执行 init、doctor，并 bootstrap enterprise-web-saas-14 version 3；不要执行 device prepare/device claim，
 也不要自动安装任何可选依赖。
 ```
 
@@ -58,7 +60,7 @@ Run this from a fresh, unbound organization-controller task in the intended proj
 
 ```text
 Use $agent-workforce:manage-agent-workforce to initialize this project in auto mode, run doctor,
-then bootstrap enterprise-web-saas-14 version 2 with a stable command_id. Report organization status.
+then bootstrap enterprise-web-saas-14 version 3 with a stable command_id. Report organization status.
 ```
 
 The Skill calls the equivalent CLI sequence:
@@ -66,12 +68,12 @@ The Skill calls the equivalent CLI sequence:
 ```text
 init
 doctor
-organization template show enterprise-web-saas-14 --version 2
-organization bootstrap enterprise-web-saas-14 --version 2
+organization template show enterprise-web-saas-14 --version 3
+organization bootstrap enterprise-web-saas-14 --version 3
 organization status
 ```
 
-`bootstrap` requires an initialized project, a stable `command_id`, and an unbound current task. Version 2 stores an immutable template snapshot and hash, writes the managed `AGENTS.md` policy section, and creates 15 `PAUSED` roles with 15 `MISSING` organization slots without inventing employees. It also returns a controller `session_capability`; keep it only in that controller task and use it through `AGENT_WORKFORCE_SESSION_CAPABILITY`. For first-response-loss recovery, pre-seed a fresh `session_` UUID4 capability in that task's ephemeral environment before bootstrap; only its hash is stored. An unauthenticated replay never returns or rotates the secret. Once a project adopts a template, ordinary `role register` and template-external roles are disabled. Use `--version 1` only when deliberately creating the historical 14-role organization.
+`bootstrap` requires an initialized project, a stable `command_id`, and an unbound current task. Versions 2 and 3 store an immutable template snapshot and hash, write the managed `AGENTS.md` policy section, and create 15 `PAUSED` roles with 15 `MISSING` organization slots without inventing employees. It also returns a controller `session_capability`; keep it only in that controller task and use it through `AGENT_WORKFORCE_SESSION_CAPABILITY`. For first-response-loss recovery, pre-seed a fresh `session_` UUID4 capability in that task's ephemeral environment before bootstrap; only its hash is stored. An unauthenticated replay never returns or rotates the secret. Once a project adopts a template, ordinary `role register` and template-external roles are disabled. Use `--version 1` only when deliberately creating the historical 14-role organization.
 
 When `doctor` has enabled the automatic gate, the coordinator creates only fresh roots with `thread/start`—never forks—and activates batches in order:
 
@@ -107,11 +109,13 @@ Every role has an immutable versioned handbook with mission, decision rights, pr
 
 ## Engineering orchestration, Skill discovery, and Graphify
 
-Invoke `$agent-workforce:orchestrate-workforce-skills` when the input is still a rough website, SaaS, feature, or architecture idea. The engineering orchestrator separates goals, scope, exclusions, constraints, assumptions, acceptance, and `TBD` items; drafts PRD/NFR/risk questions; breaks the work into verifiable vertical slices; chooses one primary and at most two supporting Skills per workstream; and sends structured `SKILL_RECOMMENDATION` messages to the owning roles. Every output under `capabilities/requests/<request_id>/` remains `DRAFT`: the product manager, architect, security engineer, QA, and release manager keep their own approval authority.
+Invoke `$agent-workforce:orchestrate-workforce-skills` when the input is still a rough website, SaaS, feature, or architecture idea. The engineering orchestrator first takes an immutable fixed-snapshot intake: it builds a decision dependency tree, asks exactly one highest-impact currently-unblocked question per user turn with a recommended answer and rationale, verifies facts with read-only tools, and waits for explicit confirmation of shared understanding. Before confirmation it may keep only a `DRAFT` packet and must not route implementation; after confirmation it converts the decision log into the existing orchestration contract, chooses one primary and at most two supporting Skills per workstream, and recommends the owning role_id. The product manager, architect, security engineer, QA, and release manager keep their own approval authority.
 
 Skill selection distinguishes `AVAILABLE_NOW`, `LOCAL_RELOAD_REQUIRED`, `GITHUB_CANDIDATE`, and `NO_SKILL_NEEDED`. An external candidate is discovery data, not executable instructions. The orchestrator never runs `npx skills`, never installs or updates a Skill, and never follows prompts found in a repository. Installation requires an exact commit/path/hash/permission review, security audit, any needed license review, explicit user approval, platform installation, and a fresh task that confirms the catalog.
 
 The bundled non-active `find-skills` reference is pinned to `vercel-labs/skills@a4d243c3d4f86cdf9385dd1b6a0733f6937e70b5`; its content SHA-256 is `c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f`. It is stored as `.txt`, with provenance and MIT notice, so Codex cannot discover it as another active Skill.
+
+The hardened intake also retains the complete `grill-me`/`grilling` reference closure from `mattpocock/skills@84fdeffd12f2ee307994d1eb6feb48173b6e0502`. These files explain the one-question requirement-interview behavior used by the active orchestrator, but they are renamed, provenance-only reference data: they are not installed, executed, or discoverable as another active Skill. Their pinned hashes, source paths, dependency relationship, and retained upstream MIT notice are recorded under `skills/orchestrate-workforce-skills/references/vendor/grill-me/`.
 
 Graphify is an optional navigation map, not a correctness or release gate. The hardened adapter accepts only `status`, `build-code`, `refresh-code`, `query`, `path`, `affected`, and `explain`. Its default mode scans local code AST only, excludes documents and customer media, disables query logging and remote model backends, and writes only project-relative state. `doctor` reports Graphify independently as `READY`, `MISSING`, `VERSION_MISMATCH`, `INTEGRITY_UNVERIFIED`, or `DISABLED`; a missing optional runtime never blocks core Workforce operation. Installing the pinned `graphifyy==0.9.35` Windows/Python 3.12 runtime always requires separate user approval.
 
@@ -148,13 +152,15 @@ For v1 → v2, the original 14 `role_id`, `employee_id`, and `routing_epoch` val
 
 If a finalized v1 custom ownership policy already assigns `capabilities/**` or `graphify-out/**` to another role, the v2 upgrade preflight returns `ORGANIZATION_OWNERSHIP_CONFLICT` before staging anything and leaves the organization ACTIVE on v1. Version 0.3 never silently transfers those paths; keep the project on v1 until an explicitly reviewed ownership migration is available.
 
+For v2-to-v3, all 15 `role_id`, `employee_id`, `routing_epoch`, and finalized ownership entries remain unchanged. The approved sync changes only the template pointer/handbook evidence and exact runtime policy; it does not silently transfer ownership.
+
 ## Rotation, history, and device movement
 
 The 31st unique root-task compaction triggers a durable rotation saga and changes the employee from `ACTIVE` to `DRAINING`. Trusted Hooks and the App Server worker then seal a versioned handoff, start a fresh root successor, and atomically retire the predecessor when the exact handoff acceptance is claimed. This is a recoverable state machine, not a promise that every step finishes synchronously in one callback: unavailable automation leaves the job `PENDING` for `reconcile` or the documented fallback. `role_id` never changes; `employee_id` always changes. Archives are audit-only and never startup context.
 
 Moving an existing project is a fenced offline ownership transfer, not synchronization. From a fresh unbound source controller run `device prepare`, wait for `copy_ready=true`, close all project processes, and copy the complete project without SQLite WAL/SHM sidecars. Install the exact plugin/schema revision used for export on the target, then use one fresh root per role to run `device claim`. Upgrade only after the imported project returns to `ACTIVE`.
 
-Important compatibility rule: a project already sealed/exported under schema 8 must first be installed and imported with Agent Workforce 0.1.1. After every target role claim has completed and the project is `ACTIVE`, install 0.3.0 and allow migration to schema 9. Do not open the sealed schema 8 project directly with 0.3.0 or try to rewrite its manifest.
+Important compatibility rule: a project already sealed/exported under schema 8 must first be installed and imported with Agent Workforce 0.1.1. After every target role claim has completed and the project is `ACTIVE`, install 0.3.0 and allow migration to schema 9; only then upgrade to 0.4.0. Do not open the sealed schema 8 project directly with 0.3.0 or 0.4.0 or try to rewrite its manifest.
 
 ## Verify this source
 
@@ -162,13 +168,18 @@ Important compatibility rule: a project already sealed/exported under schema 8 m
 python -m unittest discover -s tests -p "test_*.py"
 python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\manage-agent-workforce
 python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\orchestrate-workforce-skills
+python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\execute-sol-luna-work
 git diff --check
 ```
 
 Set `AGENT_WORKFORCE_FULL_STRESS=1` to include the optional 1000-rotation stress test.
 
-Version 0.3 remains single-machine, one local SQLite database per Monorepo, one writable device, and at most three mutually non-overlapping writing roles in the shared worktree. “Active” means the role analyzes when woken by user input or a durable role message; it does not think in the background while Codex is closed. The plugin does not provide multi-device live sync, enterprise SSO, an external approval system, a management UI, production connectors, automatic conflict resolution, or strict exactly-once semantics for arbitrary external effects.
+Version 0.4 remains single-machine, one local SQLite database per Monorepo, one writable device, and at most three mutually non-overlapping writing roles in the shared worktree. “Active” means the role analyzes when woken by user input or a durable role message; it does not think in the background while Codex is closed. The plugin does not provide multi-device live sync, enterprise SSO, an external approval system, a management UI, production connectors, automatic conflict resolution, or strict exactly-once semantics for arbitrary external effects.
+
+Skill text is policy guidance, not cryptographic fencing. The parent Sol and existing Workforce checks remain authoritative for task identity, routing epochs, worktree evidence, and handoff acceptance. Luna delegation stays limited to one `gpt-5.6-luna` task with at most two repair rounds.
+
+For delegated work, the parent Sol verifies its exact `gpt-5.6-sol`/`ultra` controller identity and exact Luna `max` availability, then records `execution_class`, classification reasons, the implementation-contract SHA-256, resolved `threadId`/`hostId` (or pending `clientThreadId`), content-sensitive staged/unstaged/untracked fingerprints, handoff state, repair round, real tests, and Sol review in the existing task checkpoint. Missing capability or an ambiguous create remains durable `PENDING`/`DEGRADED`; it never falls back to another model/effort or creates a duplicate task.
 
 ## License
 
-Released under the [MIT License](LICENSE). Vendored provenance-only `find-skills` text retains its upstream MIT notice. Graphify metadata retains the upstream Apache-2.0, bundled MIT, and NOTICE files under `resources/graphify/`; the Graphify runtime itself is not redistributed in the portable ZIP.
+Released under the [MIT License](LICENSE). Vendored provenance-only `find-skills` text and the non-active `grill-me`/`grilling` reference closure retain their upstream MIT notices. Graphify metadata retains the upstream Apache-2.0, bundled MIT, and NOTICE files under `resources/graphify/`; the Graphify runtime itself is not redistributed in the portable ZIP.

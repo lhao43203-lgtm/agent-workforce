@@ -1,7 +1,7 @@
 interface:
   display_name: "Manage Agent Workforce"
   short_description: "Run durable roles or a governed 15-role SaaS team"
-  default_prompt: "Use $agent-workforce:manage-agent-workforce to initialize this project, run doctor, bootstrap enterprise-web-saas-14 version 2 unless version 1 was explicitly requested, and report organization status."
+  default_prompt: "Use $agent-workforce:manage-agent-workforce to initialize this project, run doctor, bootstrap enterprise-web-saas-14 version 3 unless version 1 or 2 was explicitly requested, and report organization status."
 
 policy:
   allow_implicit_invocation: true

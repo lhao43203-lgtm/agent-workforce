@@ -2,7 +2,7 @@
 
 ## Adoption boundary
 
-Plugin 0.3.0 bundles `enterprise-web-saas-14` versions 1 and 2. New projects default to version 2 with 15 roles; version 1 remains an immutable, explicitly selectable 14-role compatibility template. Adopt either only in an initialized project when the current organization-controller root is unbound, no other template is adopted, and the project is not an imported or moving device copy. Adoption is a durable project choice: ordinary `role register` and aliases outside the saved template are rejected afterward.
+Plugin 0.4.0 bundles `enterprise-web-saas-14` versions 1, 2, and 3. New projects default to version 3 with the same 15 permanent roles as v2; versions 1 and 2 remain immutable, explicitly selectable legacy templates. v3 adds an exact runtime policy: every permanent role window uses `gpt-5.6-sol` with Codex effort `ultra`, and only the six code aliases may use the governed Luna execution Skill. Adopt a template only in an initialized project when the current organization-controller root is unbound, no other template is adopted, and the project is not an imported or moving device copy. Adoption is a durable project choice: ordinary `role register` and aliases outside the saved template are rejected afterward.
 
 Every organization mutation uses a stable `command_id`; replaying the same logical command and payload returns the saved result, while reusing the ID with another payload is an idempotency conflict. CLI responses keep the common `{ok, code, data, nextActions}` success envelope and structured error envelope.
 
@@ -12,20 +12,20 @@ Run from one fresh unbound controller root:
 
 ```text
 python <plugin-root>/scripts/workforce.py --project-root <project-root> organization template list
-python <plugin-root>/scripts/workforce.py --project-root <project-root> organization template show enterprise-web-saas-14 --version 2
-python <plugin-root>/scripts/workforce.py --project-root <project-root> organization bootstrap enterprise-web-saas-14 --version 2
+python <plugin-root>/scripts/workforce.py --project-root <project-root> organization template show enterprise-web-saas-14 --version 3
+python <plugin-root>/scripts/workforce.py --project-root <project-root> organization bootstrap enterprise-web-saas-14 --version 3
 python <plugin-root>/scripts/workforce.py --project-root <project-root> organization status
 ```
 
 Bootstrap reads the final command body from stdin:
 
 ```json
-{"command_id":"org-bootstrap-enterprise-v2"}
+{"command_id":"org-bootstrap-enterprise-v3"}
 ```
 
 Bootstrap returns a controller `session_capability` once. Keep it only in the controller root and supply it through `AGENT_WORKFORCE_SESSION_CAPABILITY` for later ticket issuance. To survive a lost first response, the controller may pre-generate a fresh `session_` UUID4 capability in its ephemeral environment before bootstrap; only its hash is persisted. An exact replay without the current capability returns only the non-secret saved result. An exact replay with the current capability atomically rotates it and fences the old value.
 
-Version 2 stores an immutable UTF-8 template snapshot and SHA-256, creates `org_` and 15 `slot_` identities, creates 15 PAUSED permanent roles and versioned handbooks, writes the hash-managed project `AGENTS.md` section, creates onboarding jobs, and generates `views/organization-status.md`. It does not create or bind employees. Version 1 performs the same process for its historical 14 slots.
+Version 3 stores an immutable UTF-8 template snapshot and SHA-256, creates `org_` and 15 `slot_` identities, creates 15 PAUSED permanent roles and versioned handbooks, writes the hash-managed project `AGENTS.md` section, creates onboarding jobs, and generates `views/organization-status.md`. It does not create or bind employees. Version 1 and version 2 retain their legacy behavior.
 
 Automatic onboarding uses App Server `thread/start`, never `thread/fork`, and proceeds in strict batches:
 
@@ -35,11 +35,13 @@ Automatic onboarding uses App Server `thread/start`, never `thread/fork`, and pr
 
 All earlier slots must be ACTIVE, held by current ACTIVE root employees, and match their expected handbook/template hashes before the next batch unlocks. Each candidate is pre-bound to one new root task and receives independent one-time credentials. The exact acceptance object is:
 
+For v3, onboarding and every message wake or rotation successor carry the role runtime profile. The controller model is `gpt-5.6-sol` with Codex effort `ultra`; the coordinator must first verify that exact visible model and effort through App Server `model/list`, with no fallback. The six Luna-enabled aliases are `frontend-engineer`, `backend-engineer`, `data-engineer`, `platform-engineer`, `qa-automation-engineer`, and `site-reliability-engineer`; they receive `manage-agent-workforce` plus `execute-sol-luna-work`. `engineering-orchestrator` receives `manage-agent-workforce` plus `orchestrate-workforce-skills`; all other roles receive only `manage-agent-workforce`. A model/capability failure stays retryable `PENDING`/`DEGRADED` and is never recorded as a successful claim.
+
 ```json
 {
   "organization_id":"org_...",
   "template_id":"enterprise-web-saas-14",
-  "template_version":2,
+  "template_version":3,
   "template_hash":"<sha256>",
   "slot_id":"slot_...",
   "role_id":"role_...",
@@ -56,7 +58,7 @@ The candidate reads the Skill, saved template snapshot, and its own handbook, th
   "command_id":"claim-slot-<slot_id>",
   "claim_token":"<one-time secret>",
   "session_capability":"<independent secret>",
-  "acceptance":{"organization_id":"org_...","template_id":"enterprise-web-saas-14","template_version":2,"template_hash":"<sha256>","slot_id":"slot_...","role_id":"role_...","handbook_version":1,"handbook_hash":"<sha256>","agents_section_hash":"<sha256>"}
+  "acceptance":{"organization_id":"org_...","template_id":"enterprise-web-saas-14","template_version":3,"template_hash":"<sha256>","slot_id":"slot_...","role_id":"role_...","handbook_version":1,"handbook_hash":"<sha256>","agents_section_hash":"<sha256>"}
 }
 ```
 
@@ -190,6 +192,6 @@ For the v1 → v2 upgrade, the 14 incumbent aliases, role IDs, employee IDs, and
 
 ## Status and device portability
 
-`organization status` and `views/organization-status.md` show the template/version/hash, organization state, ownership revision/state, upgrade state, every batch/slot, current `role_id`/`employee_id`, expected handbook hash, and missing roles. The database and saved template snapshot are authoritative; generated views are never inputs.
+`organization status` and `views/organization-status.md` show the template/version/hash, organization state, ownership revision/state, upgrade state, every batch/slot, current `role_id`/`employee_id`, expected handbook hash, and missing roles. Each v3 slot additionally exposes top-level `controller_model`, `controller_effort`, `execution_mode`, and `execution_skill_state` plus its detailed `runtime_profile`; v1/v2 retain their legacy status shape without those fields. The database and saved template snapshot are authoritative; generated views are never inputs.
 
 Device exports include the template snapshot, organization version/pointer, slots, handbooks, approval evidence, tasks, messages, and archives. Move the project only through `device prepare`/`device claim`. If a project was sealed with schema 8, install Agent Workforce 0.1.1 on the target and complete every device claim until the project is ACTIVE; only then install 0.3.0 and migrate to schema 9. Never use 0.3.0 to bypass a schema 8 sealed manifest.
