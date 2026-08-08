@@ -1,4 +1,4 @@
-# Agent Workforce 0.2.0
+# Agent Workforce 0.3.0
 
 [English](README.md) | 简体中文
 
@@ -17,7 +17,7 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 
 ## 它不是什么
 
-它不是让 14 个 Agent 随意同时改代码，也不是把聊天包装成一个真正的云端公司。它解决的是：职责如何保持稳定、工作如何落账、换代如何继续、旧员工如何失去权限，以及跨岗位协作如何留下可审计证据。
+它不是让 15 个 Agent 随意同时改代码，也不是把聊天包装成一个真正的云端公司。它解决的是：职责如何保持稳定、工作如何落账、换代如何继续、旧员工如何失去权限，以及跨岗位协作如何留下可审计证据。
 
 ## 核心模型
 
@@ -28,7 +28,7 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 | `task_id` | 统一任务表中的任务 ID，附带目标、验收条件、状态、版本和检查点。 |
 | `msg_id` | 持久消息 ID；收件人写 `role_id`，系统自动路由到当前在岗员工。 |
 | `routing_epoch` | 岗位路由纪元；接班时递增，用来拒绝退休员工的迟到写入。 |
-| `org_id` / `slot_id` | 企业组织实例和岗位槽位 ID，用于 14 岗模板入职与升级。 |
+| `org_id` / `slot_id` | 企业组织实例和岗位槽位 ID，用于组织模板入职与升级。 |
 
 一个岗位始终只允许一名当前 `ACTIVE` 员工。退休员工即使保留旧任务、旧消息或旧凭据，也会被数据库 fencing 拒绝，不能重新接管岗位。
 
@@ -64,9 +64,9 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 
 “无限轮换”表示业务上不限制代数，不代表资源无限；它仍受磁盘容量、Codex 并发、应用运行状态和平台权限限制。
 
-## 内置企业 Web/SaaS 14 岗模板
+## 内置企业 Web/SaaS 15 岗模板
 
-`enterprise-web-saas-14` version 1 面向单人负责人管理的多租户云 SaaS Monorepo，按三批入职：
+历史模板 ID 继续叫 `enterprise-web-saas-14`。全新项目默认使用 version 2，它面向单人负责人管理的多租户云 SaaS Monorepo，共 15 岗，按 7 + 4 + 4 三批入职。version 1 的 14 岗内容和固定哈希保持不变，仍可显式选择。
 
 | 批次 | 岗位 | 主要职责 |
 |---|---|---|
@@ -76,6 +76,7 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 | 治理 | `security-engineer` | 威胁模型、权限、租户隔离和供应链安全；拥有安全阻断权。 |
 | 治理 | `platform-engineer` | Monorepo、依赖、CI/CD、IaC、容器和环境配置。 |
 | 治理 | `compliance-auditor` | 隐私、留存、控制矩阵和独立审计证据。 |
+| 治理 | `engineering-orchestrator`（研发编排师） | 把口语化想法拆成 DRAFT 需求、工作流和 Skill 建议，按 `role_id` 派工并维护可选项目地图；不得代替专业岗位审批或安装任何能力。 |
 | 研发 | `product-designer` | 用户流程、信息架构、设计规范和无障碍设计。 |
 | 研发 | `frontend-engineer` | Web 页面、组件、前端状态、交互和前端测试。 |
 | 研发 | `backend-engineer` | 领域逻辑、服务端 API、鉴权实现和集成。 |
@@ -85,9 +86,19 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 | 运营 | `release-manager` | 唯一允许 Git 写入并执行生产发布流程的岗位。 |
 | 运营 | `technical-writer` | 用户、运维、API、迁移和发布文档。 |
 
-模板只维护一份权威 JSON，不复制 14 份容易漂移的源文件。Bootstrap 会保存模板快照和哈希，预建 14 个 `PAUSED` 岗位与 `MISSING` 槽位，但不会伪造员工。
+每个模板版本只维护一份权威 JSON，不复制多份容易漂移的岗位源文件。version 2 Bootstrap 会保存模板快照和哈希，预建 15 个 `PAUSED` 岗位与 `MISSING` 槽位，但不会伪造员工。
 
 上一批全部 `ACTIVE`、手册哈希一致且 `doctor` 通过后，下一批才会解锁。每个岗位都由独立根任务承载。
+
+## 研发编排师、Skill 发现与 Graphify
+
+当你只有网站、SaaS、功能或架构的口语化想法时，可以调用 `$agent-workforce:orchestrate-workforce-skills`。研发编排师会区分目标、范围、不做事项、约束、假设、验收和 `TBD`，起草 PRD/NFR/风险问题，拆成可独立验收的垂直工作流，并为每条工作流选择一个主 Skill、最多两个辅助 Skill，再向责任岗位发送结构化 `SKILL_RECOMMENDATION`。`capabilities/requests/<request_id>/` 下的产物始终是 `DRAFT`；产品、架构、安全、QA 和发布审批仍归对应岗位。
+
+Skill 状态分为 `AVAILABLE_NOW`、`LOCAL_RELOAD_REQUIRED`、`GITHUB_CANDIDATE` 和 `NO_SKILL_NEEDED`。GitHub 候选只是未受信任的数据，不是可执行指令。研发编排师不会运行 `npx skills`，不会安装、更新或删除 Skill，也不会照做仓库中的提示词。安装必须固定精确 commit/path/hash/权限，经安全审计、必要的许可证复核、用户明确批准、平台岗位安装，并在全新任务中重新确认 catalog。
+
+随包的非活动 `find-skills` 参考固定到 `vercel-labs/skills@a4d243c3d4f86cdf9385dd1b6a0733f6937e70b5`，内容 SHA-256 为 `c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f`。它以 `.txt` 连同来源证明和 MIT 声明保存，不会被 Codex 当成新的活动 Skill 自动发现。
+
+Graphify 是可选的代码导航地图，不是正确性或发布证明。硬化适配器只允许 `status`、`build-code`、`refresh-code`、`query`、`path`、`affected`、`explain`；默认只分析本地代码 AST，不读取文档和客户媒体，不启用查询日志或远程模型后端，也不向项目外写入。`doctor` 独立报告 `READY`、`MISSING`、`VERSION_MISMATCH`、`INTEGRITY_UNVERIFIED` 或 `DISABLED`；缺少 Graphify 不影响 Workforce 核心功能。固定的 `graphifyy==0.9.35` Windows/Python 3.12 运行时不进入通用 ZIP，安装前必须另行取得用户批准。
 
 ## 工程边界和发布门禁
 
@@ -100,6 +111,14 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 生产发布始终需要 QA、安全、平台和 SRE 对同一 release manifest hash 放行；涉及隐私或审计控制时增加合规放行，用户可见变更增加文档放行。每次生产发布都还需要用户对精确 `task_id + manifest hash` 明确批准。
 
 破坏性数据库迁移、新认证流程、新类别 PII 和新外部集成同样要求用户明确批准。这里记录的是本地任务事件和历史事实，不冒充企业 SSO 或外部审批系统的密码学签名。
+
+## v1 项目升级到 v2
+
+只有当前 `delivery-manager` 可以发起升级，并取得 `product-manager`、`solution-architect`、`compliance-auditor` 对同一 v2 模板哈希的明确 ACK。14 名现任员工分别确认暂存手册后才原子切换；其中任何确认人在提交前换代，对应岗位都必须由新人重新确认。
+
+升级会保留原 14 个 `role_id`、`employee_id` 和 `routing_epoch`，只新增研发编排师岗位、槽位和新的 `role_id`。新岗位不参与升级前的 14 次确认，提交后才通过全新独立根任务入职。新增目录所有权会回到 `DRAFT`；架构师取得平台和安全岗位对同一 ownership hash 的 ACK 并重新 finalize 前，研发编排师只能对话和发消息，不能写 `capabilities/**` 或 `graphify-out/**`。
+
+如果 v1 已经 FINAL 的自定义所有权把 `capabilities/**` 或 `graphify-out/**` 分配给其他岗位，v2 升级会在任何暂存写入前返回 `ORGANIZATION_OWNERSHIP_CONFLICT`，组织保持 ACTIVE/v1。0.3.0 不会静默转移这些路径；在另行设计并审查所有权迁移前应继续使用 v1。
 
 ## 自动模式和降级模式
 
@@ -151,10 +170,11 @@ Marketplace 安装器会安全创建或合并 `%USERPROFILE%\.agents\plugins\mar
 
 请使用 $agent-workforce:manage-agent-workforce：
 1. 以 auto 模式执行 init，并运行 doctor，报告真实 gate 状态。
-2. 查看并 bootstrap enterprise-web-saas-14 version 1，使用稳定 command_id。
-3. 按治理 6 岗、研发 4 岗、运营 4 岗创建互相独立的根任务；禁止 fork。
+2. 查看并 bootstrap enterprise-web-saas-14 version 2，使用稳定 command_id。
+3. 按治理 7 岗、研发 4 岗、运营 4 岗创建互相独立的根任务；禁止 fork。
 4. 自动能力不可用时保留 PENDING 槽位，指导我按批次逐槽人工入职，不得伪造完成。
-5. 最后报告 organization status、14 个 role_id、current employee_id、缺岗数和 ownership 状态。
+5. 最后报告 organization status、15 个 role_id、current employee_id、缺岗数和 ownership 状态。
+6. 不要自动安装 Graphify 或任何第三方 Skill；只报告需要我批准的可选项目。
 不要回显 session capability、claim token 或其他内部 secret。
 ```
 
@@ -163,12 +183,12 @@ Marketplace 安装器会安全创建或合并 `%USERPROFILE%\.agents\plugins\mar
 ```text
 init
 doctor
-organization template show enterprise-web-saas-14 --version 1
-organization bootstrap enterprise-web-saas-14 --version 1
+organization template show enterprise-web-saas-14 --version 2
+organization bootstrap enterprise-web-saas-14 --version 2
 organization status
 ```
 
-`bootstrap` 必须在已初始化、尚未绑定员工的全新组织控制根任务中执行，并提供稳定 `command_id`。该控制任务本身不注册为 14 岗中的任何一个员工。
+`bootstrap` 必须在已初始化、尚未绑定员工的全新组织控制根任务中执行，并提供稳定 `command_id`。该控制任务本身不注册为 15 岗中的任何一个员工。只有明确需要旧 14 岗组织时才使用 `--version 1`。
 
 不需要企业模板时，也可使用自由岗位模式；但项目一旦采用组织模板，普通 `role register` 和模板外岗位将被拒绝，扩编只能通过兼容的新模板版本。
 
@@ -181,6 +201,17 @@ organization status
 先运行 doctor 和 role status <当前 role_id 或 alias>，读取我当前岗位的未完成任务与待收消息；
 开始工作前创建或确认 task_id，实质进展及时保存检查点，结束前更新任务和 ACK 已处理消息。
 遇到 STALE_EMPLOYEE 立即停止写入并报告当前在岗员工，不要绕过 fencing。
+```
+
+如果要把网站或产品思路交给研发编排师，可以直接说：
+
+```text
+请使用 $agent-workforce:orchestrate-workforce-skills，先不要编码。
+分析下面的口语化想法，只追问会改变范围、架构、安全或验收的问题；生成 DRAFT 编排包，
+拆成垂直工作流，优先匹配当前 catalog 的 Skill，并为每条工作流建议责任 role_id。
+有能力缺口时只报告经过供应链检查的 GitHub 候选，不要安装或执行。
+只有 doctor 显示 Graphify READY 时才通过本地适配器使用项目地图。
+我的想法：<在这里描述网站、SaaS、功能或改动>
 ```
 
 CLI 统一入口为：
@@ -207,11 +238,12 @@ python <plugin-root>\scripts\workforce.py --project-root <project-root> <command
 
 源副本会永久成为 `PROJECT_MOVED` 并拒绝继续写入。导出前私自复制出的旧副本无法被远程 fencing，所以设备迁移期间绝不能保留两个可写副本。
 
-兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.2.0 升级到 schema 9；不得直接用 0.2.0 改写旧封存清单。
+兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.3.0 升级到 schema 9；不得直接用 0.3.0 改写旧封存清单。
 
 ## 可靠性与安全边界
 
-- v0.2.0 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
+- v0.3.0 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
+- “主动”表示被用户输入或 `role_id` 消息唤醒后主动分析，不代表 Codex 关闭时仍在后台思考。
 - 共享工作树最多允许三个写入范围互不重叠的岗位并行；治理和评审岗位可以只读并行。
 - SQLite 使用外键、完整同步、事务、版本/CAS、租约、outbox 和路由纪元 fencing。
 - 同一幂等键与同一 payload 返回原结果；同键不同 payload 明确冲突。
@@ -228,6 +260,7 @@ python <plugin-root>\scripts\workforce.py --project-root <project-root> <command
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
 python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\manage-agent-workforce
+python "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" skills\orchestrate-workforce-skills
 git diff --check
 ```
 
@@ -238,12 +271,13 @@ $env:AGENT_WORKFORCE_FULL_STRESS = "1"
 python -m unittest tests.test_full_rotation_stress
 ```
 
-当前源码常规回归通过；v0.2.0 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
+当前源码常规回归通过；v0.3.0 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
 
 ## 进一步资料
 
 - [新设备开箱说明](START_HERE_NEW_DEVICE.txt)
 - [Skill 使用规则](skills/manage-agent-workforce/SKILL.md)
+- [研发编排 Skill](skills/orchestrate-workforce-skills/SKILL.md)
 - [CLI 协议](skills/manage-agent-workforce/references/cli-protocol.md)
 - [生命周期协议](skills/manage-agent-workforce/references/lifecycle-protocol.md)
 - [企业组织协议](skills/manage-agent-workforce/references/organization-protocol.md)
@@ -251,4 +285,4 @@ python -m unittest tests.test_full_rotation_stress
 
 ## 开源许可证
 
-本项目采用 [MIT License](LICENSE) 开源。
+本项目采用 [MIT License](LICENSE) 开源。随包提供的只读 `find-skills` 来源快照保留上游 MIT 声明；Graphify 元数据在 `resources/graphify/` 保留上游 Apache-2.0、随附 MIT 和 NOTICE。便携 ZIP 不再分发 Graphify 运行时本体。

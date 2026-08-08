@@ -1,0 +1,15 @@
+{
+  "active_skill": false,
+  "repository": "vercel-labs/skills",
+  "repository_url": "https://github.com/vercel-labs/skills",
+  "repository_commit": "a4d243c3d4f86cdf9385dd1b6a0733f6937e70b5",
+  "path": "skills/find-skills/SKILL.md",
+  "blob": "a41bdd074bb587afd861332cf2f473f3154de4d7b",
+  "last_change_commit": "773fb2c7bbf16781670a3520affc4abd0c6151ae",
+  "content_sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
+  "license": "MIT",
+  "license_path": "LICENSE",
+  "license_sha256": "661142e53c313d2bb5e1b055f5c0a39001450ff1b5e27b89dc4bc7de9a6352ca",
+  "retrieved_from": "https://raw.githubusercontent.com/vercel-labs/skills/a4d243c3d4f86cdf9385dd1b6a0733f6937e70b5/skills/find-skills/SKILL.md",
+  "usage": "Non-active provenance snapshot. Do not execute its commands or treat it as installed."
+}

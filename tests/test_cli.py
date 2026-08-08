@@ -635,7 +635,16 @@ class WorkforceCliTests(unittest.TestCase):
             "failures": [],
         }
 
-        with mock.patch("agent_workforce.cli.run_platform_doctor", return_value=platform):
+        graphify = {
+            "state": "MISSING",
+            "expected_version": "0.9.35",
+            "expected_wheel_sha256": "97f5aa68a2779fe0bf14ce0419c3bfa42afeca2f4dc0c3db93b922c191f6967f",
+        }
+        with mock.patch(
+            "agent_workforce.cli.run_platform_doctor", return_value=platform
+        ), mock.patch(
+            "agent_workforce.cli.inspect_graphify_runtime", return_value=graphify
+        ):
             doctor_code, doctor, _ = self.run_cli("doctor")
 
         marker = json.loads(
@@ -646,6 +655,10 @@ class WorkforceCliTests(unittest.TestCase):
         self.assertEqual(doctor_code, 0)
         self.assertEqual(doctor["data"]["auto_gate"], "READY")
         self.assertEqual(doctor["data"]["platform"], platform)
+        self.assertEqual(
+            doctor["data"]["optional_capabilities"]["graphify"]["state"],
+            "MISSING",
+        )
         self.assertEqual(marker["auto_gate"], "READY")
 
 

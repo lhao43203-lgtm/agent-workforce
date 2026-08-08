@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "target": {
+    "os": "windows",
+    "arch": "x86_64",
+    "python": "3.12"
+  },
+  "bootstrap_files": [
+    {
+      "path": "_virtualenv.pth",
+      "sha256": "69ac3d8f27e679c81b94ab30b3b56e9cd138219b1ba94a1fa3606d5a76a1433d"
+    },
+    {
+      "path": "_virtualenv.py",
+      "sha256": "cfb3db86aaa53bb62b5ff764970bec2d71c9228590a0ebec57f6ec926cc0bf1a"
+    }
+  ],
+  "root": {
+    "name": "graphifyy",
+    "version": "0.9.35",
+    "filename": "graphifyy-0.9.35-py3-none-any.whl",
+    "wheel_sha256": "97f5aa68a2779fe0bf14ce0419c3bfa42afeca2f4dc0c3db93b922c191f6967f",
+    "record_sha256": "cb185ddaf1e5fdc4e1675b02e85ee4b06a6b5e7ab65e52d65bc6f2959c126bf4",
+    "payload_manifest_sha256": "e613567cad9d71c6247d38878fdc2b3f706d73b6b7b31bd779d77636b280cef3"
+  },
+  "dependencies": [
+    {
+      "name": "networkx",
+      "version": "3.6.1",
+      "filename": "networkx-3.6.1-py3-none-any.whl",
+      "sha256": ["d47fbf302e7d9cbbb9e2555a0d267983d2aa476bac30e90dfbe5669bd57f3762"],
+    "record_sha256": "f6833bb525b720a7809dd6280817601af3dbd78efef02d9e55d4b887ec1f52da",
+    "payload_manifest_sha256": "13134400470988868ecd56d5280ddb964636d274462b580d9a0d5ead35cd7c5a"
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.1",
+      "filename": "numpy-2.5.1-cp312-cp312-win_amd64.whl",
+      "sha256": ["f7d60026c0bdb1380e83bfa7a0419c4577ee4b9a08880afcb6dadeb74c649fa2"],
+    "record_sha256": "e45a24fd192588fc64ad1d8600ff4f090b29980cf9b6a65fc2e7f92d5604173b",
+    "payload_manifest_sha256": "552fd6f9f4f72daa51c9a94a24a411ba3cf5828bba470f0f80a338f2addf2d1c"
+    },
+    {
+      "name": "rapidfuzz",
+      "version": "3.14.5",
+      "filename": "rapidfuzz-3.14.5-cp312-cp312-win_amd64.whl",
+      "sha256": ["d8375e3da319593389727c3187ccaf3e0e84199accc530866b8e0f2b79af05e9"],
+    "record_sha256": "cd0bedfab1ea69cde3ddba2e856980ebc51f69597c2328fd7fbb69c0563e7e8b",
+    "payload_manifest_sha256": "0fc412d8f5cda0ed15007fafbfaafc0b35a18396a169cf54877c5d76b64ba2ef"
+    },
+    {
+      "name": "tree-sitter",
+      "version": "0.25.2",
+      "filename": "tree_sitter-0.25.2-cp312-cp312-win_amd64.whl",
+      "sha256": ["6d0302550bbe4620a5dc7649517c4409d74ef18558276ce758419cf09e578897"],
+    "record_sha256": "16ffbbdde2ad27d308d7d7d28af632e09c70826e16a8c25ce8238d2a128bbac5",
+    "payload_manifest_sha256": "f58d1cd611bd257981f16c8fb74c7883434df1a1f79a9be01f97a7a98c477b43"
+    },
+    {
+      "name": "tree-sitter-bash",
+      "version": "0.25.1",
+      "filename": "tree_sitter_bash-0.25.1-cp310-abi3-win_amd64.whl",
+      "sha256": ["52a6802d9218f86278aa3e8b459c3abdad67eed0fde1f9f13aca5b6c634217a6"],
+    "record_sha256": "61cb0822489394db23a0df97e3971fc4df1c724d31d25ef6a86b1c8541282266",
+    "payload_manifest_sha256": "d90f194881198c3426eb874e669a5f5cebcedd6b04171adcf733c975c76f0988"
+    },
+    {
+      "name": "tree-sitter-c",
+      "version": "0.24.2",
+      "filename": "tree_sitter_c-0.24.2-cp310-abi3-win_amd64.whl",
+      "sha256": ["abb549225091f7b25df2dd3a0143ece6e208f7055d8bcb4700b41ee79b9ef1e1"],
+    "record_sha256": "c47ee909f78125ff349de4fbdae509037eea44258977a88ba0330aaba10186f3",
+    "payload_manifest_sha256": "4ec7c265e43c877e0060106641ed415f38cd4ea187179cf189b1c000f5c6d750"
+    },
+    {
+      "name": "tree-sitter-c-sharp",
+      "version": "0.23.5",
+      "filename": "tree_sitter_c_sharp-0.23.5-cp310-abi3-win_amd64.whl",
+      "sha256": ["41a28cfa3d9ea50f5629e44550a03188c8fbd5079803dfc03554b6fd594b33fa"],
+    "record_sha256": "947059c01c9673787e4edd39a21fc8235dd7df608251269f6d90737457ea9cfb",
+    "payload_manifest_sha256": "89efa5e0cd1c55a67d75f5767f85cd06b6974ae1d823dae2686b468ce79b7467"
+    },
+    {
+      "name": "tree-sitter-cpp",
+      "version": "0.23.4",
+      "filename": "tree_sitter_cpp-0.23.4-cp39-abi3-win_amd64.whl",
+      "sha256": ["68606a45bea92669d155399e1239f771a7767d8683cd8f8e30e7d813107030ca"],
+    "record_sha256": "94019e58b64a2096f353e75f4680f65c3d740cf5ed479e2ae308a60f465454c3",
+    "payload_manifest_sha256": "3950999a4800a4ef60e3c6dcf3b59d6b0ae3dccad1679ae73491b38cbc6b0035"
+    },
+    {
+      "name": "tree-sitter-elixir",
+      "version": "0.3.5",
+      "filename": "tree_sitter_elixir-0.3.5-cp39-abi3-win_amd64.whl",
+      "sha256": ["c0b5df229405d42ba5c94254d92e414b1f200be8422561d243ae5b3558e84f76"],
+    "record_sha256": "1e7a88f7cf5d6aa74982c85da9ba246b06c7c47a4899c2212d1a52a3338ac8c9",
+    "payload_manifest_sha256": "3223ac9da8b9c158408c8e9b2aa9ece8e62bd1277a4b8893933776deaf0ace38"
+    },
+    {
+      "name": "tree-sitter-fortran",
+      "version": "0.6.0",
+      "filename": "tree_sitter_fortran-0.6.0-cp39-abi3-win_amd64.whl",
+      "sha256": ["cccd5bce1cdebcf34d3a130ecf4944bc409ddc93096317e3249838ffdaf927eb"],
+    "record_sha256": "d7f38af19ecc4d992f86d4093068996523234c6324b873d230244233b03cbbd7",
+    "payload_manifest_sha256": "b844b9bae37a7d929080a84a05f6cb8349b752b1d8566915dcb3bed4daf87764"
+    },
+    {
+      "name": "tree-sitter-go",
+      "version": "0.25.0",
+      "filename": "tree_sitter_go-0.25.0-cp310-abi3-win_amd64.whl",
+      "sha256": ["30d4ada57a223dfc2c32d942f44d284d40f3d1215ddcf108f96807fd36d53022"],
+    "record_sha256": "90d9a8fe7844e26b6c6407c53906f0d45fbb571c8510e8eae308aa009cf73f0b",
+    "payload_manifest_sha256": "3e1214e92ff3403ead275f2429735aaaa81aec4b47a0722492dc903213598f3b"
+    },
+    {
+      "name": "tree-sitter-groovy",
+      "version": "0.1.2",
+      "filename": "tree_sitter_groovy-0.1.2-cp39-abi3-win_amd64.whl",
+      "sha256": ["bb8b20e2c92a18509ad3b830aeba9f5754778903e7dfd6999c3efb3c79c43d76"],
+    "record_sha256": "5c91fdd2ad088f978d73e9fd4c68f8c5aba2265474124e80d65f4bd81f1658c4",
+    "payload_manifest_sha256": "185cd13076154d8f9ed557ebfc9d5e45596f4302360610f04edf487e2ec15989"
+    },
+    {
+      "name": "tree-sitter-java",
+      "version": "0.23.5",
+      "filename": "tree_sitter_java-0.23.5-cp39-abi3-win_amd64.whl",
+      "sha256": ["1ee45e790f8d31d416bc84a09dac2e2c6bc343e89b8a2e1d550513498eedfde7"],
+    "record_sha256": "f41769dcfe170eb7ecc3f09a30df607152d499206ac49997d8ddcca9c08bac7b",
+    "payload_manifest_sha256": "2e7a5fa5c1c36c58acf419eac3ee9326b212eddfcb09ee91f832bb9005466a56"
+    },
+    {
+      "name": "tree-sitter-javascript",
+      "version": "0.25.0",
+      "filename": "tree_sitter_javascript-0.25.0-cp310-abi3-win_amd64.whl",
+      "sha256": ["e5ed840f5bd4a3f0272e441d19429b26eedc257abe5574c8546da6b556865e3c"],
+    "record_sha256": "c03d7dc7361156e646f225b4415ba626e59a9f3dcb31fe53e99262e23c9f1520",
+    "payload_manifest_sha256": "06d254888a888933188a14348f76791e36320642056633f74d49235d54c8d5c6"
+    },
+    {
+      "name": "tree-sitter-json",
+      "version": "0.24.8",
+      "filename": "tree_sitter_json-0.24.8-cp39-abi3-win_amd64.whl",
+      "sha256": ["e4849a03cd7197267b2688a4506a90a13568a8e0e8588080bd0212fcb38974e3"],
+    "record_sha256": "f5a6e320f06eb72e9abe57497ce4367fa69069f35bad8e2870b39f657cd699ac",
+    "payload_manifest_sha256": "2aca863ae47a907587bb821235bf1272b3ae50f895c9589618dbbf1ea343feea"
+    },
+    {
+      "name": "tree-sitter-julia",
+      "version": "0.23.1",
+      "filename": "tree_sitter_julia-0.23.1-cp39-abi3-win_amd64.whl",
+      "sha256": ["13031aa4c9ac7d0665aa3ecd9fbc6f9c6afd601c68f6ae67a8eeaca01465aeed"],
+    "record_sha256": "b0d191734a7be15f02e7949a4cc9a2fd195a443a26fc5fa228ea39efed769d78",
+    "payload_manifest_sha256": "7516fb1ac62af73ccd5385defe8805cd0c710993616b59c444440972f853a9dd"
+    },
+    {
+      "name": "tree-sitter-kotlin",
+      "version": "1.1.0",
+      "filename": "tree_sitter_kotlin-1.1.0-cp39-abi3-win_amd64.whl",
+      "sha256": ["d4d3f330f515ba8b91da04a5335eb9ff3ce071c7b7855958912f2560f6e14976"],
+    "record_sha256": "17fa7e71699b425739fb49e7814293650ce2978c81e923b9bc6ec54c280698b0",
+    "payload_manifest_sha256": "445ffa7660fe7ee1cf8a763d0696c4cd581da63361c471935cf938938ea53cfe"
+    },
+    {
+      "name": "tree-sitter-lua",
+      "version": "0.5.0",
+      "filename": "tree_sitter_lua-0.5.0-cp310-abi3-win_amd64.whl",
+      "sha256": ["ace3dd61218124ee08410a55601cb5fbbb00be3ee004b30e705cef9ef25165a9"],
+    "record_sha256": "d33151d40f38a8c7f957f28804ce33dc1c448d6615c7ac394f5e7daf492db8d5",
+    "payload_manifest_sha256": "1ae038d04aa19016fed53513843beb22def5e58ed754dacd361178934103832d"
+    },
+    {
+      "name": "tree-sitter-objc",
+      "version": "3.0.2",
+      "filename": "tree_sitter_objc-3.0.2-cp39-abi3-win_amd64.whl",
+      "sha256": ["f3c93e991a86e96b8996cc735a4b31b38c65820913bf5a96904d07a51a8d9423"],
+    "record_sha256": "f65ea81e40989dbac7d31d0a7f8ff35e2df2dfe9bd62b3621a558503affe5349",
+    "payload_manifest_sha256": "e3583cb388b6bc0d1847d03db0e94cc030cd7df8aa12558ea87fcfe43920c064"
+    },
+    {
+      "name": "tree-sitter-php",
+      "version": "0.24.1",
+      "filename": "tree_sitter_php-0.24.1-cp310-abi3-win_amd64.whl",
+      "sha256": ["1a1b65b72a8410d421f914ee13d38fd546a94d01cb834f69b27c78ba7589a5b5"],
+    "record_sha256": "3bbefe18c423b1f0db88db6ef443abd71e4f0d465934b1f1be1e3781506a263d",
+    "payload_manifest_sha256": "f46d90169e1428a159e89e039662626b9e9a98fea44a4d38b7cc78f594250738"
+    },
+    {
+      "name": "tree-sitter-powershell",
+      "version": "0.26.4",
+      "filename": "tree_sitter_powershell-0.26.4-cp310-abi3-win_amd64.whl",
+      "sha256": ["702eadf70ec8b1fd0bbf9b4169ed58f0ee0bcab333e5103e97c0f562be299088"],
+    "record_sha256": "c54b7246018c31540fed3c92c4322d8f43db311f2bea4d5fbf27c33e7a89a0a0",
+    "payload_manifest_sha256": "5aae62c70bc0fddae5cab6ef5ff659c1e729e645a32cacee459e827dd901672c"
+    },
+    {
+      "name": "tree-sitter-python",
+      "version": "0.25.0",
+      "filename": "tree_sitter_python-0.25.0-cp310-abi3-win_amd64.whl",
+      "sha256": ["9bcde33f18792de54ee579b00e1b4fe186b7926825444766f849bf7181793a76"],
+    "record_sha256": "ccd1fc1a4120a2a1d590556d07a6472121f3745db17b3576b974a0bd907c1ac8",
+    "payload_manifest_sha256": "be9a25ebffd19a8712c239e3d9cc1e1b36986c46a1febb062183645eee425218"
+    },
+    {
+      "name": "tree-sitter-ruby",
+      "version": "0.23.1",
+      "filename": "tree_sitter_ruby-0.23.1-cp39-abi3-win_amd64.whl",
+      "sha256": ["02e2c19ebefe29226c14aa63e11e291d990f5b5c20a99940ab6e7eda44e744e5"],
+    "record_sha256": "f3eaa8dbaee0193f0b59c2a1789ee4d7d407ff7cee1fefee90028b30edf6c33c",
+    "payload_manifest_sha256": "5eced275935683b8204941fd3f3fc91ed19351a2f38912d944a4bf72e19ca563"
+    },
+    {
+      "name": "tree-sitter-rust",
+      "version": "0.24.2",
+      "filename": "tree_sitter_rust-0.24.2-cp39-abi3-win_amd64.whl",
+      "sha256": ["4529c125d928882ddfb879fdc6bc0704913261ecc078b6fa7902559e0daf200d"],
+    "record_sha256": "f060c817013462e4542c2fdf22c5ff34fcefbe63da11620752187d21fdff68ad",
+    "payload_manifest_sha256": "d829cb6ac20922e183822ea9fc48cca8359d4a538f104b14f48a78f208a5ee0c"
+    },
+    {
+      "name": "tree-sitter-scala",
+      "version": "0.26.0",
+      "filename": "tree_sitter_scala-0.26.0-cp39-abi3-win_amd64.whl",
+      "sha256": ["5e5021d78cd80debca5848af2314ed1a4b5642a7cefb10979b8e30c4945aa6dd"],
+    "record_sha256": "82af3f08beacbe211fc3215217381ff850ab5d4b990f8fea548ed6563a91bec7",
+    "payload_manifest_sha256": "75d14b4d402698ca54b18f03d6ca15acf4c11d0cb2ae33042407816db7fcc5a2"
+    },
+    {
+      "name": "tree-sitter-swift",
+      "version": "0.7.3",
+      "filename": "tree_sitter_swift-0.7.3-cp38-abi3-win_amd64.whl",
+      "sha256": ["4b1de6122cbd82b2cea6d3a295f9f5f9297601b829061119e161da17a7ba7d17"],
+    "record_sha256": "cc04987fc4986e091eda871e2897524ff24da754ed92d4a30d79b1176db95e30",
+    "payload_manifest_sha256": "f3f45e33e5af4bd7bd608dbdf04a5eb5ad16302275ea15edc08b174d0513e74e"
+    },
+    {
+      "name": "tree-sitter-typescript",
+      "version": "0.23.2",
+      "filename": "tree_sitter_typescript-0.23.2-cp39-abi3-win_amd64.whl",
+      "sha256": ["3f730b66396bc3e11811e4465c41ee45d9e9edd6de355a58bbbc49fa770da8f9"],
+    "record_sha256": "b9b154e68588e44f589a753e9e208c43e0e59725e57216034bc659eceb7df4f0",
+    "payload_manifest_sha256": "99145d7a1096f72f826b5a5c8a47e2075dfd27252fda12f103dd1e78da297761"
+    },
+    {
+      "name": "tree-sitter-verilog",
+      "version": "1.0.3",
+      "filename": "tree_sitter_verilog-1.0.3-cp39-abi3-win_amd64.whl",
+      "sha256": ["da82da153a8d515941da26d84d51b6b79d0fe42d0a0de19845562c3b1dd091c1"],
+    "record_sha256": "156ce87b3925005e7e3961c2f30c33f0c702dd56d936e8c63c2237cb563c2306",
+    "payload_manifest_sha256": "cbb2f64c45046842c5bea1fd955bb3c1e2831c87dd8d0bb801054a24fd6a1b58"
+    },
+    {
+      "name": "tree-sitter-zig",
+      "version": "1.1.2",
+      "filename": "tree_sitter_zig-1.1.2-cp39-abi3-win_amd64.whl",
+      "sha256": ["7b94f00a0e69231ac4ebf0aa763734b9b5637e0ff13634ebfe6d13fadece71e9"],
+    "record_sha256": "d837b7ba9597840f9d31a3df54b7b3676264111cef89567f8184732f2a93e50d",
+    "payload_manifest_sha256": "6f1705caeffa17b5e15de928961f1417bcc4ebe91732e20e0def3aa21a73cd69"
+    }
+  ],
+  "runtime_bundle_included": false,
+  "install_requires_user_approval": true
+}

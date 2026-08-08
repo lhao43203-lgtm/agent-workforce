@@ -261,9 +261,19 @@ def validate_template(snapshot: Any, *, expected_id: str, expected_version: int)
                     "ORGANIZATION_TEMPLATE_INVALID", f"Batch contains an unknown or misplaced role: {alias}"
                 )
         flattened.extend(batch_aliases)
-    if flattened != aliases or len(set(flattened)) != len(aliases):
+    if expected_version == 1:
+        if flattened != aliases or len(set(flattened)) != len(aliases):
+            raise OrganizationTemplateError(
+                "ORGANIZATION_TEMPLATE_INVALID", "Batch aliases must match role order exactly"
+            )
+    elif (
+        len(flattened) != len(aliases)
+        or len(set(flattened)) != len(flattened)
+        or set(flattened) != set(aliases)
+    ):
         raise OrganizationTemplateError(
-            "ORGANIZATION_TEMPLATE_INVALID", "Batch aliases must match role order exactly"
+            "ORGANIZATION_TEMPLATE_INVALID",
+            "Batch aliases must cover every role exactly once",
         )
 
     gates = snapshot["quality_gates"]

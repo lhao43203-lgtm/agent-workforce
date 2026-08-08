@@ -7,6 +7,7 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 CANONICAL_SKILL = "$agent-workforce:manage-agent-workforce"
+ORCHESTRATOR_SKILL = "$agent-workforce:orchestrate-workforce-skills"
 LEGACY_SKILL = "$manage-agent-workforce"
 
 
@@ -18,8 +19,25 @@ class BootstrapKitTests(unittest.TestCase):
         self.assertIn("codex plugin add agent-workforce@personal --json", guide)
         self.assertIn("codex plugin list", guide)
         self.assertIn(CANONICAL_SKILL, guide)
+        self.assertIn(ORCHESTRATOR_SKILL, guide)
         self.assertIn("enterprise-web-saas-14", guide)
+        self.assertIn("version 2", guide)
         self.assertIn("organization bootstrap", guide)
+        self.assertIn("15 个永久岗位", guide)
+        self.assertIn("不要自动安装任何可选依赖", guide)
+
+    def test_new_device_prompt_defaults_to_v2_and_requires_optional_approval(self):
+        guide = (PLUGIN_ROOT / "START_HERE_NEW_DEVICE.txt").read_text(encoding="utf-8-sig")
+
+        expected = """请完整读取 START_HERE_NEW_DEVICE.txt。
+安装并校验 Agent Workforce 0.3.0。
+在当前项目执行 init、doctor，并 bootstrap
+enterprise-web-saas-14 version 2。
+不要自动安装任何可选依赖，先报告需要我批准的项目。"""
+        self.assertIn(expected, guide)
+        self.assertIn("$agent-workforce:orchestrate-workforce-skills", guide)
+        self.assertIn("Graphify", guide)
+        self.assertIn("version 1 的 14 岗模板保持兼容", guide)
 
     def test_user_facing_prompts_use_the_namespaced_skill_name(self):
         paths = [
@@ -50,7 +68,7 @@ class BootstrapKitTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertEqual(manifest["version"], "0.2.0")
+        self.assertEqual(manifest["version"], "0.3.0")
         self.assertIn("本项目使用", agents)
         self.assertIn("企业工程规范", agents)
         self.assertIn(CANONICAL_SKILL, agents)
@@ -63,7 +81,7 @@ class BootstrapKitTests(unittest.TestCase):
             self.assertIn("enterprise-web-saas-14", text)
             self.assertIn("schema 8", text)
             self.assertIn("0.1.1", text)
-            self.assertIn("0.2.0", text)
+            self.assertIn("0.3.0", text)
             self.assertIn("role claim-template", text)
             self.assertIn("AGENT_WORKFORCE_SESSION_CAPABILITY", text)
         self.assertIn("controller session capability", guide)
@@ -81,9 +99,22 @@ class BootstrapKitTests(unittest.TestCase):
             self.assertIn("employee_id", text)
             self.assertIn("enterprise-web-saas-14", text)
             self.assertIn("$agent-workforce:manage-agent-workforce", text)
+            self.assertIn("$agent-workforce:orchestrate-workforce-skills", text)
+            self.assertIn("version 2", text)
             self.assertIn("1000", text)
         self.assertIn("有什么用", chinese)
         self.assertIn("不是什么", chinese)
+
+    def test_manage_skill_routes_capability_orchestration_to_its_sibling(self):
+        manage = (
+            PLUGIN_ROOT / "skills" / "manage-agent-workforce" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("engineering-orchestrator", manage)
+        self.assertIn(ORCHESTRATOR_SKILL, manage)
+        self.assertIn("Graphify", manage)
+        self.assertIn("durable task", manage)
+        self.assertIn("role_id", manage)
 
     def test_repository_has_mit_license(self):
         license_text = (PLUGIN_ROOT / "LICENSE").read_text(encoding="utf-8")
@@ -94,6 +125,11 @@ class BootstrapKitTests(unittest.TestCase):
         self.assertIn("Copyright (c) 2026 lhao43203-lgtm", license_text)
         self.assertIn("[MIT License](LICENSE)", english)
         self.assertIn("[MIT License](LICENSE)", chinese)
+
+    def test_integrity_critical_text_is_normalized_across_devices(self):
+        attributes = (PLUGIN_ROOT / ".gitattributes").read_bytes()
+
+        self.assertEqual(attributes, b"* text=auto eol=lf\n")
 
 
 if __name__ == "__main__":

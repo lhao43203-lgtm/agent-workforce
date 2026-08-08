@@ -244,6 +244,14 @@ class AppServerClientTests(unittest.TestCase):
                 message for message in holder["process"].stdin.messages if message.get("method") == "initialized"
             ]
             self.assertEqual(initialized, [{"method": "initialized", "params": {}}])
+            initialize_request = next(
+                message
+                for message in holder["process"].stdin.messages
+                if message.get("method") == "initialize"
+            )
+            self.assertEqual(
+                initialize_request["params"]["clientInfo"]["version"], "0.3.0"
+            )
         finally:
             client.close()
 

@@ -1,15 +1,15 @@
 {
   "name": "agent-workforce",
-  "version": "0.2.0",
-  "description": "Durable Agent roles plus a governed 14-role enterprise Web/SaaS organization template for Codex.",
+  "version": "0.3.0",
+  "description": "Durable Agent roles plus a governed 15-role enterprise Web/SaaS organization and Skill/Graphify orchestration for Codex.",
   "author": {
     "name": "Local developer"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "Agent Workforce",
-    "shortDescription": "Run durable roles or a governed 14-role SaaS team.",
-    "longDescription": "Operates a project-local workforce registry with stable role identities, versioned tasks, role-ID messaging, compaction retirement, sealed handoffs, auditable history, fenced device moves, and the enterprise-web-saas-14 template with three-batch onboarding, directory ownership, quality gates, and controlled organization upgrades.",
+    "shortDescription": "Run durable roles or a governed 15-role SaaS team.",
+    "longDescription": "Operates a project-local workforce registry with stable role identities, versioned tasks, role-ID messaging, compaction retirement, sealed handoffs, auditable history, fenced device moves, and the enterprise-web-saas-14 template with a governed engineering orchestrator, safe Skill discovery, optional local Graphify navigation, three-batch onboarding, directory ownership, quality gates, and controlled organization upgrades.",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [
@@ -17,8 +17,8 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Use $agent-workforce:manage-agent-workforce to initialize this project, run doctor, and bootstrap enterprise-web-saas-14 version 1.",
-      "Use $agent-workforce:manage-agent-workforce to inspect organization status, durable tasks, messages, and pending lifecycle work."
+      "Use $agent-workforce:manage-agent-workforce to initialize this project, run doctor, and bootstrap enterprise-web-saas-14 version 2 (use version 1 only when explicitly requested).",
+      "Use $agent-workforce:orchestrate-workforce-skills to turn a rough product or engineering idea into governed workstreams, Skill recommendations, role_id dispatch suggestions, and an optional local Graphify map; never auto-install optional dependencies."
     ]
   }
 }

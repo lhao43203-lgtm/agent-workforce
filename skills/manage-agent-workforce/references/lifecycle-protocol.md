@@ -12,7 +12,7 @@ Fallback uses provisional evidence as the available durable count. When App Serv
 
 ## Enterprise organization onboarding
 
-Organization bootstrap is a separate initial-onboarding saga; it never fakes a predecessor rotation or employee. It saves one immutable `enterprise-web-saas-14` snapshot and creates 14 PAUSED roles with MISSING slots. In auto mode it inserts durable `ONBOARD_ROLE_SLOT` work for the six governance slots. The coordinator:
+Organization bootstrap is a separate initial-onboarding saga; it never fakes a predecessor rotation or employee. It saves one immutable `enterprise-web-saas-14` snapshot. Version 2 creates 15 PAUSED roles with MISSING slots and inserts durable `ONBOARD_ROLE_SLOT` work for the seven governance slots; explicit version 1 retains its historical 14 roles and six governance jobs. The coordinator:
 
 1. leases one slot action and confirms all prior batches are ACTIVE with exact expected handbooks;
 2. calls App Server `thread/start` for a fresh independent root—never `thread/fork`;
@@ -21,13 +21,13 @@ Organization bootstrap is a separate initial-onboarding saga; it never fakes a p
 5. accepts the first exact claimant in one fenced transaction, making employee, role pointer, slot, and onboarding job ACTIVE; and
 6. archives and retries candidates that fail, duplicate, or finish without claiming.
 
-After all six governance slots activate, the same transaction unlocks the four development jobs; after those activate, it unlocks the four operations jobs. Only after all 14 activate does the organization become ACTIVE. A thread response, turn response, or missing wake is never treated as role activation without the database claim.
+For version 2, after all seven governance slots activate, the same transaction unlocks the four development jobs; after those activate, it unlocks the four operations jobs. Only after all 15 activate does the organization become ACTIVE. Version 1 retains its 6 + 4 + 4 rule. A thread response, turn response, or missing wake is never treated as role activation without the database claim.
 
 Fallback keeps slots and jobs durable. The original unbound bootstrap controller, or the current active `delivery-manager`, may issue a one-time ticket only after a fresh independent target exists, binding the ticket to that host-supplied target session. The target receives credentials ephemerally and runs the same claim-only protocol. The issuer cannot target itself, no caller may invent identity, `--input` is forbidden, and batch order still applies. See [organization protocol](organization-protocol.md).
 
 ## Freeze, seal, and successor saga
 
-1. Freeze captures immutable role work revision, routing epoch, handbook version/hash, unfinished task set and versions, pending messages, task checkpoints/artifacts/verification, and structured notes.
+1. Freeze captures immutable role work revision, routing epoch, handbook version/hash, unfinished task set and versions, pending messages, task checkpoints/artifacts/verification, and structured notes. For `engineering-orchestrator`, those task artifacts include current orchestration packet paths/hashes, Skill selections/candidate states, and Graphify map state; archives remain historical and are never loaded as successor context.
 2. Write versioned JSON and Markdown through temp files, flush/fsync, SHA-256, atomic rename, then mark the database handoff `SEALED`. Reconciliation verifies both representations and repairs only a safe pre-claim sealed file from the database snapshot.
 3. The worker uses `thread/start` to create a fresh independent root task. Never use `thread/fork`.
 4. Reuse an existing PROVISIONING/STARTING candidate on a retry. The onboarding turn reads only the Skill, handbook, and named sealed handoff, verifies the token plus six acceptance fields, runs `handoff claim`, and ends. It must not mutate tasks, receive messages, or begin role work.
@@ -49,7 +49,7 @@ In degraded mode, claim never self-enrolls an unbound root session. A coordinato
 6. One fresh target root task runs the exact `device claim <role_id>` for each role. Claim/commit preserves `role_id`, creates a unique successor `employee_id`, advances routing epoch, reassigns tasks, and uses the source-sealed archive without calling any old source thread ID.
 7. Each successful claim returns the verified handbook/handoff paths and hashes plus its session capability. Only after every transfer rotation is `ARCHIVED` does ownership become `ACTIVE`; each successor then reads those onboarding files before work. The target auto gate stays `UNVERIFIED` until `doctor` passes. The old source remains `PROJECT_MOVED`.
 
-If the sealed export uses schema 8, the target must first use Agent Workforce 0.1.1 for every claim and reach ACTIVE. Only then may it install 0.2.0 and migrate to schema 9. The schema 9 implementation must never rewrite or bypass a schema 8 sealed manifest during first import.
+If the sealed export uses schema 8, the target must first use Agent Workforce 0.1.1 for every claim and reach ACTIVE. Only then may it install 0.3.0 and migrate to schema 9. The schema 9 implementation must never rewrite or bypass a schema 8 sealed manifest during first import.
 
 This is at-most-one-writable-copy operational discipline, not real-time replication. A stale copy made before source sealing has no remote fence.
 
@@ -74,7 +74,7 @@ The protocol is at least once. Keep arbitrary external effects in a transactiona
 - `PreToolUse` is defense in depth. SQLite epoch/version/token/lease fencing remains authoritative.
 - For template projects, `PreToolUse` consults finalized organization ownership. It denies confidently parsed out-of-scope file writes and Git writes by every role except `release-manager`. Ambiguous shell/script effects are recorded as audit events for release review; the Hook does not claim complete arbitrary-script analysis.
 - `PreToolUse Agent` requires exactly one canonical `task_id`; `SubagentStart/Stop` record temporary runs and prevent their compactions from counting.
-- Official child Hooks share parent session/turn identity. Temporary agents must use the parent task gateway and never invoke the CLI; known child-turn CLI attempts are denied, but independent child-process attribution is unavailable in v1.
+- Official child Hooks share parent session/turn identity. Temporary agents must use the parent task gateway and never invoke the CLI; known child-turn CLI attempts are denied, but independent child-process attribution is unavailable in the current platform integration.
 - Installing, enabling, or changing the plugin does not trust its Hooks. Review the exact hash with `/hooks`; disabled/untrusted Hooks force degraded operation.
 
 ## Durable worker and recovery

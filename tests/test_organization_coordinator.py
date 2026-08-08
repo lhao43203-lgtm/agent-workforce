@@ -249,5 +249,50 @@ class OrganizationCoordinatorTests(unittest.TestCase):
         )
 
 
+class OrganizationCoordinatorV2Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.project = Path(self.temp_dir.name)
+        self.workforce = Workforce(self.project)
+        self.workforce.initialize(mode="auto")
+        self.workforce.set_auto_gate("READY", {"source": "organization-v2-test"})
+        self.workforce.organization_bootstrap(
+            template_id="enterprise-web-saas-14",
+            template_version=2,
+            command_id="bootstrap-auto-organization-v2",
+            session_id="organization-controller-v2",
+        )
+
+    def tearDown(self):
+        self.workforce.close()
+        self.temp_dir.cleanup()
+
+    def test_v2_creates_fifteen_fresh_root_tasks_in_seven_four_four_batches(self):
+        platform = ClaimingOrganizationPlatform(self.project)
+
+        result = Coordinator(
+            self.project, platform=platform, worker_id="organization-v2-onboarder"
+        ).run_until_idle(max_actions=100)
+
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(len(platform.created), 15)
+        self.assertEqual(len({thread_id for thread_id, _, _ in platform.created}), 15)
+        self.assertEqual(len(platform.turns), 15)
+        self.assertEqual(
+            [payload["batch"] for _, payload in platform.turns],
+            [1] * 7 + [2] * 4 + [3] * 4,
+        )
+        status = self.workforce.organization_status()
+        self.assertEqual(status["template_version"], 2)
+        self.assertEqual(status["status"], "ACTIVE")
+        self.assertEqual(status["missing_roles"], 0)
+        self.assertEqual(
+            self.workforce.database.connection.execute(
+                "SELECT COUNT(*) FROM employees WHERE kind = 'ROOT' AND status = 'ACTIVE'"
+            ).fetchone()[0],
+            15,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

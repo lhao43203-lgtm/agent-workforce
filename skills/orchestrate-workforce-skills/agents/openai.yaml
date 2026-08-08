@@ -1,0 +1,7 @@
+interface:
+  display_name: "Orchestrate Workforce Skills"
+  short_description: "Plan skills and route governed workforce work"
+  default_prompt: "Use $agent-workforce:orchestrate-workforce-skills to clarify this idea, choose safe Skills, and route an evidence-backed plan to the right roles."
+
+policy:
+  allow_implicit_invocation: true

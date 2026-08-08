@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -66,6 +67,47 @@ class OrganizationBootstrapTests(unittest.TestCase):
         self.assertIn("# Organization Status", view)
         self.assertIn("frontend-engineer", view)
         self.assertIn("MISSING", view)
+
+        delivery_handbook = json.loads(
+            connection.execute(
+                """
+                SELECT handbook.body_json
+                FROM handbook_versions AS handbook
+                JOIN roles AS role ON role.role_id = handbook.role_id
+                WHERE role.alias = 'delivery-manager' AND handbook.version = 1
+                """
+            ).fetchone()[0]
+        )
+        self.assertNotIn(
+            "organization_role_count",
+            delivery_handbook["template_provenance"],
+        )
+        self.assertIn("十四个岗位", delivery_handbook["mission"])
+
+    def test_v2_bootstrap_renders_the_effective_fifteen_role_delivery_handbook(self):
+        self.workforce.organization_bootstrap(
+            template_id="enterprise-web-saas-14",
+            template_version=2,
+            command_id="bootstrap-enterprise-v2-handbook",
+            session_id="thread-organization-controller",
+        )
+
+        delivery_handbook = json.loads(
+            self.workforce.database.connection.execute(
+                """
+                SELECT handbook.body_json
+                FROM handbook_versions AS handbook
+                JOIN roles AS role ON role.role_id = handbook.role_id
+                WHERE role.alias = 'delivery-manager' AND handbook.version = 1
+                """
+            ).fetchone()[0]
+        )
+        self.assertEqual(
+            delivery_handbook["template_provenance"]["organization_role_count"],
+            15,
+        )
+        self.assertIn("十五个岗位", delivery_handbook["mission"])
+        self.assertNotIn("十四个岗位", delivery_handbook["mission"])
 
     def test_template_project_blocks_ordinary_registration_and_changed_replay(self):
         self.workforce.organization_bootstrap(
