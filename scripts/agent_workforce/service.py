@@ -2429,16 +2429,31 @@ class Workforce:
 
     @staticmethod
     def _template_handbook(
-        role: dict[str, Any], *, template_id: str, template_version: int, template_hash: str
+        role: dict[str, Any],
+        *,
+        template_id: str,
+        template_version: int,
+        template_hash: str,
+        organization_role_count: int,
     ) -> dict[str, Any]:
+        mission = role["mission"]
+        if (
+            template_version >= 2
+            and organization_role_count == 15
+            and role["alias"] == "delivery-manager"
+        ):
+            mission = mission.replace("十四个岗位", "十五个岗位")
+        template_provenance = {
+            "template_id": template_id,
+            "template_version": template_version,
+            "template_hash": template_hash,
+            "role_alias": role["alias"],
+        }
+        if template_version >= 2:
+            template_provenance["organization_role_count"] = organization_role_count
         return {
-            "template_provenance": {
-                "template_id": template_id,
-                "template_version": template_version,
-                "template_hash": template_hash,
-                "role_alias": role["alias"],
-            },
-            "mission": role["mission"],
+            "template_provenance": template_provenance,
+            "mission": mission,
             "responsibilities": role["responsibilities"],
             "decision_rights": role["decision_rights"],
             "boundaries": role["boundaries"],
@@ -2890,6 +2905,7 @@ class Workforce:
                 template_id=template_id,
                 template_version=template_version,
                 template_hash=template.template_hash,
+                organization_role_count=len(template.snapshot["roles"]),
             )
             handbook_body = json_dumps(handbook)
             role_records.append(
@@ -3712,6 +3728,44 @@ class Workforce:
                 "Existing role aliases must retain their stable order; additions are append-only",
             )
 
+    def _resolve_organization_upgrade_ownership(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        organization: sqlite3.Row,
+        target_snapshot: dict[str, Any],
+        added_aliases: set[str],
+    ) -> tuple[list[dict[str, Any]], sqlite3.Row | None]:
+        current_ownership = connection.execute(
+            """
+            SELECT status, body_json, content_hash FROM organization_ownership_policies
+            WHERE organization_id = ? AND revision = ?
+            """,
+            (organization["organization_id"], organization["ownership_revision"]),
+        ).fetchone()
+        target_ownership = target_snapshot["default_ownership"]
+        if organization["ownership_status"] != "FINAL":
+            return target_ownership, current_ownership
+        if current_ownership is None or current_ownership["status"] != "FINAL":
+            raise WorkforceError(
+                "ORGANIZATION_UPGRADE_CORRUPT",
+                "Final organization ownership policy is missing during upgrade",
+            )
+        target_ownership = json.loads(current_ownership["body_json"]) + [
+            entry
+            for entry in target_snapshot["default_ownership"]
+            if entry["owner_role"] in added_aliases
+        ]
+        try:
+            target_ownership = validate_ownership_entries(
+                target_ownership,
+                role_aliases={role["alias"] for role in target_snapshot["roles"]},
+                require_every_role=True,
+            )
+        except OrganizationTemplateError as exc:
+            raise self._translate_template_error(exc) from exc
+        return target_ownership, current_ownership
+
     def organization_upgrade(
         self,
         *,
@@ -3801,6 +3855,14 @@ class Workforce:
             self._validate_organization_upgrade_compatibility(
                 current_snapshot=current_snapshot, target_snapshot=target.snapshot
             )
+            current_aliases = {role["alias"] for role in current_snapshot["roles"]}
+            target_aliases = {role["alias"] for role in target.snapshot["roles"]}
+            self._resolve_organization_upgrade_ownership(
+                connection,
+                organization=organization,
+                target_snapshot=target.snapshot,
+                added_aliases=target_aliases - current_aliases,
+            )
             task = connection.execute(
                 "SELECT owner_role_id, status FROM tasks WHERE task_id = ?", (source_task_id,)
             ).fetchone()
@@ -3885,6 +3947,7 @@ class Workforce:
                     template_id=template_id,
                     template_version=template_version,
                     template_hash=target.template_hash,
+                    organization_role_count=len(target.snapshot["roles"]),
                 )
                 body_json = json_dumps(target_handbook)
                 handbook_hash = content_hash(body_json)
@@ -4130,6 +4193,7 @@ class Workforce:
                 template_id=version["template_id"],
                 template_version=version["template_version"],
                 template_hash=version["template_hash"],
+                organization_role_count=len(snapshot["roles"]),
             )
             handbook_body = json_dumps(handbook)
             handbook_hash = content_hash(handbook_body)
@@ -4182,17 +4246,15 @@ class Workforce:
                 (new_id("job"), organization["organization_id"], slot_id, role_template["batch"], now, now),
             )
 
-        target_ownership = snapshot["default_ownership"]
-        target_ownership_hash = content_hash(target_ownership)
         ownership_status = organization["ownership_status"]
         ownership_revision = organization["ownership_revision"]
-        current_ownership = connection.execute(
-            """
-            SELECT content_hash FROM organization_ownership_policies
-            WHERE organization_id = ? AND revision = ?
-            """,
-            (organization["organization_id"], ownership_revision),
-        ).fetchone()
+        target_ownership, current_ownership = self._resolve_organization_upgrade_ownership(
+            connection,
+            organization=organization,
+            target_snapshot=snapshot,
+            added_aliases={role["alias"] for role in added_roles},
+        )
+        target_ownership_hash = content_hash(target_ownership)
         if current_ownership is None or current_ownership["content_hash"] != target_ownership_hash:
             ownership_revision = int(ownership_revision) + 1
             ownership_status = "DRAFT"

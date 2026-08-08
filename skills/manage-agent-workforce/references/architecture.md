@@ -13,7 +13,7 @@ Each initialized project owns `.agent-workforce/`:
 - `templates/` stores adopted immutable organization snapshots inside managed state; bundled template source remains under the plugin.
 - `views/employee-registry.md`, `views/task-table.md`, and `views/organization-status.md` are generated outputs, never inputs.
 
-The plugin contains one Skill, lifecycle Hooks, a standard-library Python CLI/service, a short-lived App Server coordinator, and a safe publisher. It intentionally has no MCP server.
+The plugin contains two complementary Skills, lifecycle Hooks, a standard-library Python CLI/service, a short-lived App Server coordinator, and a safe publisher. It intentionally has no MCP server.
 
 Schema 9 SQLite uses WAL, `foreign_keys=ON`, `busy_timeout`, and `synchronous=FULL`. Historical foreign keys use `ON DELETE RESTRICT`; there is no cascade deletion.
 
@@ -44,7 +44,7 @@ The database is the mutation and fencing boundary. Hooks and prompts are advisor
 - Project ownership has one monotonically increasing epoch and one owning device. `MOVING`, `EXPORTED`, and `IMPORTING` fence ordinary writes; only the exact source-prepare or target-claim saga may bypass that fence.
 - A template project points to exactly one organization and one immutable active template snapshot. Its slot aliases and role IDs are unique; ordinary role registration and template-external aliases are rejected.
 - An ACTIVE organization slot points to exactly one ACTIVE root employee through its permanent role. Only one claimant can activate a missing slot, and a fresh organization employee starts with compaction count zero.
-- Organization batches unlock in order. Governance 6 precede development 4, which precede operations 4; all earlier slots must be active with matching handbook/template acceptance.
+- Organization batches unlock in order. Template v2 governance 7 precede development 4, which precede operations 4; immutable template v1 retains its historical 6+4+4 sequence. All earlier slots must be active with matching handbook/template acceptance.
 - Final ownership covers every organization alias once with non-overlapping project-relative paths. Organization approvals are ACKed by current distinct employees and bind an exact requester, source task, request ID, target hash, decision, and evidence.
 - A template upgrade retains every existing alias in stable order. Incumbent handbook confirmations are fenced by employee ID and routing epoch; the version and all handbook pointers change only in one complete cutover.
 
@@ -69,7 +69,7 @@ Message delivery is at least once. `message receive --message-id` prevents a tar
 
 ## Organization bootstrap and governance boundary
 
-`enterprise-web-saas-14` is saved as one canonical template snapshot rather than 14 duplicated source files. Bootstrap creates 14 PAUSED permanent roles and 14 MISSING slots but no employees. The automatic coordinator creates a fresh independent App Server root per slot and performs a claim-only turn with an exact nine-field organization acceptance tuple. Candidate creation, claim, role pointer activation, slot activation, and batch unlock are fenced database transitions; a thread-start response is not activation evidence.
+`enterprise-web-saas-14` is saved as one canonical template snapshot per version rather than duplicated role source files. Version 2 bootstrap creates 15 PAUSED permanent roles and 15 MISSING slots but no employees; immutable version 1 retains its historical 14. The automatic coordinator creates a fresh independent App Server root per slot and performs a claim-only turn with an exact nine-field organization acceptance tuple. Candidate creation, claim, role pointer activation, slot activation, and batch unlock are fenced database transitions; a thread-start response is not activation evidence.
 
 The project `AGENTS.md` contains a generated section with its own content hash. Template upgrade replaces only the prior generated section when the saved hash still matches; human drift stops the cutover. Role handbooks hold mission, decisions, boundaries, scope, collaborators, gates, and handoff requirements. The project rules and role handbooks are separate authority layers.
 
@@ -99,7 +99,7 @@ Managed database paths are canonical POSIX paths relative to `.agent-workforce/`
 
 Before opening a sealed copy, target preflight rejects SQLite WAL/SHM sidecars and checks declared file bytes. `device claim` then verifies the user-held manifest hash before any target write. The first valid target performs the ownership CAS and marker update in one guarded transaction; each fresh role task claims and commits one frozen handoff and receives its verified handbook/handoff onboarding bundle. Source archives are already sealed/native-archived, so the target never reads, resumes, wakes, or archives an old source thread ID. Import remains fenced until all roles have active successors. Interrupted ACK, commit, or finalization is replayable only by the same exact claimant and role.
 
-An organization export includes its snapshot, version pointer, slots, handbooks, ownership revisions, approval evidence, upgrade state, and generated-policy hash. A schema 8 sealed project must be imported with plugin 0.1.1 and reach ACTIVE before installing 0.2.0 and migrating it to schema 9; the newer plugin must not reinterpret or rewrite the old sealed manifest.
+An organization export includes its snapshot, version pointer, slots, handbooks, ownership revisions, approval evidence, upgrade state, and generated-policy hash. A schema 8 sealed project must be imported with plugin 0.1.1 and reach ACTIVE before installing 0.3.0 and migrating it to schema 9; the newer plugin must not reinterpret or rewrite the old sealed manifest.
 
 This gives one writable device and a strict offline source-to-target move. Without a shared service, a stale pre-prepare copy cannot be remotely fenced and must never be used as another writer.
 
@@ -107,14 +107,14 @@ This gives one writable device and a strict offline source-to-target move. Witho
 
 Temporary subagents are accounting/delegation records behind one parent task gateway. A parent spawn must name exactly one canonical `task_id`; Hooks persist turn-scoped authorization, register the temporary employee when possible, and exclude the run from permanent compaction counting.
 
-Official subagent Hooks expose the parent's shared session/turn and no independently fenceable child CLI identity. Therefore a child must not call the workforce CLI. Subagent Hooks record/exclude the child, PreToolUse denies known child-turn CLI calls, and service fences temporary, unbound, or stale identities when distinguishable. These controls cannot provide cryptographic attribution for every child process sharing the parent environment. The parent alone persists task/message effects. This is an explicit v1 platform limit, not an independent-identity guarantee.
+Official subagent Hooks expose the parent's shared session/turn and no independently fenceable child CLI identity. Therefore a child must not call the workforce CLI. Subagent Hooks record/exclude the child, PreToolUse denies known child-turn CLI calls, and service fences temporary, unbound, or stale identities when distinguishable. These controls cannot provide cryptographic attribution for every child process sharing the parent environment. The parent alone persists task/message effects. This is an explicit current platform limit, not an independent-identity guarantee.
 
-## Trust, privacy, and v1 limits
+## Trust, privacy, and v0.3 limits
 
 Plugin Hooks use Codex's normal hash-based review. Installation or enablement does not trust them. Disabled, changed, or untrusted Hooks degrade automation without weakening database fencing or deleting state.
 
 Portable archives use a positive allowlist. They retain visible user/agent/plan messages, tool names and statuses, command/query/output hashes and sizes, safe file-change summaries, result references, and resource references. They exclude hidden reasoning, encrypted content, raw tool/MCP arguments, raw tool results, raw commands/output, working directories, and search queries. `history show` requires a reason and writes an audit event. Archives are local plaintext, and successors never load them.
 
-Version 0.2 supports local disk, one SQLite database per Monorepo, one writable device at a time, at most three mutually non-overlapping writing roles, and a fenced offline move. It does not provide concurrent multi-machine synchronization, enterprise SSO, an external approval system, a management UI, production connectors, strict exactly-once semantics for arbitrary external effects, automatic file edit conflict resolution, or operation while the machine/application is off. Rotation has no business generation cap but remains bounded by storage, platform permissions, uptime, and Codex concurrency.
+Version 0.3 supports local disk, one SQLite database per Monorepo, one writable device at a time, at most three mutually non-overlapping writing roles, and a fenced offline move. It does not provide concurrent multi-machine synchronization, enterprise SSO, an external approval system, a management UI, production connectors, strict exactly-once semantics for arbitrary external effects, automatic file edit conflict resolution, or operation while the machine/application is off. Rotation has no business generation cap but remains bounded by storage, platform permissions, uptime, and Codex concurrency.
 
 Root employee sessions also carry a random capability. The host task ID selects the session, the capability proves possession, and SQLite still validates active employee, role pointer, and routing epoch in the same mutation path. Tokens are never valid substitutes for a current epoch and are excluded from handoff/archive content.

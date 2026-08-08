@@ -9,8 +9,8 @@ import shlex
 import stat
 import subprocess
 import sys
-from pathlib import Path
-from typing import Any, Callable
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Callable, Literal
 
 from .service import Workforce, WorkforceError, new_id, utc_now
 
@@ -25,7 +25,26 @@ _JS_CMD_LITERAL = re.compile(
     r"(?:[\"']?cmd[\"']?)\s*:\s*(?P<quote>[\"'])(?P<body>(?:\\.|(?!\1).)*)\1",
     re.DOTALL,
 )
+_JS_COMMAND_LITERAL = re.compile(
+    r"(?:[\"']?(?:cmd|command)[\"']?)\s*:\s*"
+    r"(?P<raw>String\s*\.\s*raw\s*)?"
+    r"(?P<quote>[\"'`])(?P<body>(?:\\.|(?!\2).)*)\2",
+    re.DOTALL,
+)
+_JS_SHELL_CALL = re.compile(r"\btools\.(?:shell_command|exec_command)\s*\(")
+_JS_APPLY_PATCH_CALL = re.compile(r"\btools\.apply_patch\s*\(")
+_JS_STRING_LITERAL = re.compile(
+    r"(?P<raw>String\s*\.\s*raw\s*)?"
+    r"(?P<quote>[\"'`])(?P<body>(?:\\.|(?!\2).)*)\2",
+    re.DOTALL,
+)
+_JS_COMMAND_PROPERTY = re.compile(
+    r"(?:^|[,\{])\s*[\"']?(?:cmd|command)[\"']?\s*:", re.IGNORECASE
+)
 _BUNDLED_WORKFORCE_SCRIPT = Path(__file__).resolve().parents[1] / "workforce.py"
+_BUNDLED_GRAPHIFY_ADAPTER_SCRIPT = (
+    Path(__file__).resolve().parents[1] / "graphify_adapter.py"
+)
 _APPLY_PATCH_PATH = re.compile(
     r"^\*\*\* (?:Add|Update|Delete) File:\s*(?P<path>.+?)\s*$", re.MULTILINE
 )
@@ -53,6 +72,78 @@ _GIT_READ_ONLY_COMMANDS = {
     "version",
     "whatchanged",
 }
+_DEPENDENCY_MUTATION_PREFIXES = {
+    "npm": {
+        ("add",),
+        ("ci",),
+        ("i",),
+        ("install",),
+        ("remove",),
+        ("rm",),
+        ("uninstall",),
+        ("update",),
+    },
+    "pnpm": {
+        ("add",),
+        ("i",),
+        ("install",),
+        ("remove",),
+        ("rm",),
+        ("uninstall",),
+        ("update",),
+    },
+    "yarn": {
+        ("add",),
+        ("install",),
+        ("remove",),
+        ("up",),
+        ("upgrade",),
+    },
+    "bun": {
+        ("add",),
+        ("i",),
+        ("install",),
+        ("remove",),
+        ("rm",),
+        ("update",),
+    },
+    "poetry": {
+        ("add",),
+        ("install",),
+        ("remove",),
+        ("self", "add"),
+        ("update",),
+    },
+    "pipenv": {
+        ("install",),
+        ("uninstall",),
+        ("update",),
+    },
+    "conda": {
+        ("create",),
+        ("install",),
+        ("remove",),
+        ("update",),
+    },
+    "micromamba": {
+        ("create",),
+        ("install",),
+        ("remove",),
+        ("update",),
+    },
+    "winget": {("install",)},
+    "choco": {("install",)},
+    "scoop": {("install",)},
+    "dotnet": {
+        ("tool", "install"),
+        ("tool", "update"),
+        ("tool", "uninstall"),
+    },
+    "cargo": {("install",)},
+    "gem": {("install",)},
+    "composer": {("require",), ("remove",), ("update",)},
+}
+_LITERAL_COMMAND_RUNNERS = {"conda", "micromamba", "pipenv", "poetry", "uv"}
 _POWERSHELL_SINGLE_TARGET_COMMANDS = {
     "add-content": ("-literalpath", "-path"),
     "clear-content": ("-literalpath", "-path"),
@@ -549,6 +640,1046 @@ def _parse_workforce_shell_command(
     return bool(prefix), remaining, input_path
 
 
+def _parse_graphify_adapter_shell_command(
+    command: str,
+    *,
+    project_root: Path,
+) -> tuple[str, bool] | None:
+    """Recognize only the bundled, identity-fenced Graphify adapter."""
+
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return None
+    punctuation = {"|", "&", ";", "<", ">", "(", ")"}
+    if any(token != "|" and set(token) <= punctuation for token in tokens):
+        return None
+    if tokens.count("|") > 1:
+        return None
+    if "|" in tokens:
+        pipe_at = tokens.index("|")
+        prefix = tokens[:pipe_at]
+        raw_tail = tokens[pipe_at + 1 :]
+        if not _json_stdin_prefix(prefix):
+            return None
+        has_stdin = True
+    else:
+        raw_tail = tokens
+        has_stdin = False
+    tail = [_unquote_shell_token(token) for token in raw_tail]
+    if not tail:
+        return None
+    try:
+        executable = _input_path_token(raw_tail[0])
+        if executable is None or executable != tail[0]:
+            return None
+        executable_path = Path(executable)
+        if not executable_path.is_absolute():
+            return None
+        if executable_path.resolve(strict=False) != Path(sys.executable).resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    cursor = 1
+    if tail[cursor : cursor + 2] == ["-X", "utf8"]:
+        cursor += 2
+    if cursor >= len(tail):
+        return None
+    script = _input_path_token(raw_tail[cursor])
+    if script is None or script != tail[cursor]:
+        return None
+    try:
+        script_path = Path(script)
+        if not script_path.is_absolute():
+            return None
+        if script_path.resolve(strict=False) != _BUNDLED_GRAPHIFY_ADAPTER_SCRIPT.resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    cursor += 1
+    if tail[cursor : cursor + 1] != ["--project-root"] or cursor + 1 >= len(tail):
+        return None
+    supplied_root = _input_path_token(raw_tail[cursor + 1])
+    if supplied_root is None or supplied_root != tail[cursor + 1]:
+        return None
+    try:
+        root_path = Path(supplied_root)
+        if not root_path.is_absolute() or root_path.resolve() != project_root.resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    cursor += 2
+    if cursor >= len(tail):
+        return None
+    action = tail[cursor]
+    if action not in {
+        "status",
+        "build-code",
+        "refresh-code",
+        "query",
+        "path",
+        "affected",
+        "explain",
+    }:
+        return None
+    cursor += 1
+    input_path = False
+    if cursor < len(tail):
+        if cursor + 2 != len(tail) or tail[cursor] != "--input":
+            return None
+        if not _safe_project_input_path(raw_tail[cursor + 1], project_root=project_root):
+            return None
+        input_path = True
+    if has_stdin and input_path:
+        return None
+    return action, has_stdin or input_path
+
+
+def _shell_command_name(token: str) -> str:
+    name = Path(token).name.casefold().removeprefix("@")
+    for suffix in (".exe", ".cmd", ".bat"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _graphify_module(module: str) -> bool:
+    value = module.casefold()
+    return value == "graphify" or value.startswith("graphify.")
+
+
+def _literal_ast_strings(node: ast.AST) -> list[str] | None:
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return None
+    if not all(
+        isinstance(element, ast.Constant) and isinstance(element.value, str)
+        for element in node.elts
+    ):
+        return None
+    return [element.value for element in node.elts]
+
+
+def _resolved_python_module(
+    node: ast.AST,
+    *,
+    module_aliases: dict[str, str],
+    function_aliases: dict[str, tuple[str, str]],
+) -> str | None:
+    if isinstance(node, ast.Name):
+        return module_aliases.get(node.id)
+    if not isinstance(node, ast.Call) or not node.args:
+        return None
+    first = node.args[0]
+    if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+        return None
+    if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+        return first.value
+    resolved_loader: tuple[str, str] | None = None
+    if (
+        isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in module_aliases
+    ):
+        resolved_loader = (module_aliases[node.func.value.id], node.func.attr)
+    elif isinstance(node.func, ast.Name):
+        resolved_loader = function_aliases.get(node.func.id)
+    if resolved_loader == ("importlib", "import_module"):
+        return first.value
+    return None
+
+
+def _quoted_process_wrapper_body(arguments: list[str]) -> list[str]:
+    if len(arguments) < 3:
+        return arguments
+    executable = _shell_command_name(arguments[0].casefold())
+    values = [argument.casefold() for argument in arguments]
+    body_at: int | None = None
+    if executable in {"cmd", "cmd.exe"}:
+        for index, value in enumerate(values[1:], start=1):
+            if value in {"/c", "/k"} and index + 1 < len(arguments):
+                body_at = index + 1
+                break
+    elif executable in {"bash", "sh"}:
+        for index, value in enumerate(values[1:], start=1):
+            if value in {"-c", "-lc"} and index + 1 < len(arguments):
+                body_at = index + 1
+                break
+    elif executable in {"powershell", "pwsh"}:
+        for index, value in enumerate(values[1:], start=1):
+            if value in {"-c", "-command"} and index + 1 < len(arguments):
+                body_at = index + 1
+                break
+    if body_at is None or body_at + 1 != len(arguments):
+        return arguments
+    return [*arguments[:body_at], json.dumps(arguments[body_at])]
+
+
+def _python_source_capabilities(
+    source: str, *, depth: int = 0
+) -> tuple[bool, list[list[str]]]:
+    if depth >= 8:
+        return True, []
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False, []
+
+    module_aliases: dict[str, str] = {}
+    function_aliases: dict[str, tuple[str, str]] = {}
+    imports_graphify = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _graphify_module(alias.name):
+                    imports_graphify = True
+                if alias.name in {"asyncio", "importlib", "os", "runpy", "subprocess"}:
+                    module_aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            if _graphify_module(node.module):
+                imports_graphify = True
+            if node.module in {"asyncio", "importlib", "os", "runpy", "subprocess"}:
+                for alias in node.names:
+                    function_aliases[alias.asname or alias.name] = (
+                        node.module,
+                        alias.name,
+                    )
+
+    invocations: list[list[str]] = []
+    nested_sources: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}:
+            source_node = node.args[0] if node.args else None
+            if (
+                isinstance(source_node, ast.Call)
+                and isinstance(source_node.func, ast.Name)
+                and source_node.func.id == "compile"
+            ):
+                source_node = source_node.args[0] if source_node.args else None
+            if (
+                isinstance(source_node, ast.Constant)
+                and isinstance(source_node.value, str)
+            ):
+                nested_sources.append(source_node.value)
+            continue
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "__import__"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and _graphify_module(node.args[0].value)
+        ):
+            imports_graphify = True
+            continue
+
+        resolved: tuple[str, str] | None = None
+        if isinstance(node.func, ast.Attribute):
+            module = _resolved_python_module(
+                node.func.value,
+                module_aliases=module_aliases,
+                function_aliases=function_aliases,
+            )
+            if module is not None:
+                resolved = (module, node.func.attr)
+        elif isinstance(node.func, ast.Name):
+            resolved = function_aliases.get(node.func.id)
+        if resolved is None:
+            continue
+        module, function = resolved
+
+        if (
+            (module, function)
+            in {("importlib", "import_module"), ("runpy", "run_module")}
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and _graphify_module(node.args[0].value)
+        ):
+            imports_graphify = True
+            continue
+
+        if (
+            module == "os"
+            and function in {"popen", "system"}
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            tokens = _shell_tokens(node.args[0].value)
+            if tokens:
+                invocations.append(tokens)
+            continue
+
+        if module == "os" and function in {
+            "execl",
+            "execle",
+            "execlp",
+            "execlpe",
+        }:
+            arguments = node.args[:-1] if function.endswith("e") else node.args
+            if len(arguments) >= 2 and all(
+                isinstance(argument, ast.Constant)
+                and isinstance(argument.value, str)
+                for argument in arguments
+            ):
+                invocations.append(
+                    _quoted_process_wrapper_body(
+                        [arguments[0].value]
+                        + [argument.value for argument in arguments[2:]]
+                    )
+                )
+            continue
+
+        if module == "os" and function in {
+            "execv",
+            "execve",
+            "execvp",
+            "execvpe",
+        }:
+            if (
+                len(node.args) >= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                argument_vector = _literal_ast_strings(node.args[1])
+                if argument_vector:
+                    invocations.append(
+                        _quoted_process_wrapper_body(
+                            [node.args[0].value, *argument_vector[1:]]
+                        )
+                    )
+            continue
+
+        if module == "os" and function in {
+            "spawnl",
+            "spawnle",
+            "spawnlp",
+            "spawnlpe",
+        }:
+            arguments = node.args[1:-1] if function.endswith("e") else node.args[1:]
+            if len(arguments) >= 2 and all(
+                isinstance(argument, ast.Constant)
+                and isinstance(argument.value, str)
+                for argument in arguments
+            ):
+                invocations.append(
+                    _quoted_process_wrapper_body(
+                        [arguments[0].value]
+                        + [argument.value for argument in arguments[2:]]
+                    )
+                )
+            continue
+
+        if module == "os" and function in {
+            "spawnv",
+            "spawnve",
+            "spawnvp",
+            "spawnvpe",
+        }:
+            if (
+                len(node.args) >= 3
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                argument_vector = _literal_ast_strings(node.args[2])
+                if argument_vector:
+                    invocations.append(
+                        _quoted_process_wrapper_body(
+                            [node.args[1].value, *argument_vector[1:]]
+                        )
+                    )
+            continue
+
+        if module == "os" and function in {"posix_spawn", "posix_spawnp"}:
+            if (
+                len(node.args) >= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                argument_vector = _literal_ast_strings(node.args[1])
+                if argument_vector:
+                    invocations.append(
+                        _quoted_process_wrapper_body(
+                            [node.args[0].value, *argument_vector[1:]]
+                        )
+                    )
+            continue
+
+        if module == "asyncio" and function == "create_subprocess_shell":
+            if (
+                node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                tokens = _shell_tokens(node.args[0].value)
+                if tokens:
+                    invocations.append(tokens)
+            continue
+
+        if module == "asyncio" and function == "create_subprocess_exec":
+            if node.args and all(
+                isinstance(argument, ast.Constant)
+                and isinstance(argument.value, str)
+                for argument in node.args
+            ):
+                invocations.append(
+                    _quoted_process_wrapper_body(
+                        [argument.value for argument in node.args]
+                    )
+                )
+            continue
+
+        if module != "subprocess" or function not in {
+            "Popen",
+            "call",
+            "check_call",
+            "check_output",
+            "getoutput",
+            "getstatusoutput",
+            "run",
+        }:
+            continue
+        argument_node = node.args[0] if node.args else next(
+            (
+                keyword.value
+                for keyword in node.keywords
+                if keyword.arg == "args"
+            ),
+            None,
+        )
+        if argument_node is None:
+            continue
+        if (
+            isinstance(argument_node, ast.Constant)
+            and isinstance(argument_node.value, str)
+        ):
+            tokens = _shell_tokens(argument_node.value)
+            if tokens:
+                invocations.append(tokens)
+            continue
+        literal_arguments = _literal_ast_strings(argument_node)
+        if literal_arguments:
+            invocations.append(_quoted_process_wrapper_body(literal_arguments))
+            continue
+    for nested_source in nested_sources:
+        nested_imports, nested_invocations = _python_source_capabilities(
+            nested_source,
+            depth=depth + 1,
+        )
+        imports_graphify = imports_graphify or nested_imports
+        invocations.extend(nested_invocations)
+    return imports_graphify, invocations
+
+
+def _static_quoted_shell_body(token: str, *, shell: str) -> str | None:
+    if len(token) < 2 or token[0] != token[-1] or token[0] not in {"'", '"'}:
+        return None
+    body = token[1:-1]
+    if not body or any(marker in body for marker in ("\x00", "\r", "\n", "`", "$", "%")):
+        return None
+    if shell == "cmd" and any(marker in body for marker in ("!", "^")):
+        return None
+    if shell in {"bash", "sh"} and token[0] == '"' and "\\" in body:
+        return None
+    return body
+
+
+def _static_single_shell_body_tokens(token: str, *, shell: str) -> list[str] | None:
+    body = _static_quoted_shell_body(token, shell=shell)
+    if body is not None:
+        if shell == "powershell" and "@(" in body:
+            matches = list(re.finditer(r"@\((?P<arguments>[^()]*)\)", body))
+            if len(matches) != 1:
+                return None
+            match = matches[0]
+            if _powershell_literal_arguments([match.group("arguments")]) is None:
+                return None
+            body = (
+                body[: match.start()]
+                + match.group("arguments")
+                + body[match.end() :]
+            )
+        return _shell_tokens(body)
+    if token != _unquote_shell_token(token) or not re.fullmatch(
+        r"[a-zA-Z0-9_./:\\-]+", token
+    ):
+        return None
+    return [token]
+
+
+def _static_literal_tail(tokens: list[str]) -> list[str] | None:
+    if not tokens:
+        return None
+    joined = " ".join(_unquote_shell_token(token) for token in tokens)
+    if any(marker in joined for marker in ("`", "$", "%", "!", "^")):
+        return None
+    return tokens
+
+
+def _literal_runner_tail(
+    segment: list[str],
+    values: list[str],
+    *,
+    start: int,
+    options_with_values: set[str],
+) -> list[str] | None:
+    valued_options = {option.casefold() for option in options_with_values}
+    cursor = start
+    while cursor < len(segment):
+        option = values[cursor]
+        if option == "--":
+            cursor += 1
+            break
+        if not option.startswith("-"):
+            break
+        if "=" not in option and option in valued_options:
+            cursor += 2
+        else:
+            cursor += 1
+    if cursor >= len(segment):
+        return None
+    return _static_literal_tail(segment[cursor:])
+
+
+def _powershell_literal_arguments(tokens: list[str]) -> list[str] | None:
+    expression = "".join(tokens)
+    if not expression or any(marker in expression for marker in ("`", "$", "%")):
+        return None
+    arguments: list[str] = []
+    cursor = 0
+    while cursor < len(expression):
+        if expression[cursor] not in {"'", '"'}:
+            match = re.match(r"[a-zA-Z0-9_./:\\=@+\-]+", expression[cursor:])
+            if match is None:
+                return None
+            arguments.append(match.group(0))
+            cursor += len(match.group(0))
+        else:
+            quote = expression[cursor]
+            cursor += 1
+            body: list[str] = []
+            while cursor < len(expression):
+                character = expression[cursor]
+                if character == quote:
+                    if cursor + 1 < len(expression) and expression[cursor + 1] == quote:
+                        body.append(quote)
+                        cursor += 2
+                        continue
+                    cursor += 1
+                    break
+                body.append(character)
+                cursor += 1
+            else:
+                return None
+            arguments.append("".join(body))
+        if cursor == len(expression):
+            break
+        if expression[cursor] != ",":
+            return None
+        cursor += 1
+        if cursor == len(expression):
+            return None
+    return arguments or None
+
+
+def _literal_shell_wrapper_tokens(segment: list[str]) -> list[str] | None:
+    if not segment:
+        return None
+    values = [_unquote_shell_token(token).casefold() for token in segment]
+    executable = _shell_command_name(values[0])
+
+    if executable == "env":
+        command_at = 1
+        if command_at < len(segment) and values[command_at] == "--":
+            command_at += 1
+        while command_at < len(segment) and re.fullmatch(
+            r"[a-z_][a-z0-9_]*=[^`$%!^]*", values[command_at]
+        ):
+            command_at += 1
+        if command_at >= len(segment) or values[command_at].startswith("-"):
+            return None
+        return _static_literal_tail(segment[command_at:])
+
+    if executable == "corepack":
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values={"--install-directory"},
+        )
+
+    if executable == "wsl":
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values={
+                "-d",
+                "-u",
+                "--cd",
+                "--distribution",
+                "--shell-type",
+                "--user",
+            },
+        )
+
+    if executable == "busybox":
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values=set(),
+        )
+
+    if executable in {"call", "nohup"}:
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values=set(),
+        )
+
+    if executable == "command":
+        if any(option in {"-v", "-V"} for option in segment[1:]):
+            return None
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values=set(),
+        )
+
+    if executable == "sudo":
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values={
+                "-C",
+                "-D",
+                "-g",
+                "-h",
+                "-p",
+                "-R",
+                "-r",
+                "-T",
+                "-t",
+                "-u",
+                "--chdir",
+                "--chroot",
+                "--close-from",
+                "--group",
+                "--host",
+                "--other-user",
+                "--prompt",
+                "--role",
+                "--type",
+                "--user",
+            },
+        )
+
+    if executable in {"exec", "nice", "time", "watch", "setsid", "xargs"}:
+        options_with_values = {
+            "exec": {"-a"},
+            "nice": {"-n", "--adjustment"},
+            "time": {"-f", "-o", "--format", "--output"},
+            "watch": {"-n", "--interval"},
+            "setsid": set(),
+            "xargs": {
+                "-a",
+                "-d",
+                "-E",
+                "-I",
+                "-L",
+                "-n",
+                "-P",
+                "-s",
+                "--arg-file",
+                "--delimiter",
+                "--eof",
+                "--max-args",
+                "--max-chars",
+                "--max-lines",
+                "--max-procs",
+                "--replace",
+            },
+        }
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values=options_with_values[executable],
+        )
+
+    if executable == "timeout":
+        tail = _literal_runner_tail(
+            segment,
+            values,
+            start=1,
+            options_with_values={"-k", "-s", "--kill-after", "--signal"},
+        )
+        if tail is None or len(tail) < 2:
+            return None
+        return _static_literal_tail(tail[1:])
+
+    if executable == "start-process":
+        options_with_values = {
+            "-argumentlist",
+            "-credential",
+            "-environment",
+            "-redirectstandarderror",
+            "-redirectstandardinput",
+            "-redirectstandardoutput",
+            "-verb",
+            "-windowstyle",
+            "-workingdirectory",
+        }
+        target: str | None = None
+        filepath_at = next(
+            (
+                index
+                for index, option in enumerate(values[1:], 1)
+                if option == "-filepath"
+            ),
+            None,
+        )
+        if filepath_at is not None:
+            if filepath_at + 1 >= len(segment):
+                return None
+            target = segment[filepath_at + 1]
+
+        cursor = 1
+        argument_at = next(
+            (
+                index + 1
+                for index, option in enumerate(values[1:], 1)
+                if option == "-argumentlist"
+            ),
+            None,
+        )
+        while cursor < len(segment):
+            option = values[cursor]
+            if cursor == argument_at or option == "-argumentlist":
+                break
+            if option == "-filepath":
+                cursor += 2
+                continue
+            if option in options_with_values:
+                cursor += 2
+                continue
+            if option.startswith("-"):
+                cursor += 1
+                continue
+            if target is None:
+                target = segment[cursor]
+            cursor += 1
+        if target is None:
+            return None
+        command = [target]
+        if argument_at is not None:
+            argument_end = next(
+                (
+                    index
+                    for index in range(argument_at, len(segment))
+                    if not (
+                        len(segment[index]) >= 2
+                        and segment[index][0] == segment[index][-1]
+                        and segment[index][0] in {"'", '"'}
+                    )
+                    and values[index].startswith("-")
+                ),
+                len(segment),
+            )
+            arguments = _powershell_literal_arguments(
+                segment[argument_at:argument_end]
+            )
+            if arguments is None:
+                return None
+            flattened_arguments = _shell_tokens(" ".join(arguments))
+            if not flattened_arguments:
+                return None
+            command.extend(flattened_arguments)
+        return _static_literal_tail(command)
+
+    if executable in {"iex", "invoke-expression"}:
+        if len(segment) != 2:
+            return None
+        return _static_single_shell_body_tokens(segment[1], shell="powershell")
+
+    if executable == "start":
+        cursor = 1
+        title_skipped = False
+        while cursor < len(segment):
+            if (
+                not title_skipped
+                and len(segment[cursor]) >= 2
+                and segment[cursor][0] == segment[cursor][-1]
+                and segment[cursor][0] in {"'", '"'}
+            ):
+                title_skipped = True
+                cursor += 1
+                continue
+            if values[cursor].startswith("/"):
+                option = values[cursor]
+                cursor += 2 if option == "/d" else 1
+                continue
+            break
+        if cursor >= len(segment):
+            return None
+        return _static_literal_tail(segment[cursor:])
+
+    if executable in _LITERAL_COMMAND_RUNNERS and values[1:2] == ["run"]:
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=2,
+            options_with_values={
+                "-n",
+                "--name",
+                "-p",
+                "--prefix",
+                "--cwd",
+                "--directory",
+                "--python",
+                "--project",
+            },
+        )
+
+    package_runner_commands = {
+        "npm": {"exec", "x"},
+        "pnpm": {"dlx", "exec"},
+        "yarn": {"dlx", "exec"},
+        "bun": {"run", "x"},
+    }
+    if values[1:2] and values[1] in package_runner_commands.get(executable, set()):
+        return _literal_runner_tail(
+            segment,
+            values,
+            start=2,
+            options_with_values={"-c", "--call", "-p", "--package"},
+        )
+
+    if executable == "cmd":
+        command_at = next(
+            (
+                index
+                for index, token in enumerate(values[1:], 1)
+                if token in {"/c", "/k"}
+            ),
+            None,
+        )
+        if command_at is None or command_at + 1 >= len(segment):
+            return None
+        tail = segment[command_at + 1 :]
+        if len(tail) > 1:
+            return _static_literal_tail(tail)
+        return _static_single_shell_body_tokens(tail[0], shell=executable)
+
+    flags = {
+        "powershell": {"-command", "-c"},
+        "pwsh": {"-command", "-c"},
+        "bash": {"-c", "-lc"},
+        "sh": {"-c", "-lc"},
+    }
+    accepted_flags = flags.get(executable)
+    if accepted_flags is None:
+        return None
+    command_at = next(
+        (
+            index
+            for index, token in enumerate(values[1:], 1)
+            if token in accepted_flags
+        ),
+        None,
+    )
+    if command_at is None or command_at + 2 != len(segment):
+        return None
+    return _static_single_shell_body_tokens(
+        segment[command_at + 1], shell=executable
+    )
+
+
+_MAX_STATIC_COMMAND_DEPTH = 8
+
+
+def _literal_command_segments(tokens: list[str]) -> list[list[str]]:
+    separators = {"|", "&", ";", "&&", "||", "<", ">", ">>", "(", ")"}
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token in separators:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _matches_command_prefix(
+    arguments: list[str], prefixes: set[tuple[str, ...]]
+) -> bool:
+    return any(arguments[: len(prefix)] == list(prefix) for prefix in prefixes)
+
+
+def _forbidden_capability_command(
+    command: str, *, orchestrator: bool
+) -> str | None:
+    """Return a reason for raw Graphify or orchestrator-side install bypasses."""
+
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return None
+    return _forbidden_capability_tokens(tokens, orchestrator=orchestrator, depth=0)
+
+
+def _forbidden_capability_tokens(
+    tokens: list[str], *, orchestrator: bool, depth: int
+) -> str | None:
+    for raw_segment in _literal_command_segments(tokens):
+        nested = _literal_shell_wrapper_tokens(raw_segment)
+        if nested is not None:
+            if depth >= _MAX_STATIC_COMMAND_DEPTH:
+                return "statically nested capability command exceeds the safe analysis depth"
+            nested_reason = _forbidden_capability_tokens(
+                nested,
+                orchestrator=orchestrator,
+                depth=depth + 1,
+            )
+            if nested_reason is not None:
+                return nested_reason
+
+        raw_values = [_unquote_shell_token(token) for token in raw_segment]
+        values = [value.casefold() for value in raw_values]
+        executable = _shell_command_name(values[0])
+        arguments = values[1:]
+        raw_arguments = raw_values[1:]
+        python_launcher = executable == "py" or bool(
+            re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable)
+        )
+        if executable == "graphify":
+            return "raw Graphify commands must go through the bundled hardened adapter"
+        if python_launcher:
+            for index, argument in enumerate(arguments[:-1]):
+                if argument == "-m" and _graphify_module(arguments[index + 1]):
+                    return "raw Graphify commands must go through the bundled hardened adapter"
+                if argument != "-c":
+                    continue
+                imports_graphify, invocations = _python_source_capabilities(
+                    raw_arguments[index + 1]
+                )
+                if imports_graphify:
+                    return "raw Graphify commands must go through the bundled hardened adapter"
+                for invocation in invocations:
+                    if depth >= _MAX_STATIC_COMMAND_DEPTH:
+                        return (
+                            "statically nested capability command exceeds the safe analysis depth"
+                        )
+                    nested_reason = _forbidden_capability_tokens(
+                        invocation,
+                        orchestrator=orchestrator,
+                        depth=depth + 1,
+                    )
+                    if nested_reason is not None:
+                        return nested_reason
+        worker_invocation = executable == "graphify_worker.py" or (
+            python_launcher
+            and any(
+                Path(argument).name.casefold() == "graphify_worker.py"
+                for argument in raw_arguments
+            )
+        )
+        worker_write = any(
+            arguments[index : index + 2]
+            in (["--action", "build-code"], ["--action", "refresh-code"])
+            for index in range(len(arguments) - 1)
+        ) or any(
+            argument in {"--action=build-code", "--action=refresh-code"}
+            for argument in arguments
+        )
+        if worker_invocation and worker_write:
+            return "Graphify map writes must go through the bundled hardened adapter"
+
+        if not orchestrator:
+            continue
+        if executable == "npx" and "skills" in arguments:
+            return "the engineering-orchestrator may not run the third-party Skills CLI"
+        if (
+            executable == "npm"
+            and arguments[:1] in (["exec"], ["x"])
+            and "skills" in arguments[1:]
+        ):
+            return "the engineering-orchestrator may not run the third-party Skills CLI"
+        if (
+            executable == "pnpm"
+            and arguments[:1] == ["dlx"]
+            and "skills" in arguments[1:]
+        ):
+            return "the engineering-orchestrator may not run the third-party Skills CLI"
+        if executable == "pnpm" and "dlx" in arguments and any(
+            arguments[index] == "--package"
+            and index + 1 < len(arguments)
+            and arguments[index + 1] == "skills"
+            or arguments[index] == "--package=skills"
+            for index in range(len(arguments))
+        ):
+            return "the engineering-orchestrator may not run the third-party Skills CLI"
+        if (
+            executable in {"yarn", "bun"}
+            and arguments[:1] in (["dlx"], ["x"])
+            and "skills" in arguments[1:]
+        ):
+            return "the engineering-orchestrator may not run the third-party Skills CLI"
+        if executable == "uv" and any(
+            token in arguments for token in ("install", "uninstall", "upgrade")
+        ):
+            return "the engineering-orchestrator may not install or update dependencies"
+        if python_launcher and any(
+            arguments[index : index + 2] == ["-m", "uv"]
+            for index in range(len(arguments) - 1)
+        ) and any(
+            token in arguments for token in ("install", "uninstall", "upgrade")
+        ):
+            return "the engineering-orchestrator may not install or update dependencies"
+        pip_invocation = executable == "pipx" or bool(
+            re.fullmatch(r"pip(?:\d+(?:\.\d+)*)?", executable)
+        )
+        if python_launcher:
+            pip_invocation = pip_invocation or any(
+                arguments[index : index + 2] == ["-m", module]
+                for module in ("pip", "pipx")
+                for index in range(len(arguments) - 1)
+            )
+        if pip_invocation and any(
+            token in arguments for token in ("install", "uninstall", "upgrade")
+        ):
+            return "the engineering-orchestrator may not install or update dependencies"
+        if executable == "install-module" or (
+            executable == "go"
+            and arguments[:1] == ["install"]
+            and any("@" in argument for argument in arguments[1:])
+        ):
+            return "the engineering-orchestrator may not install or update dependencies"
+        mutation_prefixes = _DEPENDENCY_MUTATION_PREFIXES.get(executable)
+        if mutation_prefixes is not None and _matches_command_prefix(
+            arguments, mutation_prefixes
+        ):
+            return "the engineering-orchestrator may not install or update dependencies"
+        if executable == "uvx" and any(
+            not token.startswith("-") for token in arguments
+        ):
+            return "the engineering-orchestrator may not install or execute ephemeral dependencies"
+        if executable == "codex" and any(
+            token in arguments for token in ("plugin", "plugins", "skill", "skills", "mcp")
+        ):
+            return "the engineering-orchestrator may not mutate Codex capabilities"
+    return None
+
+
 def _safe_draining_shell_command(
     command: str, *, role_id: str, project_root: Path
 ) -> bool:
@@ -662,6 +1793,111 @@ def _single_exec_argument(source: str) -> tuple[str, int, int] | None:
             if depth == 0:
                 return source[start:index], match.start(), index + 1
     return None
+
+
+def _js_call_argument(source: str, start: int) -> tuple[str, int] | None:
+    depth = 1
+    quote: str | None = None
+    escaped = False
+    for index in range(start, len(source)):
+        character = source[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif (
+                quote == "`"
+                and character == "$"
+                and index + 1 < len(source)
+                and source[index + 1] == "{"
+            ):
+                return None
+            elif character == quote:
+                quote = None
+            continue
+        if character in {"'", '"', "`"}:
+            quote = character
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return source[start:index], index + 1
+    return None
+
+
+def _static_js_literal_value(
+    literal_match: re.Match[str], *, allow_template_newlines: bool = False
+) -> str | None:
+    quote = literal_match.group("quote")
+    body = literal_match.group("body")
+    if quote == "`":
+        if "${" in body or "\x00" in body or (
+            not allow_template_newlines
+            and any(character in body for character in ("\r", "\n"))
+        ):
+            return None
+        if literal_match.group("raw") is not None:
+            return body
+        if "\\" in body:
+            return None
+        return body
+    literal = quote + body + quote
+    try:
+        value = ast.literal_eval(literal)
+    except (SyntaxError, ValueError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _static_orchestrated_shell_commands(source: str) -> list[str]:
+    commands: list[str] = []
+    cursor = 0
+    while match := _JS_SHELL_CALL.search(source, cursor):
+        extracted = _js_call_argument(source, match.end())
+        if extracted is None:
+            cursor = match.end()
+            continue
+        argument, cursor = extracted
+        matches = list(_JS_COMMAND_LITERAL.finditer(argument))
+        if len(matches) != 1:
+            continue
+        literal_match = matches[0]
+        stripped_argument = argument.strip()
+        if not stripped_argument.startswith("{") or not stripped_argument.endswith("}"):
+            continue
+        literal_tail = argument[literal_match.end() :].lstrip()
+        if (
+            "..." in argument
+            or len(_JS_COMMAND_PROPERTY.findall(argument)) != 1
+            or not literal_tail.startswith((",", "}"))
+        ):
+            continue
+        command = _static_js_literal_value(literal_match)
+        if command is not None:
+            commands.append(command)
+    return commands
+
+
+def _static_orchestrated_apply_patch_bodies(source: str) -> list[str]:
+    patches: list[str] = []
+    cursor = 0
+    while match := _JS_APPLY_PATCH_CALL.search(source, cursor):
+        extracted = _js_call_argument(source, match.end())
+        if extracted is None:
+            cursor = match.end()
+            continue
+        argument, cursor = extracted
+        literal_match = _JS_STRING_LITERAL.fullmatch(argument.strip())
+        if literal_match is None:
+            continue
+        body = _static_js_literal_value(
+            literal_match, allow_template_newlines=True
+        )
+        if body is not None:
+            patches.append(body)
+    return patches
 
 
 def _fenced_workforce_action_allowed(
@@ -873,26 +2109,36 @@ def _organization_write_policy(workforce: Workforce) -> dict[str, Any] | None:
     return result
 
 
-def _literal_project_relative_path(raw_path: str, *, project_root: Path) -> str | None:
-    """Resolve one literal path and return its canonical project-relative POSIX form."""
+def _project_relative_path_state(
+    raw_path: str, *, project_root: Path
+) -> tuple[Literal["inside", "outside", "dynamic"], str | None]:
+    """Classify a path as project-local, definitely unsafe, or dynamic."""
 
     value = _unquote_shell_token(raw_path.strip())
-    if (
-        not value
-        or any(ord(character) < 32 for character in value)
-        or any(marker in value for marker in ("$", "%", "`", "*", "?", "[", "]", "{", "}"))
-    ):
-        return None
+    if any(marker in value for marker in ("$", "%", "`", "*", "?", "[", "]", "{", "}")):
+        return "dynamic", None
+    if not value or any(ord(character) < 32 for character in value):
+        return "outside", None
     try:
         canonical_root = project_root.resolve(strict=True)
+        if os.name == "nt":
+            if (
+                PurePosixPath(value).is_absolute()
+                and not PureWindowsPath(value).is_absolute()
+            ):
+                return "outside", None
+        elif PureWindowsPath(value).is_absolute():
+            return "outside", None
         supplied = Path(value.replace("\\", os.sep))
         candidate = supplied if supplied.is_absolute() else canonical_root / supplied
         canonical = candidate.resolve(strict=False)
         relative = canonical.relative_to(canonical_root)
     except (OSError, RuntimeError, TypeError, ValueError):
-        return None
+        return "outside", None
     rendered = relative.as_posix()
-    return rendered if rendered and rendered != "." else None
+    if not rendered or rendered == ".":
+        return "outside", None
+    return "inside", rendered
 
 
 def _ownership_owner(entries: list[dict[str, Any]], relative_path: str) -> str | None:
@@ -1222,6 +2468,8 @@ def _direct_shell_write_paths(tokens: list[str]) -> list[str] | None:
 def _shell_analysis(command: str, *, project_root: Path) -> tuple[str, list[str] | None, str]:
     if _parse_workforce_shell_command(command, project_root=project_root) is not None:
         return "workforce", [], "managed workforce command"
+    if _parse_graphify_adapter_shell_command(command, project_root=project_root) is not None:
+        return "graphify-adapter", [], "managed Graphify adapter command"
     tokens = _shell_tokens(command)
     if not tokens:
         return "ambiguous", None, "shell syntax or expansion cannot be resolved reliably"
@@ -1266,6 +2514,8 @@ def _organization_pretool_guard(
     tool_name = tool_name_value if isinstance(tool_name_value, str) else ""
     normalized_tool = tool_name.casefold().rsplit(".", 1)[-1]
     command: str | None = None
+    orchestrated_commands: list[str] = []
+    orchestrated_patches: list[str] = []
     raw_paths: list[str] | None = None
     classification = "irrelevant"
     reason = ""
@@ -1290,14 +2540,86 @@ def _organization_pretool_guard(
             marker in source for marker in ("shell_command", "exec_command", "apply_patch")
         ):
             command = source
+            orchestrated_commands = _static_orchestrated_shell_commands(source)
+            orchestrated_patches = _static_orchestrated_apply_patch_bodies(source)
             classification = "ambiguous"
             reason = "orchestrated script side effects cannot be resolved reliably"
 
-    if classification in {"irrelevant", "read", "workforce"}:
+    if normalized_tool == "exec":
+        nested_calls = [
+            ("shell_command", {"command": nested_command})
+            for nested_command in orchestrated_commands
+        ] + [
+            ("apply_patch", {"patch": patch_body})
+            for patch_body in orchestrated_patches
+        ]
+        for nested_tool, nested_input in nested_calls:
+            nested_result = _organization_pretool_guard(
+                workforce,
+                {
+                    **payload,
+                    "tool_name": nested_tool,
+                    "tool_input": nested_input,
+                },
+                binding,
+            )
+            if nested_result:
+                return nested_result
+
+    forbidden_reason: str | None = None
+    if (
+        normalized_tool != "exec"
+        and command is not None
+        and classification != "graphify-adapter"
+    ):
+        forbidden_reason = _forbidden_capability_command(
+            command,
+            orchestrator=binding["alias"] == "engineering-orchestrator",
+        )
+    if forbidden_reason is not None:
+        policy_for_audit = policy if policy["valid"] else {
+            **policy,
+            "organization_id": policy.get("organization_id"),
+        }
+        _organization_guard_audit(
+            workforce,
+            binding,
+            policy_for_audit,
+            event_type="ORGANIZATION_WRITE_DENIED",
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision="DENY",
+            reason=forbidden_reason,
+            command=command,
+        )
+        return _deny_organization_write(
+            "ORCHESTRATOR_CAPABILITY_COMMAND_FORBIDDEN: " + forbidden_reason + "."
+        )
+
+    if classification in {"irrelevant", "read", "workforce", "graphify-adapter"}:
         return {}
     if not policy["valid"]:
         return _deny_organization_write(
             "ORGANIZATION_OWNERSHIP_INVALID: the current ownership policy is missing, corrupt, or inconsistent."
+        )
+    if (
+        binding["alias"] == "engineering-orchestrator"
+        and policy["ownership_status"] != "FINAL"
+    ):
+        _organization_guard_audit(
+            workforce,
+            binding,
+            policy,
+            event_type="ORGANIZATION_WRITE_DENIED",
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision="DENY",
+            reason="engineering-orchestrator writes require FINAL ownership",
+            command=command,
+            paths=raw_paths,
+        )
+        return _deny_organization_write(
+            "ORGANIZATION_OWNERSHIP_NOT_FINAL: the engineering-orchestrator may only communicate and use read-only adapters until ownership is FINAL."
         )
     git_output_paths = classification == "git-output-paths"
     if classification in {"git-write", "git-output-paths"}:
@@ -1354,11 +2676,28 @@ def _organization_pretool_guard(
         )
 
     normalized_paths: list[str] = []
+    dynamic_write_path = False
     for raw_path in raw_paths or []:
-        normalized = _literal_project_relative_path(
+        path_state, normalized = _project_relative_path_state(
             raw_path, project_root=workforce.project_root
         )
-        if normalized is None:
+        if path_state == "outside" and not git_output_paths:
+            reason = "literal write target escapes the project root"
+            _organization_guard_audit(
+                workforce,
+                binding,
+                policy,
+                event_type="ORGANIZATION_WRITE_DENIED",
+                tool_name=tool_name,
+                tool_use_id=payload.get("tool_use_id"),
+                decision="DENY",
+                reason=reason,
+                command=command,
+            )
+            return _deny_organization_write(
+                "PROJECT_PATH_ESCAPE: write targets must stay within the project root."
+            )
+        if path_state != "inside":
             if git_output_paths:
                 _organization_guard_audit(
                     workforce,
@@ -1374,20 +2713,9 @@ def _organization_pretool_guard(
                 return _deny_organization_write(
                     "UNRESOLVED_GIT_OUTPUT_PATH: Git output must target a literal owned project path."
                 )
-            recorded = _organization_guard_audit(
-                workforce,
-                binding,
-                policy,
-                event_type="ORGANIZATION_AMBIGUOUS_WRITE_AUDITED",
-                tool_name=tool_name,
-                tool_use_id=payload.get("tool_use_id"),
-                decision="AUDIT_ALLOW",
-                reason="a target path contains expansion syntax or cannot be resolved reliably",
-                command=command,
-            )
-            return {} if recorded else _deny_organization_write(
-                "ORGANIZATION_AUDIT_UNAVAILABLE: unresolved target paths cannot proceed without a durable audit record."
-            )
+            dynamic_write_path = True
+            continue
+        assert normalized is not None
         normalized_paths.append(normalized)
 
     denied_reason: str | None = None
@@ -1395,6 +2723,15 @@ def _organization_pretool_guard(
         path_key = path.casefold() if os.name == "nt" else path
         if path_key == ".agent-workforce" or path_key.startswith(".agent-workforce/"):
             denied_reason = f"SYSTEM_MANAGED_PATH: {path} cannot be edited directly."
+            break
+        if (
+            binding["alias"] == "engineering-orchestrator"
+            and (path_key == "graphify-out" or path_key.startswith("graphify-out/"))
+        ):
+            denied_reason = (
+                f"GRAPHIFY_ADAPTER_REQUIRED: {path} may only be written by the "
+                "bundled hardened Graphify adapter."
+            )
             break
         owner = _ownership_owner(policy["entries"], path)
         if owner is None:
@@ -1404,9 +2741,14 @@ def _organization_pretool_guard(
             denied_reason = f"OWNERSHIP_VIOLATION: {path} belongs to {owner}, not {binding['alias']}."
             break
 
-    decision = "DENY" if denied_reason else "ALLOW"
+    decision = (
+        "DENY"
+        if denied_reason
+        else "AUDIT_ALLOW" if dynamic_write_path else "ALLOW"
+    )
     must_audit = (
         denied_reason is not None
+        or dynamic_write_path
         or policy["ownership_status"] == "DRAFT"
         or git_output_paths
     )
@@ -1414,6 +2756,8 @@ def _organization_pretool_guard(
     if must_audit:
         if denied_reason:
             event_type = "ORGANIZATION_WRITE_DENIED"
+        elif dynamic_write_path:
+            event_type = "ORGANIZATION_AMBIGUOUS_WRITE_AUDITED"
         elif git_output_paths:
             event_type = "ORGANIZATION_GIT_WRITE_ALLOWED"
         else:
@@ -1429,9 +2773,13 @@ def _organization_pretool_guard(
             reason=(
                 denied_reason
                 or (
-                    "release-manager Git output path passed ownership boundaries"
-                    if git_output_paths
-                    else "DRAFT ownership policy applied to an owned literal path"
+                    "a write target contains expansion syntax and cannot be resolved reliably"
+                    if dynamic_write_path
+                    else (
+                        "release-manager Git output path passed ownership boundaries"
+                        if git_output_paths
+                        else "DRAFT ownership policy applied to an owned literal path"
+                    )
                 )
             ),
             command=command,
@@ -1442,6 +2790,10 @@ def _organization_pretool_guard(
             f"{denied_reason} Ownership status is {policy['ownership_status']}."
         )
     if not recorded:
+        if dynamic_write_path:
+            return _deny_organization_write(
+                "ORGANIZATION_AUDIT_UNAVAILABLE: unresolved target paths cannot proceed without a durable audit record."
+            )
         return _deny_organization_write(
             "ORGANIZATION_AUDIT_UNAVAILABLE: DRAFT ownership writes require a durable audit record."
         )
@@ -1472,7 +2824,7 @@ def _organization_unbound_pretool_guard(
                 "ORGANIZATION_ROLE_REQUIRED: unresolved shell use requires a current ACTIVE permanent role identity."
             )
         classification, _, _ = _shell_analysis(command, project_root=workforce.project_root)
-        if classification in {"read", "workforce"}:
+        if classification in {"read", "workforce", "graphify-adapter"}:
             return {}
         return _deny_organization_write(
             "ORGANIZATION_ROLE_REQUIRED: shell writes and unresolved scripts require a current ACTIVE permanent role identity."

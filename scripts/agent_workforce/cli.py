@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, TextIO
 
 from .appserver import CodexAppServerPlatform
+from .graphify_adapter import (
+    inspect_graphify_runtime,
+    public_graphify_runtime_status,
+)
 from .platform_doctor import run_platform_doctor
 from .service import Workforce, WorkforceError
 
@@ -782,6 +786,14 @@ def _dispatch(
 
     if args.command == "doctor":
         report = workforce.doctor()
+        try:
+            graphify = public_graphify_runtime_status(inspect_graphify_runtime())
+        except Exception as exc:
+            graphify = {
+                "state": "INTEGRITY_UNVERIFIED",
+                "cause": type(exc).__name__,
+            }
+        report["optional_capabilities"] = {"graphify": graphify}
         ownership = report["ownership"]
         if ownership["state"] != "ACTIVE" or not ownership["device_matches"]:
             report["platform"] = {

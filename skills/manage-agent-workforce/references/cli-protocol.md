@@ -46,15 +46,15 @@ Read [organization protocol](organization-protocol.md) before using these comman
 
 `organization template list` has no body.
 
-`organization template show enterprise-web-saas-14 --version 1` has no body and returns the validated canonical snapshot/hash.
+`organization template show enterprise-web-saas-14 --version 2` has no body and returns the validated canonical snapshot/hash. Version 1 remains available only when explicitly requested.
 
-`organization bootstrap enterprise-web-saas-14 --version 1`
+`organization bootstrap enterprise-web-saas-14 --version 2`
 
 ```json
-{"command_id":"org-bootstrap-enterprise-v1"}
+{"command_id":"org-bootstrap-enterprise-v2"}
 ```
 
-Run bootstrap once from a fresh unbound organization-controller root after `init` and `doctor`. It creates 14 PAUSED roles, 14 MISSING slots, and no employees. The controller remains unbound and receives a controller `session_capability`; keep it only in that root and use it through `AGENT_WORKFORCE_SESSION_CAPABILITY`. For first-response-loss recovery, a fresh `session_` UUID4 capability may be pre-seeded in that ephemeral environment before the first call. Only its hash is stored. An unauthenticated exact replay never returns or rotates the secret; an authenticated exact replay rotates it and fences the old value. Automatic mode onboards the saved slots in governance 6, development 4, then operations 4.
+Run bootstrap once from a fresh unbound organization-controller root after `init` and `doctor`. Version 2 creates 15 PAUSED roles, 15 MISSING slots, and no employees. The controller remains unbound and receives a controller `session_capability`; keep it only in that root and use it through `AGENT_WORKFORCE_SESSION_CAPABILITY`. For first-response-loss recovery, a fresh `session_` UUID4 capability may be pre-seeded in that ephemeral environment before the first call. Only its hash is stored. An unauthenticated exact replay never returns or rotates the secret; an authenticated exact replay rotates it and fences the old value. Automatic mode onboards the saved slots in governance 7, development 4, then operations 4. Explicit version 1 retains its historical 14-slot 6 + 4 + 4 behavior.
 
 `organization status` has no body. It returns the organization/template ID, version/hash, state, ownership state/revision, slot/employee status, missing-role count, and pending-upgrade state.
 
@@ -76,7 +76,7 @@ The response contains one-time claim credentials and the exact nine-field organi
   "acceptance":{
     "organization_id":"org_...",
     "template_id":"enterprise-web-saas-14",
-    "template_version":1,
+    "template_version":2,
     "template_hash":"<sha256>",
     "slot_id":"slot_...",
     "role_id":"role_...",
@@ -233,7 +233,7 @@ An interrupted source preparation is resumed by the same exact command from any 
 }
 ```
 
-Run one claim from each fresh unbound target root task using the exact plugin/schema version that produced the export. The first valid target atomically changes device ownership and increments `ownership_epoch`; each role claim creates a new `employee_id`, preserves `role_id`, increments the role routing epoch once, consumes the sealed handoff, and reassigns unfinished tasks. The result includes `session_capability` plus a verified `onboarding` object containing handbook/handoff paths, hashes, and acceptance. Preserve these in that task; after the project becomes ACTIVE, read the two files before doing role work. The project remains `IMPORTING` until all transfer rotations are `ARCHIVED`, then becomes `ACTIVE`. The same claimant task may replay its exact claim after an ACK/commit/finalization crash; another task or role is fenced. Upgrade the plugin only after import is ACTIVE. A schema 8 sealed export must be imported with Agent Workforce 0.1.1 first; install 0.2.0 and migrate to schema 9 only after all target claims have made the project ACTIVE.
+Run one claim from each fresh unbound target root task using the exact plugin/schema version that produced the export. The first valid target atomically changes device ownership and increments `ownership_epoch`; each role claim creates a new `employee_id`, preserves `role_id`, increments the role routing epoch once, consumes the sealed handoff, and reassigns unfinished tasks. The result includes `session_capability` plus a verified `onboarding` object containing handbook/handoff paths, hashes, and acceptance. Preserve these in that task; after the project becomes ACTIVE, read the two files before doing role work. The project remains `IMPORTING` until all transfer rotations are `ARCHIVED`, then becomes `ACTIVE`. The same claimant task may replay its exact claim after an ACK/commit/finalization crash; another task or role is fenced. Upgrade the plugin only after import is ACTIVE. A schema 8 sealed export must be imported with Agent Workforce 0.1.1 first; install 0.3.0 and migrate to schema 9 only after all target claims have made the project ACTIVE.
 
 ## History and recovery
 
