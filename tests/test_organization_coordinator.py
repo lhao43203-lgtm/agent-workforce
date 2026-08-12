@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ class ClaimingOrganizationPlatform:
         self.created: list[tuple[str, str, str]] = []
         self.turns: list[tuple[str, dict]] = []
         self.wakes: list[tuple[str, dict]] = []
+        self.prompts: list[str] = []
         self.archived: list[str] = []
         self._counter = 0
 
@@ -46,12 +48,14 @@ class ClaimingOrganizationPlatform:
             workforce.close()
 
     def start_turn(self, *, thread_id, prompt, skill_path):
+        self.prompts.append(prompt)
         payload = self._payload(prompt)
         self.turns.append((thread_id, payload))
         self._claim(thread_id, payload)
         return {"status": "completed"}
 
     def wake_thread(self, *, thread_id, prompt, skill_path):
+        self.prompts.append(prompt)
         payload = self._payload(prompt)
         self.wakes.append((thread_id, payload))
         self._claim(thread_id, payload)
@@ -127,6 +131,55 @@ class OrganizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(connection.execute(
             "SELECT COUNT(*) FROM outbox_actions WHERE action_type = 'ARCHIVE_CANDIDATE' AND status = 'PENDING'"
         ).fetchone()[0], 1)
+
+    def test_onboarding_prompt_uses_authoritative_acceptance_and_requires_claim_only(
+        self,
+    ):
+        platform = ClaimingOrganizationPlatform(self.project)
+
+        result = Coordinator(
+            self.project, platform=platform, worker_id="organization-prompt-onboarder"
+        ).run_until_idle(max_actions=1)
+
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(len(platform.prompts), 1)
+        prompt = platform.prompts[0]
+        self.assertIn(
+            "The host already supplied the manage-agent-workforce Skill",
+            prompt,
+        )
+        self.assertIn(
+            "The Workforce CLI/database are authoritative for the supplied acceptance "
+            "hashes, which bind the immutable template snapshot, AGENTS.md managed section, "
+            "and named role handbook",
+            prompt,
+        )
+        self.assertIn("Do not call any read or discovery tool before claiming", prompt)
+        self.assertNotIn("Read the Skill", prompt)
+        payload = json.loads(prompt.rsplit("\n", 1)[-1])
+        expected_interpreter = Path(sys.executable).resolve().as_posix()
+        expected_script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).resolve().as_posix()
+        expected_root = self.project.resolve().as_posix()
+        runtime = payload["claim_runtime"]
+        self.assertEqual(runtime["python_executable"], expected_interpreter)
+        self.assertEqual(runtime["workforce_script"], expected_script)
+        self.assertEqual(runtime["project_root"], expected_root)
+        self.assertEqual(
+            runtime["powershell_tail"],
+            f'& "{expected_interpreter}" "{expected_script}" --project-root '
+            f'"{expected_root}" role claim-template "{payload["slot_id"]}"',
+        )
+        self.assertIn(
+            "Use the three absolute claim_runtime paths byte-for-byte and never "
+            "replace python_executable with bare python",
+            prompt,
+        )
+        self.assertIn(
+            "pipe it to claim_runtime.powershell_tail byte-for-byte",
+            prompt,
+        )
 
     def test_degraded_gate_does_not_unlock_the_next_batch(self):
         self.workforce.set_auto_gate("DEGRADED", {"source": "organization-test"})

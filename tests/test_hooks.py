@@ -308,6 +308,20 @@ class WorkforceHookTests(unittest.TestCase):
             )
         )
         safe_command = self.workforce_command(f"handoff prepare {rotation_id}")
+        backtick_prepare = handle_hook(
+            self.payload(
+                "PreToolUse",
+                tool_name="functions.exec",
+                tool_use_id="call-backtick-prepare",
+                tool_input={
+                    "code": (
+                        "const result = await tools.shell_command({command: `"
+                        + safe_command
+                        + "`}); text(result);"
+                    )
+                },
+            )
+        )
         parser_bypasses = [
             (
                 "unicode-key",
@@ -403,6 +417,9 @@ class WorkforceHookTests(unittest.TestCase):
         self.assertIn("STALE_EMPLOYEE", specific["permissionDecisionReason"])
         self.assertEqual(raw_prepare, {})
         self.assertEqual(nested_update, {})
+        self.assertEqual(
+            backtick_prepare["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
         self.assertEqual(
             single_quoted_powershell_literal_but_cmd_unsafe["hookSpecificOutput"][
                 "permissionDecision"

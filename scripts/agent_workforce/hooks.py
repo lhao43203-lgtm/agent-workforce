@@ -6,9 +6,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Literal
 
@@ -18,28 +20,21 @@ from .service import Workforce, WorkforceError, new_id, utc_now
 WorkerLauncher = Callable[[Path], bool]
 _CANONICAL_TASK_ID = re.compile(r"^task_[0-9a-f]{32}$")
 _CANONICAL_TASK_REF = re.compile(r"(?<![0-9a-f])task_[0-9a-f]{32}(?![0-9a-f])")
+_CANONICAL_MESSAGE_ID = re.compile(r"^msg_[0-9a-f]{32}$")
 _CANONICAL_ROTATION_ID = re.compile(r"^rot_[0-9a-f]{32}$")
 _CANONICAL_ROLE_ID = re.compile(r"^role_[0-9a-f]{32}$")
 _CANONICAL_SLOT_ID = re.compile(r"^slot_[0-9a-f]{32}$")
-_JS_CMD_LITERAL = re.compile(
-    r"(?:[\"']?cmd[\"']?)\s*:\s*(?P<quote>[\"'])(?P<body>(?:\\.|(?!\1).)*)\1",
-    re.DOTALL,
-)
+_ROLE_ALIAS = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 _JS_COMMAND_LITERAL = re.compile(
     r"(?:[\"']?(?:cmd|command)[\"']?)\s*:\s*"
     r"(?P<raw>String\s*\.\s*raw\s*)?"
     r"(?P<quote>[\"'`])(?P<body>(?:\\.|(?!\2).)*)\2",
     re.DOTALL,
 )
-_JS_SHELL_CALL = re.compile(r"\btools\.(?:shell_command|exec_command)\s*\(")
-_JS_APPLY_PATCH_CALL = re.compile(r"\btools\.apply_patch\s*\(")
 _JS_STRING_LITERAL = re.compile(
     r"(?P<raw>String\s*\.\s*raw\s*)?"
     r"(?P<quote>[\"'`])(?P<body>(?:\\.|(?!\2).)*)\2",
     re.DOTALL,
-)
-_JS_COMMAND_PROPERTY = re.compile(
-    r"(?:^|[,\{])\s*[\"']?(?:cmd|command)[\"']?\s*:", re.IGNORECASE
 )
 _BUNDLED_WORKFORCE_SCRIPT = Path(__file__).resolve().parents[1] / "workforce.py"
 _BUNDLED_GRAPHIFY_ADAPTER_SCRIPT = (
@@ -72,6 +67,20 @@ _GIT_READ_ONLY_COMMANDS = {
     "version",
     "whatchanged",
 }
+_CODE_ROLE_ALIASES = frozenset(
+    {
+        "frontend-engineer",
+        "backend-engineer",
+        "data-engineer",
+        "platform-engineer",
+        "qa-automation-engineer",
+        "site-reliability-engineer",
+    }
+)
+# A JSON hook payload cannot forge this object identity.  Static checks of
+# nested calls reuse the ownership guard but leave the single durable
+# in-flight record to the outer host tool invocation.
+_NESTED_PRETOOL_ANALYSIS = object()
 _DEPENDENCY_MUTATION_PREFIXES = {
     "npm": {
         ("add",),
@@ -558,6 +567,20 @@ def _json_stdin_prefix(tokens: list[str]) -> bool:
         return False
 
 
+def _powershell_literal_json_here_string_tail(command: str) -> str | None:
+    match = re.fullmatch(
+        r"@'\r?\n([^\r\n]+)\r?\n'@[ \t]*\|[ \t]*(.+)",
+        command,
+    )
+    if match is None:
+        return None
+    try:
+        body = json.loads(match.group(1))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return match.group(2) if isinstance(body, dict) else None
+
+
 def _parse_workforce_shell_command(
     command: str,
     *,
@@ -638,6 +661,90 @@ def _parse_workforce_shell_command(
         input_path = True
         remaining = remaining[:-2]
     return bool(prefix), remaining, input_path
+
+
+def _managed_wake_powershell_command_allowed(
+    command: str,
+    *,
+    workforce: Workforce,
+    binding: dict[str, Any],
+) -> bool:
+    """Accept only the capability-scoped PowerShell CLI shape used by wake turns."""
+
+    if not command or len(command) > 100_000 or "\x00" in command:
+        return False
+    wrapper = re.fullmatch(
+        r"[ \t]*\$env:AGENT_WORKFORCE_SESSION_CAPABILITY[ \t]*=[ \t]*"
+        r"'(?P<capability>[A-Za-z0-9_-]{1,512})'[ \t]*;[ \t]*"
+        r"try[ \t]*\{[ \t]*(?:\r?\n)?(?P<body>.*?)"
+        r"(?:\r?\n)?[ \t]*\}[ \t]*finally[ \t]*\{[ \t]*"
+        r"Remove-Item[ \t]+Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY[ \t]+"
+        r"-ErrorAction[ \t]+SilentlyContinue[ \t]*\}[ \t]*",
+        command,
+        re.DOTALL,
+    )
+    if wrapper is None:
+        return False
+    try:
+        authenticated = workforce.authenticate_session(
+            binding["session_id"], wrapper.group("capability")
+        )
+    except (KeyError, WorkforceError):
+        return False
+    if (
+        authenticated["employee_id"] != binding["employee_id"]
+        or authenticated["role_id"] != binding["role_id"]
+        or authenticated["employee_status"] != "ACTIVE"
+        or authenticated["session_status"] != "ACTIVE"
+    ):
+        return False
+
+    body = wrapper.group("body").strip()
+    tail = _powershell_literal_json_here_string_tail(body)
+    has_stdin = tail is not None
+    invocation = tail if tail is not None else body
+    invoked = re.fullmatch(r"&[ \t]+(.+)", invocation)
+    if invoked is None:
+        return False
+    parsed = _parse_workforce_shell_command(
+        invoked.group(1), project_root=workforce.project_root
+    )
+    if parsed is None or parsed[0] or parsed[2]:
+        return False
+    remaining = parsed[1]
+    if remaining[:2] == ["message", "receive"]:
+        return (
+            not has_stdin
+            and len(remaining) == 4
+            and remaining[2] == "--message-id"
+            and _CANONICAL_MESSAGE_ID.fullmatch(remaining[3]) is not None
+        )
+    if remaining == ["task", "create"]:
+        return has_stdin and not parsed[2]
+    if remaining[:2] == ["task", "update"]:
+        return (
+            has_stdin
+            and len(remaining) == 3
+            and _CANONICAL_TASK_ID.fullmatch(remaining[2]) is not None
+        )
+    if remaining[:2] == ["message", "send"]:
+        return (
+            has_stdin
+            and len(remaining) == 3
+            and (
+                _CANONICAL_ROLE_ID.fullmatch(remaining[2]) is not None
+                or _ROLE_ALIAS.fullmatch(remaining[2]) is not None
+            )
+        )
+    if remaining[:2] == ["message", "ack"]:
+        return (
+            has_stdin
+            and len(remaining) == 3
+            and _CANONICAL_MESSAGE_ID.fullmatch(remaining[2]) is not None
+        )
+    if remaining == ["git", "broker"]:
+        return has_stdin and not parsed[2]
+    return False
 
 
 def _parse_graphify_adapter_shell_command(
@@ -1188,6 +1295,15 @@ def _literal_shell_wrapper_tokens(segment: list[str]) -> list[str] | None:
     if not segment:
         return None
     values = [_unquote_shell_token(token).casefold() for token in segment]
+    command_at = 0
+    while command_at < len(segment) and re.fullmatch(
+        r"[a-z_][a-z0-9_]*=[^`$%!^]*", values[command_at]
+    ):
+        command_at += 1
+    if command_at:
+        if command_at >= len(segment):
+            return None
+        return _static_literal_tail(segment[command_at:])
     executable = _shell_command_name(values[0])
 
     if executable == "env":
@@ -1756,7 +1872,18 @@ def _safe_organization_claim_shell_command(
 ) -> bool:
     parsed = _parse_workforce_shell_command(command, project_root=project_root)
     if parsed is None:
-        return False
+        tail = _powershell_literal_json_here_string_tail(command)
+        if tail is None:
+            return False
+        invocation = re.fullmatch(r"&[ \t]+(.+)", tail)
+        if invocation is None:
+            return False
+        parsed = _parse_workforce_shell_command(
+            invocation.group(1), project_root=project_root
+        )
+        if parsed is None or parsed[0]:
+            return False
+        parsed = (True, parsed[1], parsed[2])
     has_stdin, remaining, input_path = parsed
     return (
         remaining == ["role", "claim-template", slot_id]
@@ -1767,8 +1894,8 @@ def _safe_organization_claim_shell_command(
 
 
 def _single_exec_argument(source: str) -> tuple[str, int, int] | None:
-    match = re.search(r"\btools\.exec_command\s*\(", source)
-    if match is None or "`" in source:
+    match = re.search(r"\btools\.(?:exec_command|shell_command)\s*\(", source)
+    if match is None:
         return None
     start = match.end()
     depth = 1
@@ -1781,10 +1908,17 @@ def _single_exec_argument(source: str) -> tuple[str, int, int] | None:
                 escaped = False
             elif character == "\\":
                 escaped = True
+            elif (
+                quote == "`"
+                and character == "$"
+                and index + 1 < len(source)
+                and source[index + 1] == "{"
+            ):
+                return None
             elif character == quote:
                 quote = None
             continue
-        if character in {"'", '"'}:
+        if character in {"'", '"', "`"}:
             quote = character
         elif character == "(":
             depth += 1
@@ -1793,6 +1927,102 @@ def _single_exec_argument(source: str) -> tuple[str, int, int] | None:
             if depth == 0:
                 return source[start:index], match.start(), index + 1
     return None
+
+
+def _static_fenced_literal_value(
+    literal_match: re.Match[str], *, allow_template_newlines: bool = False
+) -> str | None:
+    if literal_match.group("quote") != "`":
+        return _static_js_literal_value(literal_match)
+    body = literal_match.group("body")
+    if (
+        literal_match.group("raw") is not None
+        or "${" in body
+        or "\x00" in body
+        or (
+            not allow_template_newlines
+            and any(character in body for character in ("\r", "\n"))
+        )
+    ):
+        return None
+    decoded: list[str] = []
+    cursor = 0
+    while cursor < len(body):
+        character = body[cursor]
+        if character != "\\":
+            decoded.append(character)
+            cursor += 1
+            continue
+        if cursor + 1 >= len(body) or body[cursor + 1] != "\\":
+            return None
+        decoded.append("\\")
+        cursor += 2
+    return "".join(decoded)
+
+
+def _static_fenced_shell_command_argument(
+    argument: str, *, allow_command_template_literal: bool = False
+) -> str | None:
+    stripped = argument.strip()
+    if not stripped.startswith("{") or not stripped.endswith("}"):
+        return None
+    body = stripped[1:-1]
+    cursor = 0
+    seen: set[str] = set()
+    command: str | None = None
+    while cursor < len(body):
+        key_match = re.match(
+            r"\s*(?:(?P<quote>[\"'])(?P<quoted>[A-Za-z_$][A-Za-z0-9_$]*)"
+            r"(?P=quote)|(?P<bare>[A-Za-z_$][A-Za-z0-9_$]*))\s*:\s*",
+            body[cursor:],
+        )
+        if key_match is None:
+            return None
+        key = key_match.group("quoted") or key_match.group("bare")
+        cursor += key_match.end()
+        if key not in {"cmd", "command", "workdir", "timeout_ms"} or key in seen:
+            return None
+        seen.add(key)
+
+        if key in {"cmd", "command", "workdir"}:
+            literal_match = _JS_STRING_LITERAL.match(body, cursor)
+            if (
+                literal_match is None
+                or literal_match.group("raw") is not None
+                or (
+                    literal_match.group("quote") == "`"
+                    and (key == "workdir" or not allow_command_template_literal)
+                )
+            ):
+                return None
+            value = _static_fenced_literal_value(
+                literal_match,
+                allow_template_newlines=key in {"cmd", "command"},
+            )
+            if value is None or (key == "workdir" and (not value or "\x00" in value)):
+                return None
+            cursor = literal_match.end()
+            if key in {"cmd", "command"}:
+                if command is not None:
+                    return None
+                command = value
+        else:
+            timeout_match = re.match(r"[1-9][0-9]*", body[cursor:])
+            if timeout_match is None:
+                return None
+            cursor += timeout_match.end()
+
+        whitespace = re.match(r"\s*", body[cursor:])
+        assert whitespace is not None
+        cursor += whitespace.end()
+        if cursor == len(body):
+            break
+        if body[cursor] != ",":
+            return None
+        cursor += 1
+        if not body[cursor:].strip():
+            return None
+    return command
 
 
 def _js_call_argument(source: str, start: int) -> tuple[str, int] | None:
@@ -1851,57 +2081,102 @@ def _static_js_literal_value(
     return value if isinstance(value, str) else None
 
 
-def _static_orchestrated_shell_commands(source: str) -> list[str]:
+def _strict_static_orchestrated_exec(source: str) -> tuple[list[str], list[str]] | None:
+    """Parse the complete bounded exec grammar used for nested write-capable tools.
+
+    An outer exec is executable JavaScript, so finding one safe literal call inside it
+    is not sufficient: aliases, computed properties, or unrelated statements could
+    perform an additional unreviewed tool call.  Accept only a sequence of literal
+    ``await tools.<managed_tool>(...)`` statements, with the optional generated
+    ``const result = ...; text(result)`` wrapper, and reject every other byte shape.
+    """
+
     commands: list[str] = []
-    cursor = 0
-    while match := _JS_SHELL_CALL.search(source, cursor):
-        extracted = _js_call_argument(source, match.end())
-        if extracted is None:
-            cursor = match.end()
-            continue
-        argument, cursor = extracted
-        matches = list(_JS_COMMAND_LITERAL.finditer(argument))
-        if len(matches) != 1:
-            continue
-        literal_match = matches[0]
-        stripped_argument = argument.strip()
-        if not stripped_argument.startswith("{") or not stripped_argument.endswith("}"):
-            continue
-        literal_tail = argument[literal_match.end() :].lstrip()
-        if (
-            "..." in argument
-            or len(_JS_COMMAND_PROPERTY.findall(argument)) != 1
-            or not literal_tail.startswith((",", "}"))
-        ):
-            continue
-        command = _static_js_literal_value(literal_match)
-        if command is not None:
-            commands.append(command)
-    return commands
-
-
-def _static_orchestrated_apply_patch_bodies(source: str) -> list[str]:
     patches: list[str] = []
     cursor = 0
-    while match := _JS_APPLY_PATCH_CALL.search(source, cursor):
-        extracted = _js_call_argument(source, match.end())
-        if extracted is None:
-            cursor = match.end()
-            continue
-        argument, cursor = extracted
-        literal_match = _JS_STRING_LITERAL.fullmatch(argument.strip())
-        if literal_match is None:
-            continue
-        body = _static_js_literal_value(
-            literal_match, allow_template_newlines=True
+    statements = 0
+    while True:
+        whitespace = re.match(r"\s*", source[cursor:])
+        assert whitespace is not None
+        cursor += whitespace.end()
+        if cursor == len(source):
+            return (commands, patches) if statements else None
+
+        assigned = re.match(
+            r"const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*await\s+",
+            source[cursor:],
         )
-        if body is not None:
-            patches.append(body)
-    return patches
+        result_name: str | None = None
+        if assigned is not None:
+            result_name = assigned.group(1)
+            cursor += assigned.end()
+        else:
+            awaited = re.match(r"await\s+", source[cursor:])
+            if awaited is None:
+                return None
+            cursor += awaited.end()
+
+        call = re.match(
+            r"tools\.(shell_command|exec_command|apply_patch)\s*\(",
+            source[cursor:],
+        )
+        if call is None:
+            return None
+        tool_name = call.group(1)
+        argument_start = cursor + call.end()
+        extracted = _js_call_argument(source, argument_start)
+        if extracted is None:
+            return None
+        argument, cursor = extracted
+
+        if tool_name in {"shell_command", "exec_command"}:
+            stripped_argument = argument.strip()
+            if not stripped_argument.startswith("{") or not stripped_argument.endswith("}"):
+                return None
+            literal_match = _JS_COMMAND_LITERAL.fullmatch(
+                stripped_argument[1:-1].strip()
+            )
+            if literal_match is None:
+                return None
+            command = _static_fenced_literal_value(
+                literal_match,
+                allow_template_newlines=True,
+            )
+            if command is None:
+                return None
+            commands.append(command)
+        else:
+            literal_match = _JS_STRING_LITERAL.fullmatch(argument.strip())
+            if literal_match is None:
+                return None
+            patch = _static_js_literal_value(
+                literal_match,
+                allow_template_newlines=True,
+            )
+            if patch is None:
+                return None
+            patches.append(patch)
+
+        if result_name is not None:
+            result_suffix = re.match(
+                rf"\s*;\s*text\(\s*{re.escape(result_name)}(?:\.output)?\s*\)\s*;?",
+                source[cursor:],
+            )
+            if result_suffix is None:
+                return None
+            cursor += result_suffix.end()
+        else:
+            terminator = re.match(r"\s*;?", source[cursor:])
+            assert terminator is not None
+            cursor += terminator.end()
+        statements += 1
 
 
 def _fenced_workforce_action_allowed(
-    payload: dict[str, Any], *, command_allowed: Callable[[str], bool]
+    payload: dict[str, Any],
+    *,
+    command_allowed: Callable[[str], bool],
+    allow_command_template_literal: bool = False,
 ) -> bool:
     tool_input = payload.get("tool_input")
     if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
@@ -1914,7 +2189,7 @@ def _fenced_workforce_action_allowed(
     tool_calls = re.findall(r"\btools\.([A-Za-z_]\w*)\s*\(", source)
     if not tool_calls:
         return command_allowed(source)
-    if tool_calls != ["exec_command"]:
+    if len(tool_calls) != 1 or tool_calls[0] not in {"exec_command", "shell_command"}:
         return False
     extracted = _single_exec_argument(source)
     if extracted is None:
@@ -1938,22 +2213,11 @@ def _fenced_workforce_action_allowed(
             return False
     else:
         return False
-    if not argument.lstrip().startswith("{") or not argument.rstrip().endswith("}"):
-        return False
-    matches = list(_JS_CMD_LITERAL.finditer(argument))
-    if len(matches) != 1:
-        return False
-    # The argument object contains exactly one direct cmd property and nothing else.
-    if not re.fullmatch(r"\s*\{\s*", argument[: matches[0].start()]):
-        return False
-    if re.fullmatch(r"\s*\}\s*", argument[matches[0].end() :]) is None:
-        return False
-    literal = matches[0].group("quote") + matches[0].group("body") + matches[0].group("quote")
-    try:
-        command = ast.literal_eval(literal)
-    except (SyntaxError, ValueError):
-        return False
-    return isinstance(command, str) and command_allowed(command)
+    command = _static_fenced_shell_command_argument(
+        argument,
+        allow_command_template_literal=allow_command_template_literal,
+    )
+    return command is not None and command_allowed(command)
 
 
 def _draining_workforce_action_allowed(
@@ -1997,6 +2261,7 @@ def _organization_claim_allowed(
         command_allowed=lambda command: _safe_organization_claim_shell_command(
             command, slot_id=slot_id, project_root=project_root
         ),
+        allow_command_template_literal=True,
     )
 
 
@@ -2083,10 +2348,13 @@ def _organization_write_policy(workforce: Workforce) -> dict[str, Any] | None:
         """
         SELECT organization.organization_id, organization.ownership_status,
                organization.ownership_revision, policy.status AS policy_status,
-               policy.body_json, policy.content_hash
+               policy.body_json, policy.content_hash, version.template_version
         FROM project_organization AS project
         JOIN organizations AS organization
           ON organization.organization_id = project.organization_id
+        JOIN organization_versions AS version
+          ON version.organization_id = organization.organization_id
+         AND version.organization_version = organization.current_organization_version
         LEFT JOIN organization_ownership_policies AS policy
           ON policy.organization_id = organization.organization_id
          AND policy.revision = organization.ownership_revision
@@ -2219,6 +2487,578 @@ def _organization_guard_audit(
     return True
 
 
+def _record_code_write_inflight(
+    workforce: Workforce,
+    binding: dict[str, Any],
+    policy: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    paths: list[str],
+) -> bool:
+    tool_use_id = payload.get("tool_use_id")
+    if not isinstance(tool_use_id, str) or not tool_use_id or len(tool_use_id) > 512:
+        return False
+    try:
+        request_bytes = json.dumps(
+            {
+                "tool_name": payload.get("tool_name"),
+                "tool_input": payload.get("tool_input"),
+            },
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError):
+        return False
+    if len(request_bytes) > 4 * 1024 * 1024:
+        return False
+    details = {
+        "organization_id": policy["organization_id"],
+        "role_alias": binding["alias"],
+        "session_id": binding["session_id"],
+        "tool_use_id": tool_use_id,
+        "tool_name": payload.get("tool_name") if isinstance(payload.get("tool_name"), str) else "",
+        "tool_request_sha256": hashlib.sha256(request_bytes).hexdigest(),
+        "paths": paths,
+    }
+    try:
+        with workforce.database.immediate() as connection:
+            active, valid = _active_code_write_inflight(connection)
+            if not valid:
+                return False
+            broker_active = connection.execute(
+                "SELECT 1 FROM project_settings WHERE key = 'git_broker_active_v1'"
+            ).fetchone()
+            if broker_active is not None:
+                return False
+            prior = active.get(tool_use_id)
+            if prior is not None:
+                return all(
+                    prior.get(key) == details.get(key)
+                    for key in (
+                        "organization_id",
+                        "role_alias",
+                        "session_id",
+                        "tool_use_id",
+                        "tool_request_sha256",
+                    )
+                )
+            reused = connection.execute(
+                """
+                SELECT 1 FROM audit_events
+                WHERE event_type = 'ORGANIZATION_CODE_WRITE_INFLIGHT_STARTED'
+                  AND json_extract(details_json, '$.tool_use_id') = ?
+                LIMIT 1
+                """,
+                (tool_use_id,),
+            ).fetchone()
+            if reused is not None:
+                return False
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, details_json, created_at
+                ) VALUES (?, 'ORGANIZATION_CODE_WRITE_INFLIGHT_STARTED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    binding["role_id"],
+                    binding["employee_id"],
+                    json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    utc_now(),
+                ),
+            )
+            active[tool_use_id] = details
+            connection.execute(
+                """
+                INSERT INTO project_settings(key, value_json, updated_at)
+                VALUES ('code_write_inflight_v1', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    json.dumps(
+                        {"version": 1, "active": active},
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    utc_now(),
+                ),
+            )
+    except Exception:
+        return False
+    return True
+
+
+def _clear_code_writes_for_session(
+    workforce: Workforce,
+    binding: dict[str, Any] | None,
+    *,
+    tool_use_id: str | None = None,
+) -> None:
+    if not binding or binding.get("kind") != "ROOT":
+        return
+    try:
+        with workforce.database.immediate() as connection:
+            active, valid = _active_code_write_inflight(connection)
+            if not valid:
+                return
+            changed = False
+            for candidate, details in tuple(active.items()):
+                if (
+                    details.get("session_id") != binding["session_id"]
+                    or (tool_use_id is not None and candidate != tool_use_id)
+                ):
+                    continue
+                connection.execute(
+                    """
+                    INSERT INTO audit_events(
+                        audit_id, event_type, role_id, employee_id, details_json, created_at
+                    ) VALUES (?, 'ORGANIZATION_CODE_WRITE_INFLIGHT_CLEARED', ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("audit"),
+                        binding["role_id"],
+                        binding["employee_id"],
+                        json.dumps(
+                            {
+                                "tool_use_id": candidate,
+                                "session_id": binding["session_id"],
+                                "cleared_by": "PostToolUse" if tool_use_id is not None else "Stop",
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                        utc_now(),
+                    ),
+                )
+                active.pop(candidate, None)
+                changed = True
+            if changed:
+                connection.execute(
+                    """
+                    UPDATE project_settings SET value_json = ?, updated_at = ?
+                    WHERE key = 'code_write_inflight_v1'
+                    """,
+                    (
+                        json.dumps(
+                            {"version": 1, "active": active},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                        utc_now(),
+                    ),
+                )
+    except Exception:
+        # An uncertain write remains active and keeps Git Broker fail closed.
+        return
+
+
+def _active_code_write_inflight(
+    connection: Any,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    row = connection.execute(
+        "SELECT value_json FROM project_settings WHERE key = 'code_write_inflight_v1'"
+    ).fetchone()
+    if row is None:
+        return {}, True
+    try:
+        value = json.loads(row["value_json"])
+    except (TypeError, json.JSONDecodeError):
+        return {}, False
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"version", "active"}
+        or value.get("version") != 1
+        or not isinstance(value.get("active"), dict)
+        or len(value["active"]) > 128
+    ):
+        return {}, False
+    active: dict[str, dict[str, Any]] = {}
+    for tool_use_id, details in value["active"].items():
+        if (
+            not isinstance(tool_use_id, str)
+            or not tool_use_id
+            or len(tool_use_id) > 512
+            or not isinstance(details, dict)
+            or details.get("tool_use_id") != tool_use_id
+            or not isinstance(details.get("session_id"), str)
+            or not isinstance(details.get("tool_request_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", details["tool_request_sha256"]) is None
+        ):
+            return {}, False
+        active[tool_use_id] = details
+    return active, True
+
+
+def _trusted_git_executable(executable: Path) -> bool:
+    if os.name == "nt":
+        try:
+            system_root = Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve(
+                strict=True
+            )
+        except OSError:
+            return False
+        system_drive = Path(system_root.anchor)
+        trusted_roots = (
+            system_root,
+            system_drive / "Program Files",
+            system_drive / "Program Files (x86)",
+        )
+        for root in trusted_roots:
+            try:
+                executable.relative_to(root.resolve(strict=True))
+            except (OSError, ValueError):
+                continue
+            return True
+        return False
+
+    for path in (executable, *executable.parents):
+        metadata = path.stat(follow_symlinks=False)
+        if metadata.st_uid != 0 or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+    return True
+
+
+def _git_probe_environment(executable: Path) -> dict[str, str]:
+    environment: dict[str, str] = {}
+    for name in ("COMSPEC", "PATHEXT", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR"):
+        value = os.environ.get(name)
+        if value:
+            environment[name] = value
+    environment.update(
+        {
+            "GCM_INTERACTIVE": "Never",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "PATH": str(executable.parent),
+        }
+    )
+    return environment
+
+
+def _git_probe(project_root: Path, *arguments: str) -> subprocess.CompletedProcess[bytes]:
+    git = shutil.which("git.exe" if os.name == "nt" else "git", path=os.environ.get("PATH"))
+    if not git:
+        raise OSError("Git is unavailable")
+    executable = Path(git).resolve(strict=True)
+    try:
+        executable.relative_to(project_root.resolve(strict=True))
+    except ValueError:
+        pass
+    else:
+        raise OSError("Project-local Git executables are not trusted")
+    metadata = executable.stat(follow_symlinks=False)
+    if not stat.S_ISREG(metadata.st_mode) or (
+        os.name == "nt"
+        and getattr(metadata, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    ):
+        raise OSError("Git executable is not a regular file")
+    if not _trusted_git_executable(executable):
+        raise OSError("Git executable is not under a trusted installation root")
+    command = [
+        str(executable),
+        "-c",
+        "core.hooksPath=NUL" if os.name == "nt" else "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "submodule.recurse=false",
+        "--no-optional-locks",
+        "-C",
+        str(project_root),
+        *arguments,
+    ]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_git_probe_environment(executable),
+        creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+    )
+    stdout = bytearray()
+    stderr = bytearray()
+    overflow = threading.Event()
+
+    def collect(stream: Any, output: bytearray, limit: int) -> None:
+        try:
+            while True:
+                chunk = stream.read(min(65_536, limit + 1 - len(output)))
+                if not chunk:
+                    return
+                output.extend(chunk)
+                if len(output) > limit:
+                    overflow.set()
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    return
+        finally:
+            stream.close()
+
+    assert process.stdout is not None and process.stderr is not None
+    readers = (
+        threading.Thread(
+            target=collect, args=(process.stdout, stdout, 1_048_576), daemon=True
+        ),
+        threading.Thread(
+            target=collect, args=(process.stderr, stderr, 65_536), daemon=True
+        ),
+    )
+    for reader in readers:
+        reader.start()
+    try:
+        returncode = process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        for reader in readers:
+            reader.join(timeout=1)
+        raise
+    for reader in readers:
+        reader.join(timeout=1)
+        if reader.is_alive():
+            process.kill()
+            raise OSError("Git probe output collector did not stop")
+    if overflow.is_set():
+        raise OSError("Git probe output exceeded its bound")
+    return subprocess.CompletedProcess(
+        command, returncode, bytes(stdout), bytes(stderr)
+    )
+
+
+def _code_git_baseline_guard(
+    workforce: Workforce,
+    binding: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any] | None:
+    alias = binding["alias"]
+    if alias not in _CODE_ROLE_ALIASES or policy.get("template_version") != 3:
+        return None
+    try:
+        top_result = _git_probe(workforce.project_root, "rev-parse", "--show-toplevel")
+        head_result = _git_probe(workforce.project_root, "rev-parse", "--verify", "HEAD^{commit}")
+        branch_result = _git_probe(workforce.project_root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        status_result = _git_probe(
+            workforce.project_root,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        )
+        if top_result.returncode != 0 or head_result.returncode != 0 or branch_result.returncode != 0:
+            raise OSError("Repository has no committed named-branch baseline")
+        top_level = Path(top_result.stdout.decode("utf-8", "strict").strip()).resolve(strict=True)
+        if top_level != workforce.project_root.resolve(strict=True):
+            raise OSError("The Workforce project is not the Git top-level")
+        head_sha = head_result.stdout.decode("ascii", "strict").strip()
+        branch = branch_result.stdout.decode("utf-8", "strict").strip()
+        if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head_sha) is None or not branch:
+            raise OSError("Repository baseline identity is invalid")
+        dirty = bool(status_result.stdout) or status_result.returncode != 0
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return _deny_organization_write(
+            "CODE_GIT_BASELINE_REQUIRED: code roles require a committed named-branch Git HEAD "
+            "before modifying project files. The release-manager must create the recoverable "
+            "development baseline first."
+        )
+
+    try:
+        with workforce.database.immediate() as connection:
+            tasks = connection.execute(
+                """
+                SELECT task_id, owner_role_id, current_employee_id, status
+                FROM tasks
+                WHERE owner_role_id = ? AND current_employee_id = ?
+                  AND status = 'IN_PROGRESS'
+                ORDER BY task_id
+                """,
+                (binding["role_id"], binding["employee_id"]),
+            ).fetchall()
+            if len(tasks) != 1:
+                return _deny_organization_write(
+                    "CODE_TASK_REQUIRED: a v3 code role must hold exactly one durable IN_PROGRESS "
+                    "task before modifying project files."
+                )
+            task = dict(tasks[0])
+            active, invalid = _active_code_git_lease(connection)
+            if invalid:
+                return _deny_organization_write(
+                    "CODE_GIT_LEASE_INVALID: the durable project writer lease is inconsistent; "
+                    "stop and repair the audit state before writing."
+                )
+            if active is not None:
+                leased_task = connection.execute(
+                    """
+                    SELECT task_id, owner_role_id, current_employee_id, status
+                    FROM tasks WHERE task_id = ?
+                    """,
+                    (active["task_id"],),
+                ).fetchone()
+                if leased_task is None:
+                    return _deny_organization_write(
+                        "CODE_GIT_LEASE_INVALID: the active writer lease references a missing task."
+                    )
+                leased_task = dict(leased_task)
+                if leased_task["status"] == "IN_PROGRESS":
+                    same_holder = (
+                        leased_task["task_id"] == task["task_id"]
+                        and leased_task["owner_role_id"] == binding["role_id"]
+                        and leased_task["current_employee_id"] == binding["employee_id"]
+                    )
+                    if not same_holder:
+                        return _deny_organization_write(
+                            "CODE_GIT_WORKTREE_RESERVED: the project writer lease belongs to "
+                            "another in-progress task. Finish or rotate that task before another "
+                            "code task writes."
+                        )
+                    if active.get("head_sha") != head_sha or active.get("branch") != branch:
+                        return _deny_organization_write(
+                            "CODE_GIT_BASELINE_CHANGED: HEAD or branch changed while the code task "
+                            "held the writer lease. Stop and have the release-manager inspect it."
+                        )
+                    if active.get("employee_id") != binding["employee_id"]:
+                        reassigned = {
+                            **active,
+                            "previous_employee_id": active.get("employee_id"),
+                            "employee_id": binding["employee_id"],
+                        }
+                        _insert_code_git_event(
+                            connection,
+                            event_type="ORGANIZATION_CODE_GIT_LEASE_REASSIGNED",
+                            binding=binding,
+                            details=reassigned,
+                        )
+                    return None
+
+                if dirty or active.get("head_sha") == head_sha:
+                    return _deny_organization_write(
+                        "CODE_GIT_CHECKPOINT_REQUIRED: the previous code task is terminal, but a "
+                        "new clean committed HEAD checkpoint does not exist yet."
+                    )
+                _insert_code_git_event(
+                    connection,
+                    event_type="ORGANIZATION_CODE_GIT_LEASE_RELEASED",
+                    binding=binding,
+                    details={
+                        **active,
+                        "released_head_sha": head_sha,
+                        "released_branch": branch,
+                        "next_task_id": task["task_id"],
+                    },
+                )
+
+            if dirty:
+                return _deny_organization_write(
+                    "CODE_GIT_WORKTREE_NOT_CLEAN: the first write for a code-role baseline requires "
+                    "a clean worktree. Preserve user changes, then have the release-manager create a "
+                    "recoverable checkpoint or an isolated worktree."
+                )
+            _insert_code_git_event(
+                connection,
+                event_type="ORGANIZATION_CODE_GIT_BASELINE_CAPTURED",
+                binding=binding,
+                details={
+                    "organization_id": policy["organization_id"],
+                    "ownership_status": policy["ownership_status"],
+                    "ownership_revision": policy["ownership_revision"],
+                    "ownership_hash": policy["content_hash"],
+                    "lease_id": new_id("lease"),
+                    "task_id": task["task_id"],
+                    "role_alias": alias,
+                    "role_id": binding["role_id"],
+                    "employee_id": binding["employee_id"],
+                    "head_sha": head_sha,
+                    "branch": branch,
+                    "worktree_state": "CLEAN",
+                },
+            )
+    except Exception:
+        return _deny_organization_write(
+            "ORGANIZATION_AUDIT_UNAVAILABLE: code writes require a durable Git baseline record."
+        )
+    return None
+
+
+def _insert_code_git_event(
+    connection: Any,
+    *,
+    event_type: str,
+    binding: dict[str, Any],
+    details: dict[str, Any],
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO audit_events(
+            audit_id, event_type, role_id, employee_id, details_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            new_id("audit"),
+            event_type,
+            binding["role_id"],
+            binding["employee_id"],
+            json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            utc_now(),
+        ),
+    )
+
+
+def _active_code_git_lease(connection: Any) -> tuple[dict[str, Any] | None, bool]:
+    active: dict[str, Any] | None = None
+    invalid = False
+    rows = connection.execute(
+        """
+        SELECT event_type, details_json FROM audit_events
+        WHERE event_type IN (
+            'ORGANIZATION_CODE_GIT_BASELINE_CAPTURED',
+            'ORGANIZATION_CODE_GIT_LEASE_REASSIGNED',
+            'ORGANIZATION_CODE_GIT_LEASE_RELEASED'
+        )
+        ORDER BY rowid
+        """
+    ).fetchall()
+    for row in rows:
+        try:
+            details = json.loads(row["details_json"])
+        except (TypeError, json.JSONDecodeError):
+            invalid = True
+            continue
+        lease_id = details.get("lease_id")
+        task_id = details.get("task_id")
+        if not isinstance(lease_id, str) or not isinstance(task_id, str):
+            invalid = True
+            continue
+        if row["event_type"] == "ORGANIZATION_CODE_GIT_BASELINE_CAPTURED":
+            if active is not None:
+                invalid = True
+            active = details
+        elif active is None or active.get("lease_id") != lease_id:
+            invalid = True
+        elif row["event_type"] == "ORGANIZATION_CODE_GIT_LEASE_REASSIGNED":
+            active = {**active, **details}
+        else:
+            active = None
+    return active, invalid
+
+
 def _deny_organization_write(reason: str) -> dict[str, Any]:
     return {
         "hookSpecificOutput": {
@@ -2235,7 +3075,7 @@ def _apply_patch_body(payload: dict[str, Any]) -> str | None:
         return tool_input
     if not isinstance(tool_input, dict):
         return None
-    for key in ("patch", "input", "code"):
+    for key in ("command", "patch", "input", "code"):
         value = tool_input.get(key)
         if isinstance(value, str):
             return value
@@ -2274,6 +3114,9 @@ def _git_invocation(tokens: list[str]) -> tuple[str, int] | None:
     while cursor < len(tokens):
         token = _unquote_shell_token(tokens[cursor])
         folded = token.casefold()
+        if token == "-C":
+            cursor += 2
+            continue
         if folded in {
             "-c",
             "--config-env",
@@ -2293,6 +3136,29 @@ def _git_invocation(tokens: list[str]) -> tuple[str, int] | None:
     return "", len(tokens)
 
 
+def _user_git_executable_is_trusted(tokens: list[str], *, project_root: Path) -> bool:
+    if not tokens:
+        return False
+    supplied = _unquote_shell_token(tokens[0])
+    if Path(supplied).name.casefold() not in {"git", "git.exe"}:
+        return False
+    discovered = shutil.which("git")
+    if discovered is None:
+        return False
+    try:
+        trusted = Path(discovered).resolve(strict=True)
+        if not _trusted_git_executable(trusted):
+            return False
+        if any(separator in supplied for separator in ("/", "\\")) or Path(supplied).is_absolute():
+            candidate = Path(supplied)
+            if not candidate.is_absolute():
+                candidate = project_root / candidate
+            return candidate.resolve(strict=True) == trusted
+        return supplied.casefold() in {"git", "git.exe"}
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _git_read_effects(
     tokens: list[str], *, subcommand_index: int
 ) -> tuple[str, list[str] | None, str]:
@@ -2302,15 +3168,11 @@ def _git_read_effects(
         _unquote_shell_token(token) for token in tokens[1:subcommand_index]
     ]
     unsafe_reason = None
-    if any(
-        token == "-c"
-        or token in {"-p", "--paginate"}
-        or token.startswith("--config-env=")
-        or token == "--config-env"
-        or token.startswith("--exec-path=")
-        for token in global_tokens
-    ):
-        unsafe_reason = "Git configuration, pager, or helper overrides are not read-only"
+    if global_tokens not in ([], ["--no-pager"]):
+        unsafe_reason = (
+            "Direct Git reads allow at most one exact --no-pager global option and may not "
+            "override repository context, configuration, pager, or helpers"
+        )
 
     command_tokens = tokens[subcommand_index + 1 :]
     subcommand = _unquote_shell_token(tokens[subcommand_index]).casefold()
@@ -2327,6 +3189,18 @@ def _git_read_effects(
     while cursor < len(command_tokens):
         raw_token = _unquote_shell_token(command_tokens[cursor])
         folded = raw_token.casefold()
+        if folded == "--no-index":
+            unsafe_reason = "Git --no-index may read paths outside the Workforce project"
+            cursor += 1
+            continue
+        if subcommand == "blame" and (
+            folded == "--contents" or folded.startswith("--contents=")
+        ):
+            unsafe_reason = "Git blame contents may read an external file"
+            cursor += 1
+            continue
+        if subcommand == "ls-remote":
+            unsafe_reason = "Git remote reads leave the Workforce project context"
         if folded in {"--ext-diff", "--textconv"}:
             unsafe_reason = "Git external diff or text conversion may execute a helper"
             cursor += 1
@@ -2374,6 +3248,407 @@ def _git_read_effects(
     if unsafe_reason is not None:
         return "git-write", [], unsafe_reason
     return "read", [], "read-only Git command without explicit side effects"
+
+
+def _git_shell_redirection(tokens: list[str]) -> tuple[list[str], list[str]] | None:
+    indexes = [index for index, token in enumerate(tokens) if token in {">", ">>"}]
+    if not indexes:
+        return None
+    if len(indexes) != 1 or indexes[0] + 1 != len(tokens) - 1:
+        return [], []
+    target = tokens[indexes[0] + 1]
+    if any(
+        marker in _unquote_shell_token(target)
+        for marker in ("$", "%", "`", "*", "?", "[", "]", "{", "}")
+    ):
+        return [], []
+    return tokens[: indexes[0]], [target]
+
+
+def _literal_git_argument(token: str) -> str | None:
+    value = _unquote_shell_token(token)
+    if not value or any(marker in value for marker in ("$", "%", "`", "\x00", "\r", "\n")):
+        return None
+    if (token.startswith(("'", '"')) or token.endswith(("'", '"'))) and not (
+        len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}
+    ):
+        return None
+    return value
+
+
+def _safe_git_ref(value: str) -> bool:
+    return bool(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", value)
+        and ".." not in value
+        and "@{" not in value
+        and not value.endswith((".", "/"))
+        and "//" not in value
+    )
+
+
+def _release_git_path_reason(
+    raw_path: str,
+    *,
+    project_root: Path,
+    policy: dict[str, Any],
+) -> str | None:
+    state, normalized = _project_relative_path_state(raw_path, project_root=project_root)
+    if state != "inside" or normalized is None:
+        return "Git path must be one explicit literal path inside the project"
+    key = normalized.casefold() if os.name == "nt" else normalized
+    if key == ".git" or key.startswith(".git/") or key == ".agent-workforce" or key.startswith(
+        ".agent-workforce/"
+    ):
+        return "Git must not target .git or .agent-workforce state"
+    if _ownership_owner(policy["entries"], normalized) is None:
+        return f"Git path is not assigned by ownership policy: {normalized}"
+    return None
+
+
+def _git_worktree_clean(project_root: Path) -> bool:
+    try:
+        result = _git_probe(
+            project_root,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and not result.stdout
+
+
+def _staged_paths_reason(
+    *, project_root: Path, policy: dict[str, Any]
+) -> str | None:
+    try:
+        result = _git_probe(
+            project_root,
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=ACMRDTUXB",
+        )
+        if result.returncode != 0:
+            raise OSError("staged path probe failed")
+        encoded_paths = [value for value in result.stdout.split(b"\x00") if value]
+        if not encoded_paths:
+            return "Git commit requires at least one reviewed staged path"
+        for encoded in encoded_paths:
+            path = encoded.decode("utf-8", "strict")
+            reason = _release_git_path_reason(
+                path, project_root=project_root, policy=policy
+            )
+            if reason is not None:
+                return reason
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return "Git commit staged paths could not be verified"
+    return None
+
+
+def _release_git_command_reason(
+    command: str,
+    *,
+    project_root: Path,
+    policy: dict[str, Any],
+) -> str | None:
+    tokens = _shell_tokens(command)
+    if not tokens or _git_shell_redirection(tokens) is not None:
+        return "Git mutation must be one direct command without redirection"
+    invocation = _git_invocation(tokens)
+    if invocation is None or invocation[1] != 1:
+        return "Git global overrides are not approved for repository mutation"
+    subcommand, index = invocation
+    arguments = tokens[index + 1 :]
+    values = [_literal_git_argument(argument) for argument in arguments]
+    if any(value is None for value in values):
+        return "Git mutation arguments must be static literals"
+    literal = [value for value in values if value is not None]
+
+    if subcommand == "init":
+        if len(literal) != 2 or literal[0] != "-b" or not _safe_git_ref(literal[1]):
+            return "Only git init -b <branch> is approved"
+        return (
+            "Git init is approved only before repository state exists"
+            if (project_root / ".git").exists()
+            else None
+        )
+    if subcommand == "config":
+        allowed_keys = {"user.name", "user.email"}
+        return None if len(literal) == 3 and literal[0] == "--local" and literal[1] in allowed_keys else "Only local Git author name/email configuration is approved"
+    if subcommand in {"add", "restore"}:
+        expected = ["--"] if subcommand == "add" else ["--staged", "--"]
+        if literal[: len(expected)] != expected or len(literal) <= len(expected):
+            return f"git {subcommand} requires its exact safe path form"
+        for raw_path in literal[len(expected) :]:
+            reason = _release_git_path_reason(
+                raw_path, project_root=project_root, policy=policy
+            )
+            if reason is not None:
+                return reason
+        return None
+    if subcommand == "commit":
+        if len(literal) != 2 or literal[0] not in {"-m", "--message"} or not literal[1].strip():
+            return "Only git commit -m <literal message> is approved"
+        return _staged_paths_reason(project_root=project_root, policy=policy)
+    if subcommand == "switch":
+        valid = (
+            len(literal) == 1 and _safe_git_ref(literal[0])
+        ) or (
+            len(literal) == 2 and literal[0] == "-c" and _safe_git_ref(literal[1])
+        )
+        if not valid:
+            return "Only a plain switch or git switch -c <branch> is approved"
+        return None if _git_worktree_clean(project_root) else "Git switch requires a clean worktree"
+    if subcommand == "merge":
+        if len(literal) != 2 or literal[0] != "--ff-only" or not _safe_git_ref(literal[1]):
+            return "Only git merge --ff-only <branch> is approved"
+        return None if _git_worktree_clean(project_root) else "Git merge requires a clean worktree"
+    if subcommand == "revert":
+        if len(literal) != 2 or literal[0] != "--no-edit" or re.fullmatch(
+            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", literal[1]
+        ) is None:
+            return "Only git revert --no-edit <full SHA> is approved"
+        return None if _git_worktree_clean(project_root) else "Git revert requires a clean worktree"
+    if subcommand == "tag":
+        valid = (
+            len(literal) == 4
+            and literal[0] == "-a"
+            and _safe_git_ref(literal[1])
+            and literal[2] == "-m"
+            and bool(literal[3].strip())
+        )
+        return None if valid else "Only an annotated tag with a literal message is approved"
+    return f"git {subcommand or 'command'} is outside the approved local release workflow"
+
+
+def _release_git_lease_reason(workforce: Workforce) -> str | None:
+    try:
+        with workforce.database.immediate() as connection:
+            active, invalid = _active_code_git_lease(connection)
+            if invalid:
+                return "the durable project writer lease is inconsistent"
+            if active is None:
+                return None
+            task = connection.execute(
+                "SELECT status FROM tasks WHERE task_id = ?", (active["task_id"],)
+            ).fetchone()
+            if task is None:
+                return "the active project writer lease references a missing task"
+            if task["status"] == "IN_PROGRESS":
+                return "the active code task still holds the project writer lease"
+    except Exception:
+        return "the durable project writer lease could not be verified"
+    return None
+
+
+def _irrecoverable_git_tokens(tokens: list[str], *, depth: int) -> str | None:
+    if depth >= _MAX_STATIC_COMMAND_DEPTH:
+        return "nested Git recovery command exceeds the safe analysis depth"
+    for raw_segment in _literal_command_segments(tokens):
+        invocation = _git_invocation(raw_segment)
+        if invocation is not None:
+            subcommand, subcommand_index = invocation
+            global_arguments = [
+                _unquote_shell_token(token)
+                for token in raw_segment[1:subcommand_index]
+            ]
+            if any(
+                argument == "-C"
+                or argument.casefold() in {
+                    "-c",
+                    "--config-env",
+                    "--git-dir",
+                    "--work-tree",
+                    "--namespace",
+                }
+                or argument.casefold().startswith(
+                    ("--config-env=", "--git-dir=", "--work-tree=", "--namespace=")
+                )
+                for argument in global_arguments
+            ):
+                return "Git mutation context and configuration overrides require an exact reviewed broker"
+            arguments = [
+                _unquote_shell_token(token).casefold()
+                for token in raw_segment[subcommand_index + 1 :]
+            ]
+            if any(
+                any(component in {".agent-workforce", ".git"} for component in [
+                    component
+                    for component in re.split(
+                        r"[/\\]+",
+                        argument.split("=", 1)[-1].removeprefix("./"),
+                    )
+                    if component
+                ])
+                for argument in arguments
+            ):
+                return "Git must never target system-managed .agent-workforce or .git state"
+            if subcommand == "add" and any(
+                argument in {"-f", "--force"} for argument in arguments
+            ):
+                return "forced git add can capture ignored secrets or Workforce state"
+            if subcommand == "clean":
+                return "git clean can destroy ignored Workforce state and untracked user files"
+            if subcommand == "reset" and any(
+                argument == "--hard" for argument in arguments
+            ):
+                return "git reset --hard can destroy uncommitted user work"
+            if subcommand == "checkout":
+                return "git checkout can switch state or overwrite working-tree paths"
+            if subcommand == "restore" and arguments != ["--staged"]:
+                return "git restore requires an exact reviewed recovery broker"
+            if subcommand == "switch" and any(
+                argument in {"-f", "--force", "--discard-changes"}
+                for argument in arguments
+            ):
+                return "forced git switch can destroy uncommitted user work"
+            if subcommand == "reflog" and arguments[:1] in (
+                ["expire"],
+                ["delete"],
+                ["drop"],
+            ):
+                return "git reflog expiration destroys recovery evidence"
+            if subcommand == "prune":
+                return "git prune destroys unreachable recovery objects"
+            if subcommand in {"archive", "bundle", "format-patch", "apply", "am", "filter-branch"}:
+                return f"git {subcommand} requires an exact reviewed broker for files and repository state"
+            if subcommand == "update-ref":
+                return "git update-ref can delete or rewrite recovery references"
+            if subcommand == "branch" and any(
+                argument in {"-d", "-D", "--delete", "-f", "--force"}
+                for argument in raw_segment[subcommand_index + 1 :]
+            ):
+                return "branch deletion or force-rewrite destroys recovery references"
+            if subcommand == "tag" and any(
+                argument in {"-d", "--delete", "-f", "--force"}
+                for argument in arguments
+            ):
+                return "tag deletion or force-rewrite destroys recovery references"
+            if subcommand == "push" and any(
+                argument in {"-f", "--force", "--force-with-lease", "--delete", "--mirror"}
+                or argument.startswith("--force-with-lease=")
+                for argument in arguments
+            ):
+                return "force, delete, or mirror push can destroy remote recovery references"
+            if subcommand == "gc" and any(
+                argument == "--prune" or argument.startswith("--prune=")
+                for argument in arguments
+            ):
+                return "git gc pruning destroys recovery evidence"
+
+        nested = _literal_shell_wrapper_tokens(raw_segment)
+        if nested is not None:
+            reason = _irrecoverable_git_tokens(nested, depth=depth + 1)
+            if reason is not None:
+                return reason
+
+        raw_values = [_unquote_shell_token(token) for token in raw_segment]
+        values = [value.casefold() for value in raw_values]
+        executable = _shell_command_name(values[0])
+        if nested is None and executable in {"cmd", "powershell", "pwsh", "bash", "sh"}:
+            body = " ".join(raw_values[1:])
+            if re.search(
+                r"(?:^|[\s;&|()])git(?:\.exe|\.cmd|\.bat)?(?:\s|$)",
+                body,
+                re.I,
+            ):
+                return "Git shell wrapper contains dynamic or unsupported syntax"
+        python_launcher = executable == "py" or bool(
+            re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable)
+        )
+        if python_launcher:
+            for index, argument in enumerate(values[1:-1], start=1):
+                if argument != "-c":
+                    continue
+                _, invocations = _python_source_capabilities(raw_values[index + 1])
+                for nested_invocation in invocations:
+                    reason = _irrecoverable_git_tokens(
+                        nested_invocation, depth=depth + 1
+                    )
+                    if reason is not None:
+                        return reason
+    return None
+
+
+def _irrecoverable_git_reason(command: str) -> str | None:
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return None
+    return _irrecoverable_git_tokens(tokens, depth=0)
+
+
+def _literal_git_write_reason(command: str) -> str | None:
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return None
+    return _literal_git_write_tokens(tokens, depth=0)
+
+
+def _literal_git_write_tokens(tokens: list[str], *, depth: int) -> str | None:
+    if depth >= _MAX_STATIC_COMMAND_DEPTH:
+        return "statically nested Git command exceeds the safe analysis depth"
+    direct_invocation = _git_invocation(tokens)
+    if direct_invocation is not None:
+        redirection = _git_shell_redirection(tokens)
+        if redirection is not None:
+            return "wrapped Git output redirection cannot preserve ownership boundaries"
+    for raw_segment in _literal_command_segments(tokens):
+        executable_name = Path(_unquote_shell_token(raw_segment[0])).name.casefold()
+        if executable_name in {"git.cmd", "git.bat"}:
+            return "Git command shims cannot be verified as the trusted Git executable"
+        invocation = _git_invocation(raw_segment)
+        if invocation is not None:
+            if depth > 0 or direct_invocation is None:
+                return "Git commands may not run through shell, environment, or interpreter wrappers"
+            subcommand, subcommand_index = invocation
+            if subcommand in _GIT_READ_ONLY_COMMANDS:
+                classification, _, reason = _git_read_effects(
+                    raw_segment, subcommand_index=subcommand_index
+                )
+                if classification != "read":
+                    return reason
+            else:
+                return f"Git {subcommand or 'command'} may mutate repository state"
+
+        nested = _literal_shell_wrapper_tokens(raw_segment)
+        if nested is not None:
+            reason = _literal_git_write_tokens(nested, depth=depth + 1)
+            if reason is not None:
+                return reason
+
+        raw_values = [_unquote_shell_token(token) for token in raw_segment]
+        values = [value.casefold() for value in raw_values]
+        executable = _shell_command_name(values[0])
+        if nested is None and executable in {"cmd", "powershell", "pwsh", "bash", "sh"}:
+            body = " ".join(raw_values[1:])
+            if re.search(
+                r"(?:^|[\s;&|()])git(?:\.exe|\.cmd|\.bat)?(?:\s|$)",
+                body,
+                re.I,
+            ):
+                return "Git shell wrapper contains dynamic or unsupported syntax"
+        python_launcher = executable == "py" or bool(
+            re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable)
+        )
+        if not python_launcher:
+            continue
+        arguments = values[1:]
+        raw_arguments = raw_values[1:]
+        for index, argument in enumerate(arguments[:-1]):
+            if argument != "-c":
+                continue
+            _, invocations = _python_source_capabilities(raw_arguments[index + 1])
+            for nested_invocation in invocations:
+                reason = _literal_git_write_tokens(
+                    nested_invocation, depth=depth + 1
+                )
+                if reason is not None:
+                    return reason
+    return None
 
 
 def _flag_value(tokens: list[str], names: tuple[str, ...]) -> str | None:
@@ -2477,6 +3752,35 @@ def _shell_analysis(command: str, *, project_root: Path) -> tuple[str, list[str]
         return "ambiguous", None, "compound shell side effects cannot be resolved reliably"
     invocation = _git_invocation(tokens)
     if invocation is not None:
+        if not _user_git_executable_is_trusted(tokens, project_root=project_root):
+            return (
+                "unsafe-git-wrapper",
+                [],
+                "Git command does not resolve to the trusted installed executable",
+            )
+        redirection = _git_shell_redirection(tokens)
+        if redirection is not None:
+            command_tokens, paths = redirection
+            if not command_tokens or not paths:
+                return (
+                    "unsafe-git-output",
+                    [],
+                    "Git shell redirection is complex or dynamic and cannot be resolved safely",
+                )
+            redirected_invocation = _git_invocation(command_tokens)
+            assert redirected_invocation is not None
+            redirected_subcommand, redirected_index = redirected_invocation
+            if redirected_subcommand in _GIT_READ_ONLY_COMMANDS:
+                classification, _, reason = _git_read_effects(
+                    command_tokens, subcommand_index=redirected_index
+                )
+                if classification == "read":
+                    return "git-output-paths", paths, "Git shell redirection writes command output"
+            return (
+                "unsafe-git-output",
+                [],
+                "Git shell redirection requires one literal read-only output target",
+            )
         subcommand, subcommand_index = invocation
         if subcommand in _GIT_READ_ONLY_COMMANDS:
             classification, paths, reason = _git_read_effects(
@@ -2516,6 +3820,7 @@ def _organization_pretool_guard(
     command: str | None = None
     orchestrated_commands: list[str] = []
     orchestrated_patches: list[str] = []
+    strict_orchestrated_exec: tuple[list[str], list[str]] | None = None
     raw_paths: list[str] | None = None
     classification = "irrelevant"
     reason = ""
@@ -2529,23 +3834,82 @@ def _organization_pretool_guard(
         command = _shell_command(payload)
         if command is None:
             classification, reason = "ambiguous", "shell command body is unavailable"
-        else:
-            classification, raw_paths, reason = _shell_analysis(
-                command, project_root=workforce.project_root
+        elif _managed_wake_powershell_command_allowed(
+            command, workforce=workforce, binding=binding
+        ):
+            classification, raw_paths, reason = (
+                "workforce",
+                [],
+                "managed capability-scoped wake command",
             )
+        elif (
+            binding["alias"] == "engineering-orchestrator"
+            and policy["ownership_status"] != "FINAL"
+            and "agent_workforce_session_capability" in command.casefold()
+        ):
+            classification, reason = (
+                "invalid-workforce-wrapper",
+                "capability-scoped Workforce command is not an approved static wake invocation",
+            )
+        else:
+            command_tokens = _shell_tokens(command) or []
+            direct_git = _git_invocation(command_tokens)
+            git_compound = direct_git is not None and any(
+                token in {"|", "&", ";", "&&", "||", "<", "(", ")"}
+                for token in command_tokens
+            )
+            wrapped_git_reason = (
+                "Direct Git commands cannot be combined with another shell command"
+                if git_compound
+                else None
+                if direct_git is not None
+                else _literal_git_write_reason(command)
+            )
+            if wrapped_git_reason is not None:
+                classification, raw_paths, reason = (
+                    "unsafe-git-wrapper",
+                    [],
+                    wrapped_git_reason,
+                )
+            else:
+                classification, raw_paths, reason = _shell_analysis(
+                    command, project_root=workforce.project_root
+                )
     elif normalized_tool == "exec":
         tool_input = payload.get("tool_input")
         source = tool_input.get("code") if isinstance(tool_input, dict) else tool_input
-        if isinstance(source, str) and any(
-            marker in source for marker in ("shell_command", "exec_command", "apply_patch")
-        ):
+        if isinstance(source, str):
             command = source
-            orchestrated_commands = _static_orchestrated_shell_commands(source)
-            orchestrated_patches = _static_orchestrated_apply_patch_bodies(source)
-            classification = "ambiguous"
-            reason = "orchestrated script side effects cannot be resolved reliably"
+            strict_orchestrated_exec = _strict_static_orchestrated_exec(source)
+            if strict_orchestrated_exec is not None:
+                orchestrated_commands, orchestrated_patches = strict_orchestrated_exec
+            if strict_orchestrated_exec is not None and _fenced_workforce_action_allowed(
+                payload,
+                command_allowed=lambda nested: _managed_wake_powershell_command_allowed(
+                    nested, workforce=workforce, binding=binding
+                ),
+                allow_command_template_literal=True,
+            ):
+                classification = "workforce"
+                reason = "managed capability-scoped wake command"
+            elif (
+                binding["alias"] == "engineering-orchestrator"
+                and policy["ownership_status"] != "FINAL"
+                and "agent_workforce_session_capability" in source.casefold()
+            ):
+                classification = "invalid-workforce-wrapper"
+                reason = (
+                    "capability-scoped Workforce command is not an approved static wake invocation"
+                )
+            else:
+                classification = "ambiguous"
+                reason = "orchestrated script side effects cannot be resolved reliably"
 
     if normalized_tool == "exec":
+        if strict_orchestrated_exec is None and classification != "workforce":
+            return _deny_organization_write(
+                "UNRESOLVED_NESTED_TOOL_CALL: v3 exec may invoke shell or apply_patch only when every nested call is static and independently authorized."
+            )
         nested_calls = [
             ("shell_command", {"command": nested_command})
             for nested_command in orchestrated_commands
@@ -2560,6 +3924,7 @@ def _organization_pretool_guard(
                     **payload,
                     "tool_name": nested_tool,
                     "tool_input": nested_input,
+                    "_agent_workforce_nested_analysis": _NESTED_PRETOOL_ANALYSIS,
                 },
                 binding,
             )
@@ -2596,6 +3961,31 @@ def _organization_pretool_guard(
             "ORCHESTRATOR_CAPABILITY_COMMAND_FORBIDDEN: " + forbidden_reason + "."
         )
 
+    if classification == "invalid-workforce-wrapper":
+        _organization_guard_audit(
+            workforce,
+            binding,
+            policy,
+            event_type="ORGANIZATION_WRITE_DENIED",
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision="DENY",
+            reason=reason,
+            command=command,
+        )
+        return _deny_organization_write(
+            "MANAGED_WORKFORCE_COMMAND_INVALID: capability-scoped wake commands must use the exact static PowerShell wrapper."
+        )
+
+    if (
+        classification == "read"
+        and policy.get("template_version") == 3
+        and command is not None
+        and _git_invocation(_shell_tokens(command) or []) is not None
+    ):
+        return _deny_organization_write(
+            "GIT_BROKER_REQUIRED: v3 employees must use the exact managed Workforce git broker."
+        )
     if classification in {"irrelevant", "read", "workforce", "graphify-adapter"}:
         return {}
     if not policy["valid"]:
@@ -2622,6 +4012,36 @@ def _organization_pretool_guard(
             "ORGANIZATION_OWNERSHIP_NOT_FINAL: the engineering-orchestrator may only communicate and use read-only adapters until ownership is FINAL."
         )
     git_output_paths = classification == "git-output-paths"
+    if classification == "unsafe-git-output":
+        _organization_guard_audit(
+            workforce,
+            binding,
+            policy,
+            event_type="ORGANIZATION_WRITE_DENIED",
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision="DENY",
+            reason=reason,
+            command=command,
+        )
+        return _deny_organization_write(
+            "UNRESOLVED_GIT_OUTPUT_PATH: Git output must target one literal owned project path."
+        )
+    if classification == "unsafe-git-wrapper":
+        _organization_guard_audit(
+            workforce,
+            binding,
+            policy,
+            event_type="ORGANIZATION_WRITE_DENIED",
+            tool_name=tool_name,
+            tool_use_id=payload.get("tool_use_id"),
+            decision="DENY",
+            reason=reason,
+            command=command,
+        )
+        return _deny_organization_write(
+            "UNSAFE_GIT_WRAPPER: Git commands must be invoked directly so ownership and recovery checks remain enforceable."
+        )
     if classification in {"git-write", "git-output-paths"}:
         allowed = binding["alias"] == "release-manager"
         if not allowed:
@@ -2639,25 +4059,56 @@ def _organization_pretool_guard(
             return _deny_organization_write(
                 "GIT_WRITE_FORBIDDEN: only the current release-manager employee may mutate Git state."
             )
-        if classification == "git-write":
-            if not _organization_guard_audit(
+        operation_reason = (
+            _release_git_command_reason(
+                command,
+                project_root=workforce.project_root,
+                policy=policy,
+            )
+            if command is not None and classification == "git-write"
+            else None
+        )
+        if operation_reason is not None:
+            _organization_guard_audit(
                 workforce,
                 binding,
                 policy,
-                event_type="ORGANIZATION_GIT_WRITE_ALLOWED",
+                event_type="ORGANIZATION_WRITE_DENIED",
                 tool_name=tool_name,
                 tool_use_id=payload.get("tool_use_id"),
-                decision="ALLOW",
-                reason=reason,
+                decision="DENY",
+                reason=operation_reason,
                 command=command,
-            ):
-                return _deny_organization_write(
-                    "ORGANIZATION_AUDIT_UNAVAILABLE: Git writes require a durable release audit record."
+            )
+            return _deny_organization_write(
+                "GIT_OPERATION_NOT_APPROVED: " + operation_reason + "."
+            )
+        if classification == "git-write":
+            lease_reason = _release_git_lease_reason(workforce)
+            if lease_reason is not None:
+                _organization_guard_audit(
+                    workforce,
+                    binding,
+                    policy,
+                    event_type="ORGANIZATION_WRITE_DENIED",
+                    tool_name=tool_name,
+                    tool_use_id=payload.get("tool_use_id"),
+                    decision="DENY",
+                    reason=lease_reason,
+                    command=command,
                 )
-            return {}
+                return _deny_organization_write(
+                    "CODE_GIT_WORKTREE_RESERVED: " + lease_reason + "."
+                )
+            return _deny_organization_write(
+                "GIT_BROKER_REQUIRED: v3 employees must use the exact managed Workforce git broker."
+            )
         # A Git output allow decision is not complete until the literal
         # destination also passes system-managed and ownership boundaries.
     if classification == "ambiguous":
+        git_baseline_denial = _code_git_baseline_guard(workforce, binding, policy)
+        if git_baseline_denial is not None:
+            return git_baseline_denial
         recorded = _organization_guard_audit(
             workforce,
             binding,
@@ -2670,6 +4121,22 @@ def _organization_pretool_guard(
             command=command,
         )
         if recorded:
+            if (
+                binding["alias"] in _CODE_ROLE_ALIASES
+                and policy.get("template_version") == 3
+                and payload.get("_agent_workforce_nested_analysis")
+                is not _NESTED_PRETOOL_ANALYSIS
+                and not _record_code_write_inflight(
+                    workforce,
+                    binding,
+                    policy,
+                    payload,
+                    paths=[],
+                )
+            ):
+                return _deny_organization_write(
+                    "CODE_WRITE_INFLIGHT_UNAVAILABLE: code writes require a durable tool-use record before execution."
+                )
             return {}
         return _deny_organization_write(
             "ORGANIZATION_AUDIT_UNAVAILABLE: unresolved script writes cannot proceed without a durable audit record."
@@ -2741,6 +4208,16 @@ def _organization_pretool_guard(
             denied_reason = f"OWNERSHIP_VIOLATION: {path} belongs to {owner}, not {binding['alias']}."
             break
 
+    if denied_reason is None:
+        git_baseline_denial = _code_git_baseline_guard(workforce, binding, policy)
+        if git_baseline_denial is not None:
+            return git_baseline_denial
+
+    if denied_reason is None and git_output_paths and policy.get("template_version") == 3:
+        return _deny_organization_write(
+            "GIT_BROKER_REQUIRED: v3 employees must use the exact managed Workforce git broker."
+        )
+
     decision = (
         "DENY"
         if denied_reason
@@ -2797,6 +4274,23 @@ def _organization_pretool_guard(
         return _deny_organization_write(
             "ORGANIZATION_AUDIT_UNAVAILABLE: DRAFT ownership writes require a durable audit record."
         )
+    if (
+        binding["alias"] in _CODE_ROLE_ALIASES
+        and policy.get("template_version") == 3
+        and (classification == "paths" or classification == "ambiguous")
+        and payload.get("_agent_workforce_nested_analysis")
+        is not _NESTED_PRETOOL_ANALYSIS
+        and not _record_code_write_inflight(
+            workforce,
+            binding,
+            policy,
+            payload,
+            paths=normalized_paths,
+        )
+    ):
+        return _deny_organization_write(
+            "CODE_WRITE_INFLIGHT_UNAVAILABLE: code writes require a durable tool-use record before execution."
+        )
     return {}
 
 
@@ -2830,15 +4324,52 @@ def _organization_unbound_pretool_guard(
             "ORGANIZATION_ROLE_REQUIRED: shell writes and unresolved scripts require a current ACTIVE permanent role identity."
         )
     if normalized_tool == "exec":
-        tool_input = payload.get("tool_input")
-        source = tool_input.get("code") if isinstance(tool_input, dict) else tool_input
-        if isinstance(source, str) and any(
-            marker in source for marker in ("shell_command", "exec_command", "apply_patch")
-        ):
-            return _deny_organization_write(
-                "ORGANIZATION_ROLE_REQUIRED: orchestrated writes require a current ACTIVE permanent role identity."
-            )
+        return _deny_organization_write(
+            "ORGANIZATION_ROLE_REQUIRED: outer exec requires a current ACTIVE permanent role identity and a fully static managed tool plan."
+        )
     return {}
+
+
+def _temporary_v3_pretool_guard(
+    workforce: Workforce,
+    payload: dict[str, Any],
+    binding: dict[str, Any],
+) -> dict[str, Any]:
+    """Keep v3 temporary subagents read-only behind their parent task gateway."""
+
+    policy = _organization_write_policy(workforce)
+    if policy is None or policy.get("template_version") != 3:
+        return {}
+    tool_name_value = payload.get("tool_name")
+    normalized_tool = (
+        tool_name_value.casefold().rsplit(".", 1)[-1]
+        if isinstance(tool_name_value, str)
+        else ""
+    )
+    if normalized_tool in {"bash", "shell", "shell_command", "exec_command", "powershell"}:
+        command = _shell_command(payload)
+        if command is not None:
+            classification, _, _ = _shell_analysis(
+                command, project_root=workforce.project_root
+            )
+            if classification == "read":
+                return {}
+    elif normalized_tool not in {"apply_patch", "exec"}:
+        return {}
+    _organization_guard_audit(
+        workforce,
+        binding,
+        policy,
+        event_type="ORGANIZATION_WRITE_DENIED",
+        tool_name=tool_name_value if isinstance(tool_name_value, str) else "",
+        tool_use_id=payload.get("tool_use_id"),
+        decision="DENY",
+        reason="v3 temporary subagents are read-only and return findings through the parent task gateway",
+        command=_shell_command(payload),
+    )
+    return _deny_organization_write(
+        "TEMPORARY_EMPLOYEE_READ_ONLY: v3 temporary subagents cannot mutate project files, Git, or Workforce state. Return findings to the permanent parent role."
+    )
 
 
 def _device_prepare_allowed(payload: dict[str, Any], *, project_root: Path) -> bool:
@@ -2954,7 +4485,7 @@ def _pretool(
     if binding is None:
         return _organization_unbound_pretool_guard(workforce, payload)
     if binding["kind"] == "TEMP_SUBAGENT":
-        return {}
+        return _temporary_v3_pretool_guard(workforce, payload, binding)
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if isinstance(tool_input, str):
@@ -3198,6 +4729,15 @@ def handle_hook(
             return result
         if event == "PreToolUse":
             return _pretool(workforce, payload, binding, mode=mode)
+        if event == "PostToolUse":
+            tool_use_id = payload.get("tool_use_id")
+            if isinstance(tool_use_id, str) and tool_use_id and len(tool_use_id) <= 512:
+                _clear_code_writes_for_session(
+                    workforce,
+                    binding,
+                    tool_use_id=tool_use_id,
+                )
+            return {"continue": True}
         if event == "SubagentStart":
             result = _subagent_start(workforce, payload)
             _kick(mode, root, launcher)
@@ -3214,6 +4754,7 @@ def handle_hook(
             workforce.reconcile_fast()
             binding = _binding(workforce, session_id)
             if event == "Stop":
+                _clear_code_writes_for_session(workforce, binding)
                 result = _stop(workforce, payload, binding)
                 if result.get("decision") != "block":
                     _kick(mode, root, launcher)

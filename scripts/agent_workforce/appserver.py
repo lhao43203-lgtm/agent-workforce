@@ -304,7 +304,7 @@ class AppServerClient:
                     "clientInfo": {
                         "name": "agent-workforce",
                         "title": "Agent Workforce",
-                        "version": "0.4.0",
+                        "version": "0.5.0",
                     }
                 },
             )
@@ -389,7 +389,7 @@ class AppServerClient:
         cwd: str | os.PathLike[str],
         approval_policy: str = "never",
         model: str | None = None,
-        sandbox: Any = "workspaceWrite",
+        sandbox: Any = "workspace-write",
         extra: Mapping[str, Any] | None = None,
         timeout: float | None = None,
     ) -> Any:

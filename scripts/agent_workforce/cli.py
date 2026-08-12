@@ -14,6 +14,7 @@ from .graphify_adapter import (
     inspect_graphify_runtime,
     public_graphify_runtime_status,
 )
+from .git_broker import run_git_broker
 from .platform_doctor import run_platform_doctor
 from .service import Workforce, WorkforceError
 
@@ -193,6 +194,10 @@ def build_parser() -> argparse.ArgumentParser:
     device_claim.add_argument("role", help="Canonical role ID or alias to claim")
     _add_input_argument(device_claim)
 
+    git_parser = commands.add_parser("git", help="Run the managed v3 Git broker")
+    git_commands = git_parser.add_subparsers(dest="git_command", required=True)
+    git_commands.add_parser("broker", help="Execute one exact Git operation from JSON stdin")
+
     commands.add_parser("doctor", help="Check database health and invariants")
     commands.add_parser("reconcile", help="Repair recoverable incomplete lifecycle work")
 
@@ -249,6 +254,15 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-standard JSON constant: {value}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
 def _json_body(args: argparse.Namespace, stdin: TextIO, *, required: bool = True) -> dict[str, Any]:
     if getattr(args, "input", None):
         text = _read_input_file(args.input)
@@ -261,7 +275,11 @@ def _json_body(args: argparse.Namespace, stdin: TextIO, *, required: bool = True
             return {}
         raise CliError("JSON_BODY_REQUIRED", "A JSON object is required on stdin or via --input")
     try:
-        value = json.loads(text, parse_constant=_reject_json_constant)
+        value = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except json.JSONDecodeError as exc:
         raise CliError(
             "INVALID_JSON_BODY",
@@ -367,6 +385,8 @@ def _requires_session_capability(args: argparse.Namespace) -> bool:
         return args.handoff_command == "prepare"
     if args.command == "history":
         return args.history_command == "show"
+    if args.command == "git":
+        return args.git_command == "broker"
     return False
 
 
@@ -430,8 +450,24 @@ def _dispatch(
     if _is_organization_onboarding_ticket(args):
         ticket_issuer_capability = _session_capability(environ)
     elif _requires_session_capability(args):
-        workforce.authenticate_session(
-            _session_identity(environ), _session_capability(environ)
+        authenticated_session_id = _session_identity(environ)
+        authenticated_session = workforce.authenticate_session(
+            authenticated_session_id, _session_capability(environ)
+        )
+        authenticated_session = {
+            **authenticated_session,
+            "session_id": authenticated_session_id,
+        }
+    else:
+        authenticated_session = None
+
+    if args.command == "git" and args.git_command == "broker":
+        assert authenticated_session is not None
+        body = _json_body(args, stdin)
+        return "GIT_BROKER_COMPLETED", run_git_broker(
+            workforce,
+            identity=authenticated_session,
+            request=body,
         )
 
     if (
@@ -860,6 +896,8 @@ def _service_exit_code(error: WorkforceError) -> int:
         "INVALID_CLAIM_TOKEN",
         "ORGANIZATION_CLAIM_SESSION_MISMATCH",
         "SESSION_ALREADY_BOUND",
+        "GIT_BROKER_ROLE_FORBIDDEN",
+        "GIT_BROKER_OWNERSHIP_VIOLATION",
     }:
         return 3
     if error.code.endswith("_CONFLICT") or error.code.startswith("STALE_") or error.code in {
@@ -869,6 +907,7 @@ def _service_exit_code(error: WorkforceError) -> int:
         "HANDOFF_STALE",
         "INVALID_ROTATION_STATE",
         "INVALID_DELIVERY_STATE",
+        "GIT_BROKER_WORKTREE_RESERVED",
         "ORGANIZATION_ONBOARDING_IN_PROGRESS",
         "ORGANIZATION_BATCH_LOCKED",
         "ORGANIZATION_SLOT_ALREADY_ACTIVE",
@@ -876,7 +915,10 @@ def _service_exit_code(error: WorkforceError) -> int:
         "ORGANIZATION_CLAIM_MISMATCH",
     }:
         return 5
-    return 2 if error.code.startswith("INVALID_") or error.code == "INPUT_TOO_LARGE" else 1
+    return 2 if error.code.startswith("INVALID_") or error.code in {
+        "INPUT_TOO_LARGE",
+        "GIT_BROKER_PATH_INVALID",
+    } else 1
 
 
 def _write_json(stream: TextIO, value: dict[str, Any]) -> None:

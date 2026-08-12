@@ -1,4 +1,4 @@
-AGENT WORKFORCE 0.4.0：新设备 + 全新企业 Web/SaaS 项目开箱说明
+AGENT WORKFORCE 0.5.0：新设备 + 全新企业 Web/SaaS 项目开箱说明
 ================================================================
 
 给新设备上的 Codex：
@@ -9,7 +9,7 @@ AGENT WORKFORCE 0.4.0：新设备 + 全新企业 Web/SaaS 项目开箱说明
 本包用途与边界
 --------------
 
-这是“新设备 + 全新项目”的 Agent Workforce 0.4.0 / schema 9 安装包。全新项目默认采用
+这是“新设备 + 全新项目”的 Agent Workforce 0.5.0 / schema 9 安装包。全新项目默认采用
 历史模板 ID enterprise-web-saas-14 的 version 3：保留 v2 的 15 个永久岗位，并启用严格校验的 Sol/Luna 运行时策略。
 所有 v3 岗位窗口使用 gpt-5.6-sol + ultra（Codex 中文界面最下面、带“更快消耗使用额度”说明的最高档）；六个代码岗位才可按策略使用一个 gpt-5.6-luna + max 任务。
 version 1 和 version 2 模板保持不可变兼容，只有用户明确要求旧组织时才使用。
@@ -19,7 +19,7 @@ version 1 和 version 2 模板保持不可变兼容，只有用户明确要求�
 - 不要自动安装 Graphify、第三方 Skill、Plugin、Hook、MCP 或任何可选依赖。
 - 如果用户要延续旧项目，立即停止本流程，改用 manage-agent-workforce 的离线迁移协议。
 - schema 8 封存项目必须先安装 Agent Workforce 0.1.1，完成全部导入并恢复 ACTIVE，
-  然后再安装 0.3.0 升级到 schema 9，之后才升级到 0.4.0；不得用本包改写旧封存清单。
+  然后再安装 0.3.0 升级到 schema 9，之后才升级到 0.5.0；不得用本包改写旧封存清单。
 
 包内结构与完整性
 ----------------
@@ -27,7 +27,7 @@ version 1 和 version 2 模板保持不可变兼容，只有用户明确要求�
 ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。本文件所在目录就是
 <plugin-root>。至少必须存在：
 
-- .codex-plugin/plugin.json（name=agent-workforce，version=0.4.0）
+- .codex-plugin/plugin.json（name=agent-workforce，version=0.5.0）
 - .codex-plugin/release-integrity.json
 - PORTABLE-MANIFEST.sha256（位于 ZIP 内，用于核对包内文件）
 - hooks/hooks.json
@@ -52,7 +52,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
 阶段 A：安全安装插件
 --------------------
 
-1. 读取 .codex-plugin/plugin.json，确认名称/版本精确为 agent-workforce 0.4.0。
+1. 读取 .codex-plugin/plugin.json，确认名称/版本精确为 agent-workforce 0.5.0。
 2. 执行 python --version，要求 Python 3.11 或更高版本。Python 不存在或版本过低时停止；
    禁止下载、复制或静默安装运行时。
 3. 从 <plugin-root> 执行：
@@ -78,7 +78,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
    codex plugin add agent-workforce@personal --json
    codex plugin list
 
-   plugin add 必须返回 agent-workforce、personal、0.4.0；plugin list 必须显示已安装并启用。
+   plugin add 必须返回 agent-workforce、personal、0.5.0；plugin list 必须显示已安装并启用。
    codex 不可用时停止并告诉用户从 Personal 插件源安装/刷新，不得硬编码旧设备 codex.exe。
 8. 告诉用户完成下面三项人工步骤，然后停止安装阶段：
 
@@ -130,10 +130,14 @@ Codex 不得代替用户批准 Hook 信任。
    session capability 和精确 acceptance 调用 role claim-template；不得继承其他对话。
    v3 所有岗位窗口必须使用可见且精确支持的 gpt-5.6-sol + ultra；六个代码岗位
    frontend-engineer、backend-engineer、data-engineer、platform-engineer、
-   qa-automation-engineer、site-reliability-engineer 才注入 execute-sol-luna-work。
-   engineering-orchestrator 只注入 orchestrate-workforce-skills；其余岗位只注入 manage。
-   六个代码岗位委派前，父 Sol 还必须核验当前 gpt-5.6-sol/ultra 身份和精确的
-   gpt-5.6-luna/max 可用性；缺失时保持持久 PENDING/DEGRADED，绝不回退到其他模型或 effort。
+   qa-automation-engineer、site-reliability-engineer 注入
+   $agent-workforce:manage-agent-workforce + $agent-workforce:execute-sol-luna-work。
+   engineering-orchestrator 注入
+   $agent-workforce:manage-agent-workforce + $agent-workforce:orchestrate-workforce-skills；
+   其余岗位只注入 $agent-workforce:manage-agent-workforce。
+   六个代码岗位先由父 Sol 分类；只有冻结、单一所有权且可 Git 隔离的任务才探测精确的
+   gpt-5.6-luna/max。Luna 不可用时仅委派 DEGRADED，原岗位继续 SOL_DIRECT；平台可能已创建
+   任务但响应不明时，才让该创建动作 PENDING 并先解析唯一身份，绝不替换模型或重复创建。
    父 Sol 只更新既有 Workforce task：检查点记录 execution_class、分类理由、
    implementation-contract SHA-256、threadId/hostId（仅返回 clientThreadId 时先解析）、
    对 staged/unstaged/untracked 内容敏感的基线指纹、handoff 状态、repair round、真实测试结果
@@ -161,10 +165,9 @@ Codex 不得代替用户批准 Hook 信任。
 --------------------
 
 - 用户可把口语化网站/SaaS 思路交给 $agent-workforce:orchestrate-workforce-skills。
-- 编排师先建立 fixed-snapshot 决策依赖树，每轮只问一个当前已解锁且影响最大的
-  问题，同时给出推荐答案和理由；事实只用只读工具自行核验，不派 subagent 查事实。
-  在用户明确确认 shared understanding 前，只能维护 DRAFT intake，禁止实现路由；确认后
-  才能转换为既有编排契约并按 role_id 推荐路由。
+- 编排师先建立 fixed-snapshot 决策依赖树，每个用户回合最多问一个当前已解锁且影响最大的
+  问题，同时给出推荐答案和理由；同一逻辑请求最多三个澄清回合。高风险未知继续阻断，其他
+  未知写成可逆假设。用户已给具体方案和验收时视为已确认；安全可逆的最小 P0 不等无关分支。
 - 研发编排师只起草 DRAFT：目标、范围、不做事项、TBD、验收、垂直工作流、依赖、岗位、
   Skill 建议、风险和 Graphify 状态；不能代替产品、架构、安全、QA 或发布岗位审批。
 - 研发编排师按 role_id 发 SKILL_RECOMMENDATION；接收岗位创建自己的 task_id、ACK 并独立
@@ -183,7 +186,12 @@ Codex 不得代替用户批准 Hook 信任。
 - version 2 或 version 3 的 ownership 未 FINAL 前，研发编排师只能对话/发消息，不能写 capabilities/**
   或 graphify-out/**。
 - 可可靠解析的越权写入由 Hook 拒绝；模糊脚本副作用只记审计，交 release-manager 复核。
-- 只有 release-manager 可执行 Git 暂存、提交、合并、标签和生产发布。
+- 只有 release-manager 可通过 capability-scoped managed Git Broker 请求受控 Git mutation 和恢复；v3 的 direct/wrapped Git 一律拒绝。v0.5 只支持 INIT、ADD_PATHS、证据绑定的 COMMIT/REVERT 与证明式 RECOVER；merge、tag、push、切换分支及其他操作保持 BLOCKED。
+- v3 六个代码岗第一次写入前必须有 active durable task 和干净、已提交、命名分支 Git 基线；
+  共享项目根同一时刻最多一个 active code-writer task。任务终结后才由 release-manager 创建新的
+  可恢复检查点/HEAD；代码岗只能通过 Broker 对自己的路径读取 status/diff。Luna 隔离工作树单独计算，不增加共享根写者。
+- 父 Sol 必须基于真实 diff 核验所有权、依赖清单与锁文件、真实符号/API、无占位/跳过检查，
+  并独立运行 git diff --check、typecheck、build 和测试；员工或 Luna 的口头完成不算证据。
 - 生产发布需 QA、安全、平台、SRE 放行；适用时追加合规/文档放行，并始终需要用户对精确
   task_id 与发布清单哈希的一次性明确批准。
 
@@ -203,7 +211,7 @@ ownership 条目；只通过既有 approval/sync 协议切换模板指针/手册
 --------------------------
 
 请完整读取 START_HERE_NEW_DEVICE.txt。
-安装并校验 Agent Workforce 0.4.0。
+安装并校验 Agent Workforce 0.5.0。
 在当前项目执行 init、doctor，并 bootstrap
 enterprise-web-saas-14 version 3。
 不要自动安装任何可选依赖，先报告需要我批准的项目。
@@ -217,7 +225,7 @@ role_id、current employee_id、缺岗数、ownership 状态和 Graphify optiona
 
 只有以下条件全部满足，才能报告“企业组织已就绪”：
 
-- 0.4.0 关键文件和发布清单哈希通过，Personal 插件已安装并启用。
+- 0.5.0 关键文件和发布清单哈希通过，Personal 插件已安装并启用。
 - 用户已重启 Codex Desktop，并在新任务中审查/信任 Hooks。
 - 项目 init 成功，数据库 schema 为 9，doctor 已报告真实核心和可选能力状态。
 - enterprise-web-saas-14 version 3 快照已保存，受管 AGENTS.md 章节哈希有效。

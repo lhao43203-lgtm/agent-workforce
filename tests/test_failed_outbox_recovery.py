@@ -61,6 +61,25 @@ class FailedOutboxRecoveryTests(unittest.TestCase):
         self.assertEqual(reconciled["retried_failed_outbox"], [])
         self.assertEqual(self.workforce.count_audit_events("FAILED_OUTBOX_RETRIED"), 0)
 
+    def test_reconcile_requeues_legacy_workspace_write_enum_failure(self):
+        failed = self._failed_wake(
+            {
+                "code": "APP_SERVER_REMOTE_ERROR",
+                "message": (
+                    "Invalid request: unknown variant `workspaceWrite`, expected one of "
+                    "`read-only`, `workspace-write`, `danger-full-access`"
+                ),
+                "retryable": False,
+            }
+        )
+
+        reconciled = self.workforce.reconcile()
+        current = self.workforce.outbox_status(failed["action_id"])
+
+        self.assertEqual(current["status"], "PENDING")
+        self.assertEqual(reconciled["retried_failed_outbox"], [failed["action_id"]])
+        self.assertEqual(self.workforce.count_audit_events("FAILED_OUTBOX_RETRIED"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

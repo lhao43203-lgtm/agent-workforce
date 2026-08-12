@@ -31,6 +31,7 @@ MAX_HANDBOOK_BYTES = 1_048_576
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_BODY_CHARS = 100_000
 MAX_STATE_JSON_BYTES = 1_048_576
+MAX_NEXT_ACTION_CHARS = 4_096
 MAX_COMMAND_ID_CHARS = 256
 MESSAGE_LEASE_SECONDS = 300
 CONTINUATION_HOLD_AT = "9999-12-31T23:59:59.999999Z"
@@ -8986,6 +8987,261 @@ class Workforce:
                 received.append(item)
         return received
 
+    @staticmethod
+    def _current_organization_template_version(
+        connection: sqlite3.Connection,
+    ) -> int | None:
+        row = connection.execute(
+            """
+            SELECT version.template_version
+            FROM project_organization AS project
+            JOIN organizations AS organization
+              ON organization.organization_id = project.organization_id
+            JOIN organization_versions AS version
+              ON version.organization_id = organization.organization_id
+             AND version.organization_version = organization.current_organization_version
+            WHERE project.singleton_id = 1
+            """
+        ).fetchone()
+        return int(row["template_version"]) if row is not None else None
+
+    @staticmethod
+    def _validate_v3_work_request_envelope(
+        connection: sqlite3.Connection,
+        *,
+        delivery: sqlite3.Row,
+        message_body: dict[str, Any],
+    ) -> None:
+        schema_version = message_body.get("schema_version")
+        if type(schema_version) is not int or schema_version != 1:
+            raise WorkforceError(
+                "WORK_REQUEST_SCHEMA_INVALID",
+                "A v3 WORK_REQUEST must declare schema_version 1",
+            )
+        sender_role_id = message_body.get("sender_role_id")
+        if sender_role_id != delivery["message_sender_role_id"]:
+            raise WorkforceError(
+                "WORK_REQUEST_SENDER_MISMATCH",
+                "The WORK_REQUEST sender_role_id does not match its durable message envelope",
+            )
+        request_id = message_body.get("request_id")
+        if (
+            not isinstance(request_id, str)
+            or not request_id.strip()
+            or len(request_id) > 256
+            or re.search(r"[\x00-\x1f]", request_id)
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_SCHEMA_INVALID",
+                "A v3 WORK_REQUEST needs a bounded non-empty request_id",
+            )
+        source_task_id = message_body.get("source_task_id")
+        if (
+            not isinstance(source_task_id, str)
+            or source_task_id != delivery["message_task_id"]
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_SOURCE_TASK_MISMATCH",
+                "The WORK_REQUEST source_task_id does not match its durable message envelope",
+            )
+        source_task = connection.execute(
+            "SELECT owner_role_id FROM tasks WHERE task_id = ?", (source_task_id,)
+        ).fetchone()
+        if (
+            source_task is None
+            or source_task["owner_role_id"] != delivery["message_sender_role_id"]
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_SOURCE_TASK_INVALID",
+                "The WORK_REQUEST source task must exist and belong to its durable sender role",
+            )
+        objective = message_body.get("objective")
+        if (
+            not isinstance(objective, str)
+            or not objective.strip()
+            or len(objective) > MAX_OBJECTIVE_CHARS
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_OBJECTIVE_INVALID",
+                "A v3 WORK_REQUEST needs a bounded non-empty objective",
+            )
+        acceptance = message_body.get("acceptance_criteria")
+        if (
+            not isinstance(acceptance, list)
+            or not acceptance
+            or not all(isinstance(item, str) and item.strip() for item in acceptance)
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_ACCEPTANCE_INVALID",
+                "A v3 WORK_REQUEST needs non-empty acceptance_criteria strings",
+            )
+        approvals = message_body.get("required_approvals")
+        if not isinstance(approvals, list):
+            raise WorkforceError(
+                "WORK_REQUEST_APPROVALS_INVALID",
+                "A v3 WORK_REQUEST required_approvals field must be an array",
+            )
+        seen_approvals: set[tuple[str, str]] = set()
+        for approval in approvals:
+            if not isinstance(approval, dict) or set(approval) != {"gate", "phase", "reason"}:
+                raise WorkforceError(
+                    "WORK_REQUEST_APPROVALS_INVALID",
+                    "Each required approval needs exactly gate, phase, and reason",
+                )
+            gate = approval.get("gate")
+            phase = approval.get("phase")
+            reason = approval.get("reason")
+            if (
+                not isinstance(gate, str)
+                or not gate.strip()
+                or phase not in {"IMPLEMENTATION", "RELEASE"}
+                or not isinstance(reason, str)
+                or not reason.strip()
+            ):
+                raise WorkforceError(
+                    "WORK_REQUEST_APPROVALS_INVALID",
+                    "Each required approval needs a non-empty gate/reason and a known phase",
+                )
+            approval_key = (gate.strip().casefold(), phase)
+            if approval_key in seen_approvals:
+                raise WorkforceError(
+                    "WORK_REQUEST_APPROVALS_INVALID",
+                    "A required approval gate/phase pair cannot be duplicated",
+                )
+            seen_approvals.add(approval_key)
+
+    @staticmethod
+    def _validate_v3_work_request_task_binding(
+        connection: sqlite3.Connection,
+        *,
+        recipient: sqlite3.Row,
+        message_id: str,
+        message_body: dict[str, Any],
+        result: dict[str, Any],
+        receiver_task: sqlite3.Row,
+    ) -> None:
+        command_id = f"work-request-task:{message_id}"
+        binding = connection.execute(
+            """
+            SELECT command_type, payload_hash, result_json, task_id
+            FROM command_results
+            WHERE actor_role_id = ? AND command_id = ?
+            """,
+            (recipient["role_id"], command_id),
+        ).fetchone()
+        expected_payload_hash = content_hash(
+            {
+                "objective": message_body["objective"].strip(),
+                "acceptance_criteria": message_body["acceptance_criteria"],
+                "status": "IN_PROGRESS",
+            }
+        )
+        if (
+            binding is None
+            or binding["command_type"] != "TASK_CREATE"
+            or binding["task_id"] != receiver_task["task_id"]
+            or binding["payload_hash"] != expected_payload_hash
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_TASK_BINDING_REQUIRED",
+                "The receiving task must be created or recovered by the stable message command_id",
+                details={"command_id": command_id},
+            )
+        try:
+            binding_result = json.loads(binding["result_json"])
+        except (TypeError, json.JSONDecodeError):
+            binding_result = None
+        if (
+            not isinstance(binding_result, dict)
+            or binding_result.get("task_id") != receiver_task["task_id"]
+            or binding_result.get("objective") != message_body["objective"].strip()
+            or binding_result.get("acceptance_criteria")
+            != message_body["acceptance_criteria"]
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_TASK_BINDING_REQUIRED",
+                "The stable receiving task command result does not match the request contract",
+                details={"command_id": command_id},
+            )
+        conflicting = connection.execute(
+            """
+            SELECT command_id FROM command_results
+            WHERE actor_role_id = ? AND task_id = ?
+              AND command_id LIKE 'work-request-task:%' AND command_id != ?
+            ORDER BY command_id
+            """,
+            (recipient["role_id"], receiver_task["task_id"], command_id),
+        ).fetchall()
+        if conflicting:
+            raise WorkforceError(
+                "WORK_REQUEST_TASK_BINDING_CONFLICT",
+                "One receiving task is bound to more than one WORK_REQUEST message",
+                details={
+                    "task_id": receiver_task["task_id"],
+                    "command_ids": [command_id, *[row["command_id"] for row in conflicting]],
+                },
+            )
+
+        task_status = receiver_task["status"]
+        if task_status != "IN_PROGRESS":
+            raise WorkforceError(
+                "WORK_REQUEST_INITIAL_STATUS_REQUIRED",
+                "The first v3 WORK_REQUEST ACK requires an IN_PROGRESS receiving task; only CONTINUE_TASK may reach a terminal state",
+            )
+        if result.get("status") != task_status:
+            raise WorkforceError(
+                "WORK_REQUEST_STATUS_MISMATCH",
+                "The ACK result status must equal the receiving task's current status",
+            )
+
+        checkpoint_command_id = f"work-request-checkpoint:{message_id}"
+        checkpoint_binding = connection.execute(
+            """
+            SELECT command_type, result_json, task_id
+            FROM command_results
+            WHERE actor_role_id = ? AND command_id = ?
+            """,
+            (recipient["role_id"], checkpoint_command_id),
+        ).fetchone()
+        try:
+            checkpoint_result = (
+                json.loads(checkpoint_binding["result_json"])
+                if checkpoint_binding is not None
+                else None
+            )
+        except (TypeError, json.JSONDecodeError):
+            checkpoint_result = None
+        checkpoint = receiver_task["checkpoint"]
+        if (
+            checkpoint_binding is None
+            or checkpoint_binding["command_type"] != "TASK_UPDATE"
+            or checkpoint_binding["task_id"] != receiver_task["task_id"]
+            or not isinstance(checkpoint_result, dict)
+            or checkpoint_result.get("task_id") != receiver_task["task_id"]
+            or checkpoint_result.get("version") != receiver_task["version"]
+            or checkpoint_result.get("status") != "IN_PROGRESS"
+            or not isinstance(checkpoint, str)
+            or not checkpoint.strip()
+            or checkpoint_result.get("checkpoint") != checkpoint
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED",
+                "The initial non-empty checkpoint must be the current result of the stable message checkpoint command_id",
+                details={"command_id": checkpoint_command_id},
+            )
+        next_action = result.get("next_action")
+        if not isinstance(next_action, str) or not next_action.strip():
+            raise WorkforceError(
+                "WORK_REQUEST_NEXT_ACTION_REQUIRED",
+                "An IN_PROGRESS v3 WORK_REQUEST ACK needs one exact next action",
+            )
+        if len(next_action) > MAX_NEXT_ACTION_CHARS:
+            raise WorkforceError(
+                "WORK_REQUEST_NEXT_ACTION_TOO_LARGE",
+                "A WORK_REQUEST next_action exceeds the bounded continuation prompt limit",
+                details={"max_chars": MAX_NEXT_ACTION_CHARS},
+            )
+
     def ack_message(
         self,
         *,
@@ -8998,14 +9254,25 @@ class Workforce:
         handler = handler.strip()
         if not handler:
             raise WorkforceError("INVALID_HANDLER", "handler is required")
+        if not isinstance(result, dict):
+            raise WorkforceError("INVALID_ACK_RESULT", "result must be a JSON object")
         database = self._db()
         result_json = json_dumps(result)
+        if len(result_json.encode("utf-8")) > MAX_STATE_JSON_BYTES:
+            raise WorkforceError(
+                "MESSAGE_ACK_RESULT_TOO_LARGE",
+                "The acknowledgement result exceeds the bounded durable-state limit",
+                details={"max_bytes": MAX_STATE_JSON_BYTES},
+            )
         now = utc_now()
         with database.immediate() as connection:
             recipient = self._employee_for_session(connection, session_id)
             delivery = connection.execute(
                 """
-                SELECT d.*, m.status AS message_status, m.body AS message_body
+                SELECT d.*, m.status AS message_status, m.body AS message_body,
+                       m.sender_role_id AS message_sender_role_id,
+                       m.sender_employee_id AS message_sender_employee_id,
+                       m.task_id AS message_task_id
                 FROM message_deliveries d JOIN messages m ON m.message_id = d.message_id
                 WHERE d.message_id = ? AND d.recipient_role_id = ?
                 """,
@@ -9018,11 +9285,35 @@ class Workforce:
             if delivery["attempt_token"] != attempt_token:
                 raise WorkforceError("INVALID_ATTEMPT_TOKEN", "The delivery attempt token does not match")
 
+            consumed = connection.execute(
+                """
+                SELECT result_json FROM consumed_messages
+                WHERE recipient_role_id = ? AND handler = ? AND message_id = ?
+                """,
+                (recipient["role_id"], handler, message_id),
+            ).fetchone()
+            if consumed is not None:
+                if consumed["result_json"] != result_json:
+                    raise WorkforceError(
+                        "IDEMPOTENCY_CONFLICT",
+                        "The message was already consumed with a different result",
+                    )
+                return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
+
             try:
                 message_body = json.loads(delivery["message_body"])
             except (TypeError, json.JSONDecodeError):
                 message_body = None
+            result_task_id: str | None = None
+            receiver_task = None
+            template_version = self._current_organization_template_version(connection)
             if isinstance(message_body, dict) and message_body.get("kind") == "WORK_REQUEST":
+                if template_version == 3:
+                    self._validate_v3_work_request_envelope(
+                        connection,
+                        delivery=delivery,
+                        message_body=message_body,
+                    )
                 request_id = message_body.get("request_id")
                 result_task_id = result.get("task_id") if isinstance(result, dict) else None
                 if (
@@ -9039,7 +9330,9 @@ class Workforce:
                     )
                 receiver_task = connection.execute(
                     """
-                    SELECT owner_role_id, current_employee_id
+                    SELECT task_id, objective, acceptance_json, owner_role_id,
+                           current_employee_id, status, version, checkpoint,
+                           artifacts_json, verification_json
                     FROM tasks WHERE task_id = ?
                     """,
                     (result_task_id,),
@@ -9053,21 +9346,16 @@ class Workforce:
                         "WORK_REQUEST_TASK_REQUIRED",
                         "The returned task_id must be owned by the current receiving employee",
                     )
-
-            consumed = connection.execute(
-                """
-                SELECT result_json FROM consumed_messages
-                WHERE recipient_role_id = ? AND handler = ? AND message_id = ?
-                """,
-                (recipient["role_id"], handler, message_id),
-            ).fetchone()
-            if consumed is not None:
-                if consumed["result_json"] != result_json:
-                    raise WorkforceError(
-                        "IDEMPOTENCY_CONFLICT",
-                        "The message was already consumed with a different result",
+                if template_version == 3:
+                    self._validate_v3_work_request_task_binding(
+                        connection,
+                        recipient=recipient,
+                        message_id=message_id,
+                        message_body=message_body,
+                        result=result,
+                        receiver_task=receiver_task,
                     )
-                return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
+
             if delivery["status"] != "DELIVERED":
                 raise WorkforceError("INVALID_DELIVERY_STATE", "The message is not awaiting acknowledgement")
             if delivery["lease_until"] is None or delivery["lease_until"] <= now:
@@ -9116,10 +9404,44 @@ class Workforce:
                 """,
                 (now, message_id),
             )
+            if (
+                isinstance(message_body, dict)
+                and message_body.get("kind") == "WORK_REQUEST"
+                and receiver_task is not None
+                and template_version == 3
+                and receiver_task["status"] == "IN_PROGRESS"
+            ):
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO outbox_actions(
+                        action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                        status, available_at, created_at, updated_at
+                    ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'PENDING', ?, ?, ?)
+                    """,
+                    (
+                        new_id("action"),
+                        result_task_id,
+                        f"continue-task:{message_id}",
+                        json_dumps(
+                            {
+                                "task_id": result_task_id,
+                                "message_id": message_id,
+                                "recipient_role_id": recipient["role_id"],
+                                "next_action": result["next_action"].strip(),
+                                "baseline_task_version": receiver_task["version"],
+                                "baseline_checkpoint": receiver_task["checkpoint"],
+                            }
+                        ),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
             return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
 
     def message_status(self, message_id: str) -> dict[str, Any]:
-        row = self._db().connection.execute(
+        connection = self._db().connection
+        row = connection.execute(
             """
             SELECT m.*, d.status AS delivery_status, d.attempt_count,
                    d.leased_employee_id, d.attempt_token, d.lease_until
@@ -9131,7 +9453,24 @@ class Workforce:
         ).fetchone()
         if row is None:
             raise WorkforceError("MESSAGE_NOT_FOUND", f"Unknown message: {message_id}")
-        return dict(row)
+        result = dict(row)
+        consumed = connection.execute(
+            """
+            SELECT handler, result_json, consumed_at
+            FROM consumed_messages WHERE message_id = ?
+            ORDER BY consumed_at, handler LIMIT 1
+            """,
+            (message_id,),
+        ).fetchone()
+        if consumed is not None:
+            result["ack_handler"] = consumed["handler"]
+            result["ack_result"] = json.loads(consumed["result_json"])
+            result["ack_consumed_at"] = consumed["consumed_at"]
+        else:
+            result["ack_handler"] = None
+            result["ack_result"] = None
+            result["ack_consumed_at"] = None
+        return result
 
     def force_replace_for_test(
         self,
@@ -9947,6 +10286,22 @@ class Workforce:
             """
         ).fetchall()
         violations.extend({"code": "ACK_LEDGER", **dict(row)} for row in ack_mismatches)
+        if self._current_organization_template_version(connection) == 3:
+            work_request_bindings = self._acked_work_request_bindings(connection)
+            bound_by_task: dict[str, list[str]] = {}
+            for binding in work_request_bindings:
+                bound_by_task.setdefault(binding["task_id"], []).append(
+                    binding["message_id"]
+                )
+            violations.extend(
+                {
+                    "code": "WORK_REQUEST_TASK_BINDING_CONFLICT",
+                    "task_id": task_id,
+                    "message_ids": sorted(set(message_ids)),
+                }
+                for task_id, message_ids in sorted(bound_by_task.items())
+                if len(set(message_ids)) > 1
+            )
         duplicate_active = connection.execute(
             """
             SELECT role_id, COUNT(*) AS active_count FROM employees
@@ -10037,6 +10392,233 @@ class Workforce:
             ),
         }
 
+    @staticmethod
+    def _acked_work_request_bindings(
+        connection: sqlite3.Connection,
+    ) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            """
+            SELECT message.message_id, message.recipient_role_id, message.body,
+                   consumed.result_json
+            FROM messages AS message
+            JOIN consumed_messages AS consumed
+              ON consumed.message_id = message.message_id
+             AND consumed.recipient_role_id = message.recipient_role_id
+            WHERE message.status = 'ACKED'
+            ORDER BY message.created_at, message.message_id, consumed.handler
+            """
+        ).fetchall()
+        bindings: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                body = json.loads(row["body"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(body, dict) or body.get("kind") != "WORK_REQUEST":
+                continue
+            raw_result = row["result_json"]
+            if (
+                not isinstance(raw_result, str)
+                or len(raw_result.encode("utf-8")) > MAX_STATE_JSON_BYTES
+            ):
+                bindings.append(
+                    {
+                        "message_id": row["message_id"],
+                        "recipient_role_id": row["recipient_role_id"],
+                        "invalid_error": WorkforceError(
+                            "MESSAGE_ACK_RESULT_TOO_LARGE",
+                            "A legacy acknowledgement is too large to resume safely",
+                            retryable=False,
+                            details={"max_bytes": MAX_STATE_JSON_BYTES},
+                        ).as_dict(),
+                    }
+                )
+                continue
+            try:
+                result = json.loads(raw_result)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(result, dict):
+                continue
+            task_id = result.get("task_id")
+            if not isinstance(task_id, str):
+                continue
+            task = connection.execute(
+                "SELECT task_id, owner_role_id, status, version, checkpoint "
+                "FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if task is None or task["owner_role_id"] != row["recipient_role_id"]:
+                continue
+            next_action = result.get("next_action")
+            if isinstance(next_action, str) and len(next_action) > MAX_NEXT_ACTION_CHARS:
+                bindings.append(
+                    {
+                        "message_id": row["message_id"],
+                        "recipient_role_id": row["recipient_role_id"],
+                        "task_id": task_id,
+                        "invalid_error": WorkforceError(
+                            "WORK_REQUEST_NEXT_ACTION_TOO_LARGE",
+                            "A legacy next_action is too large to resume safely",
+                            retryable=False,
+                            details={"max_chars": MAX_NEXT_ACTION_CHARS},
+                        ).as_dict(),
+                    }
+                )
+                continue
+            bindings.append(
+                {
+                    "message_id": row["message_id"],
+                    "recipient_role_id": row["recipient_role_id"],
+                    "task_id": task_id,
+                    "task_status": task["status"],
+                    "ack_status": result.get("status"),
+                    "baseline_task_version": task["version"],
+                    "baseline_checkpoint": task["checkpoint"],
+                    "next_action": (
+                        next_action.strip()
+                        if isinstance(next_action, str) and next_action.strip()
+                        else "Resume the exact task from its durable checkpoint."
+                    ),
+                }
+            )
+        return bindings
+
+    def _reconcile_v3_work_request_continuations(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now: str,
+    ) -> tuple[list[str], list[str]]:
+        if self._current_organization_template_version(connection) != 3:
+            return [], []
+        all_bindings = self._acked_work_request_bindings(connection)
+        failed: list[str] = []
+        for binding in all_bindings:
+            invalid_error = binding.get("invalid_error")
+            if not isinstance(invalid_error, dict):
+                continue
+            aggregate_id = binding.get("task_id") or binding["message_id"]
+            payload = {
+                "message_id": binding["message_id"],
+                "recipient_role_id": binding["recipient_role_id"],
+            }
+            if isinstance(binding.get("task_id"), str):
+                payload["task_id"] = binding["task_id"]
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO outbox_actions(
+                    action_id, action_type, aggregate_id, idempotency_key,
+                    payload_json, status, available_at, last_error_json,
+                    created_at, updated_at
+                ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'FAILED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("action"),
+                    aggregate_id,
+                    f"continue-task:{binding['message_id']}",
+                    json_dumps(payload),
+                    now,
+                    json_dumps(invalid_error),
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'FAILED', lease_token = NULL, lease_until = NULL,
+                    last_error_json = ?, updated_at = ?
+                WHERE action_type = 'CONTINUE_TASK' AND idempotency_key = ?
+                """,
+                (
+                    json_dumps(invalid_error),
+                    now,
+                    f"continue-task:{binding['message_id']}",
+                ),
+            )
+            failed.append(binding["message_id"])
+
+        bindings = [
+            item
+            for item in all_bindings
+            if "invalid_error" not in item
+            if item["task_status"] == "IN_PROGRESS"
+            and item["ack_status"] == "IN_PROGRESS"
+        ]
+        by_task: dict[str, list[dict[str, Any]]] = {}
+        for binding in bindings:
+            by_task.setdefault(binding["task_id"], []).append(binding)
+
+        backfilled: list[str] = []
+        for task_id, task_bindings in sorted(by_task.items()):
+            message_ids = sorted({item["message_id"] for item in task_bindings})
+            if len(message_ids) > 1:
+                failure = WorkforceError(
+                    "WORK_REQUEST_TASK_BINDING_CONFLICT",
+                    "One IN_PROGRESS receiving task is bound to multiple acknowledged WORK_REQUEST messages",
+                    retryable=False,
+                    details={"task_id": task_id, "message_ids": message_ids},
+                ).as_dict()
+                for binding in task_bindings:
+                    action_id = new_id("action")
+                    connection.execute(
+                        """
+                        INSERT OR IGNORE INTO outbox_actions(
+                            action_id, action_type, aggregate_id, idempotency_key,
+                            payload_json, status, available_at, last_error_json,
+                            created_at, updated_at
+                        ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'FAILED', ?, ?, ?, ?)
+                        """,
+                        (
+                            action_id,
+                            task_id,
+                            f"continue-task:{binding['message_id']}",
+                            json_dumps(binding),
+                            now,
+                            json_dumps(failure),
+                            now,
+                            now,
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE outbox_actions
+                        SET status = 'FAILED', lease_token = NULL, lease_until = NULL,
+                            last_error_json = ?, updated_at = ?
+                        WHERE action_type = 'CONTINUE_TASK' AND idempotency_key = ?
+                        """,
+                        (
+                            json_dumps(failure),
+                            now,
+                            f"continue-task:{binding['message_id']}",
+                        ),
+                    )
+                failed.extend(message_ids)
+                continue
+
+            binding = task_bindings[0]
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO outbox_actions(
+                    action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                    status, available_at, created_at, updated_at
+                ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'PENDING', ?, ?, ?)
+                """,
+                (
+                    new_id("action"),
+                    task_id,
+                    f"continue-task:{binding['message_id']}",
+                    json_dumps(binding),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] == 1:
+                backfilled.append(binding["message_id"])
+        return sorted(backfilled), sorted(set(failed))
+
     def reconcile_fast(self) -> dict[str, Any]:
         """Recover only expiring ledgers; safe for latency-bounded lifecycle Hooks."""
 
@@ -10078,6 +10660,12 @@ class Workforce:
             reclaimed_organization_slots = self._reclaim_expired_organization_candidates(
                 connection, now=now
             )
+            (
+                backfilled_task_continuations,
+                failed_task_continuations,
+            ) = self._reconcile_v3_work_request_continuations(
+                connection, now=now
+            )
             retried_failed_outbox: list[str] = []
             failed_actions = connection.execute(
                 "SELECT action_id, last_error_json FROM outbox_actions WHERE status = 'FAILED'"
@@ -10116,9 +10704,14 @@ class Workforce:
                 }
                 externally_recoverable = bool(failure.get("retryable")) or code in recoverable_codes
                 if code == "APP_SERVER_REMOTE_ERROR" and isinstance(message, str):
-                    externally_recoverable = externally_recoverable or any(
-                        token in message.casefold() for token in remote_recovery_tokens
+                    normalized_message = message.casefold()
+                    legacy_workspace_write_enum = (
+                        "unknown variant `workspacewrite`" in normalized_message
+                        and "`workspace-write`" in normalized_message
                     )
+                    externally_recoverable = externally_recoverable or any(
+                        token in normalized_message for token in remote_recovery_tokens
+                    ) or legacy_workspace_write_enum
                 if not externally_recoverable:
                     continue
                 connection.execute(
@@ -10286,6 +10879,8 @@ class Workforce:
             "invalid_archives": invalid_archives,
             "requeued_messages": requeued_messages,
             "reclaimed_organization_slots": reclaimed_organization_slots,
+            "backfilled_task_continuations": backfilled_task_continuations,
+            "failed_task_continuations": failed_task_continuations,
             "retried_failed_outbox": retried_failed_outbox,
             "repaired_organization_files": sorted(set(organization_repairs)),
             "organization_derived_file_issues": remaining_derived_issues,

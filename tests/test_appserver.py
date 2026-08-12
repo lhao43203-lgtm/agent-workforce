@@ -250,7 +250,7 @@ class AppServerClientTests(unittest.TestCase):
                 if message.get("method") == "initialize"
             )
             self.assertEqual(
-                initialize_request["params"]["clientInfo"]["version"], "0.4.0"
+                initialize_request["params"]["clientInfo"]["version"], "0.5.0"
             )
         finally:
             client.close()
@@ -558,7 +558,7 @@ class CodexPlatformAdapterTests(unittest.TestCase):
                 {
                     "cwd": str(Path(".").resolve()),
                     "approvalPolicy": "never",
-                    "sandbox": "workspaceWrite",
+                    "sandbox": "workspace-write",
                 },
             )
             self.assertEqual(
@@ -568,6 +568,28 @@ class CodexPlatformAdapterTests(unittest.TestCase):
                     "input": [{"type": "text", "text": "continue"}],
                 },
             )
+        finally:
+            client.close()
+
+    def test_thread_start_defaults_to_app_server_workspace_write_enum(self):
+        def handler(process, message):
+            if message.get("method") == "initialize":
+                _initialize_handler(process, message)
+            elif message.get("method") == "thread/start":
+                process.stdout.feed_json({"id": message["id"], "result": {}})
+
+        factory, holder = _factory_for(handler)
+        client = AppServerClient("fake-codex", process_factory=factory, request_timeout=1)
+        try:
+            client.start()
+            client.thread_start(cwd=".")
+
+            thread_start = next(
+                message
+                for message in holder["process"].stdin.messages
+                if message.get("method") == "thread/start"
+            )
+            self.assertEqual(thread_start["params"]["sandbox"], "workspace-write")
         finally:
             client.close()
 

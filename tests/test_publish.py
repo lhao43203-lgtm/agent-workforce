@@ -16,6 +16,7 @@ from publish_plugin import PublishError, publish, verify_mirror
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+GIT_BROKER_PATH = "scripts/agent_workforce/git_broker.py"
 
 
 def _sha256(path: Path) -> str:
@@ -155,6 +156,42 @@ class SafePublisherTests(unittest.TestCase):
         )
 
         self.refresh_v030_release_integrity()
+
+    def make_v050_source(self) -> None:
+        shutil.rmtree(self.source)
+        shutil.copytree(
+            PLUGIN_ROOT,
+            self.source,
+            ignore=shutil.ignore_patterns(
+                ".git",
+                ".agent-workforce",
+                "__pycache__",
+                ".pytest_cache",
+                ".coverage",
+            ),
+        )
+        integrity_paths = (
+            publish_plugin.V040_INTEGRITY_PATHS
+            | publish_plugin._skill_integrity_paths(
+                self.source,
+                expected_inventory=publish_plugin.V040_INTEGRITY_PATHS,
+            )
+        )
+        (self.source / ".codex-plugin" / "release-integrity.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "plugin_name": "agent-workforce",
+                    "plugin_version": "0.5.0",
+                    "files": {
+                        relative: _sha256(self.source / relative)
+                        for relative in sorted(integrity_paths)
+                    },
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
 
     def refresh_v030_release_integrity(self) -> None:
         integrity_paths = (
@@ -342,9 +379,38 @@ class SafePublisherTests(unittest.TestCase):
         self.assertTrue(verify_mirror(self.target)["valid"])
 
     def test_repository_v030_source_contract_is_valid(self):
+        self.assertIn(GIT_BROKER_PATH, publish_plugin.V040_INTEGRITY_PATHS)
+        self.assertIn(GIT_BROKER_PATH, publish_plugin.V040_REQUIRED_PATHS)
+
         plugin = publish_plugin._validate_source(PLUGIN_ROOT)
 
-        self.assertEqual(plugin, {"name": "agent-workforce", "version": "0.4.0"})
+        self.assertEqual(plugin, {"name": "agent-workforce", "version": "0.5.0"})
+
+    def test_v050_source_validation_fails_closed_when_git_broker_is_deleted(self):
+        self.make_v050_source()
+        (self.source / GIT_BROKER_PATH).unlink()
+
+        with self.assertRaises(PublishError) as raised:
+            publish_plugin._validate_source(self.source)
+
+        self.assertEqual(raised.exception.code, "PACKAGE_INTEGRITY_FAILED")
+        self.assertEqual(raised.exception.details.get("path"), GIT_BROKER_PATH)
+
+    def test_v050_release_integrity_cannot_omit_git_broker(self):
+        self.make_v050_source()
+        integrity_path = self.source / ".codex-plugin" / "release-integrity.json"
+        integrity = json.loads(integrity_path.read_text(encoding="utf-8"))
+        del integrity["files"][GIT_BROKER_PATH]
+        integrity_path.write_text(
+            json.dumps(integrity, sort_keys=True),
+            encoding="utf-8",
+        )
+
+        with self.assertRaises(PublishError) as raised:
+            publish_plugin._validate_source(self.source)
+
+        self.assertEqual(raised.exception.code, "PACKAGE_INTEGRITY_FAILED")
+        self.assertEqual(raised.exception.details.get("path"), GIT_BROKER_PATH)
 
     def test_source_inventory_scandir_failure_is_structured(self):
         with mock.patch(

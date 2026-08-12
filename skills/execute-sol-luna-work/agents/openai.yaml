@@ -2,3 +2,6 @@ interface:
   display_name: "Execute Sol Luna Work"
   short_description: "Safely delegate frozen work to one Luna task"
   default_prompt: "Use $agent-workforce:execute-sol-luna-work to classify frozen work and safely delegate one bounded Luna implementation task."
+
+policy:
+  allow_implicit_invocation: false

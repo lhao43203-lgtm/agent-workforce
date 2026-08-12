@@ -36,13 +36,15 @@ Use this shape:
       "target_role_id": "role_<uuid4>",
       "dependencies": ["..."],
       "deliverables": ["..."],
+      "first_executable_slice": "...",
+      "execution_class": "SOL_DIRECT | LUNA_DELEGATED",
       "acceptance": ["..."],
       "verification": ["..."],
       "recommended_skills": [
         {
           "namespace": "agent-workforce",
           "name": "manage-agent-workforce",
-          "version": "0.4.0",
+          "version": "0.5.0",
           "content_hash": "<sha256-of-raw-skill-bytes>",
           "availability_state": "AVAILABLE_NOW",
           "selection": "PRIMARY",
@@ -79,7 +81,9 @@ Use this shape:
           "evidence": ["..."]
         }
       ],
-      "required_approvals": []
+      "required_approvals": [
+        {"gate": "...", "phase": "IMPLEMENTATION | RELEASE", "reason": "..."}
+      ]
     }
   ],
   "graphify": {"state": "NOT_READY", "reason": "..."},
@@ -115,13 +119,25 @@ Before user confirmation, add an `intake` object to the packet and keep the pack
 ```
 
 Capture one fixed snapshot per user turn and ask exactly one highest-impact
-currently-unblocked question with a recommended answer and rationale. Use
-read-only tools to find facts; never dispatch a subagent for facts. Do not route
-implementation or emit a `SKILL_RECOMMENDATION` until the user explicitly
-confirms shared understanding. At confirmation, freeze the decision log, set
-`shared_understanding_confirmed` to `true`, and convert the settled log into the
-workstreams below. A packet before confirmation may contain only intake and
-draft context, not a dispatch authorization.
+currently-unblocked question with a recommended answer and rationale, for at
+most three user turns per logical request. Use read-only tools to find facts;
+never dispatch a subagent for facts. After that budget, unresolved high-risk or
+irreversible decisions remain implementation-blocking, while other uncertainty
+becomes explicit reversible assumptions and exclusions. The user may confirm
+shared understanding for a reversible minimum P0 without settling unrelated
+branches. At that confirmation, freeze the applicable decision log, set
+`shared_understanding_confirmed` to `true`, and authorize the first executable slice.
+
+Every required approval carries `phase: IMPLEMENTATION | RELEASE`. An
+`IMPLEMENTATION` gate may stop the current slice because proceeding would cross
+an ownership, security, data, external-write, or irreversible boundary. A
+`RELEASE` gate never blocks local reversible implementation and verification; it
+blocks integration or release. If Luna capability or Luna worktree isolation is
+unavailable while the project has a valid baseline, classify the owning
+implementation `SOL_DIRECT` rather than leaving it pending. If a v3 code project
+has no clean committed named-branch baseline, leave read-only analysis runnable,
+mark implementation `BLOCKED`, and route the exact checkpoint recovery to
+`release-manager` instead of repeatedly sending Sol into the Hook fence.
 
 Use `PRIMARY` once and `SUPPORTING` at most twice in each workstream. Use one of the four availability statuses defined by the Skill. Include `candidate_risks` only for external discovery evidence; never turn a candidate into `AVAILABLE_NOW` before a fresh catalog proves it is installed and callable.
 
