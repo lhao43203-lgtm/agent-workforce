@@ -7,7 +7,13 @@ import threading
 from pathlib import Path
 from typing import Any, Protocol
 
-from .service import Workforce, WorkforceError, new_id
+from .service import (
+    MAX_LEGACY_WORK_REQUEST_BINDINGS,
+    Workforce,
+    WorkforceError,
+    content_hash,
+    new_id,
+)
 
 
 _POISONED_APP_SERVER_CODES = frozenset(
@@ -449,7 +455,9 @@ class Coordinator:
             )
         if action_type == "CONTINUE_TASK":
             self._continue_task(
-                payload, attempt_count=int(action["attempt_count"]) + 1
+                payload,
+                attempt_count=int(action["attempt_count"]) + 1,
+                action=action,
             )
             return False
         if action_type == "ARCHIVE_EMPLOYEE":
@@ -713,8 +721,66 @@ class Coordinator:
             },
         )
 
-    def _continue_task(self, payload: dict[str, Any], *, attempt_count: int) -> None:
+    @staticmethod
+    def _continuation_reference(
+        payload: dict[str, Any], *, task_id: str
+    ) -> tuple[dict[str, Any], str]:
+        group = payload.get("legacy_binding_group")
+        if group is None:
+            message_id = payload.get("message_id")
+            if isinstance(message_id, str) and message_id:
+                return {"message_id": message_id}, f"continue-task:{message_id}"
+        elif isinstance(group, dict):
+            message_ids = group.get("message_ids")
+            group_hash = group.get("hash")
+            if (
+                payload.get("message_id") is None
+                and isinstance(message_ids, list)
+                and 1 <= len(message_ids) <= MAX_LEGACY_WORK_REQUEST_BINDINGS
+                and all(isinstance(item, str) and item for item in message_ids)
+                and message_ids == sorted(set(message_ids))
+                and isinstance(group_hash, str)
+                and group_hash == content_hash(
+                    {
+                        "message_ids": message_ids,
+                        "recipient_role_id": payload.get("recipient_role_id"),
+                        "task_id": task_id,
+                    }
+                )
+            ):
+                reference = {
+                    "legacy_binding_group": {
+                        "hash": group_hash,
+                        "message_ids": message_ids,
+                    }
+                }
+                return reference, f"continue-task:legacy:{task_id}:{group_hash}"
+        raise WorkforceError(
+            "TASK_CONTINUATION_PAYLOAD_INVALID",
+            "A continuation requires one exact bounded durable message reference",
+            retryable=False,
+        )
+
+    def _continue_task(
+        self,
+        payload: dict[str, Any],
+        *,
+        attempt_count: int,
+        action: dict[str, Any] | None = None,
+    ) -> None:
         task = self.workforce.get_task(payload["task_id"])
+        continuation_reference, expected_action_key = self._continuation_reference(
+            payload, task_id=task["task_id"]
+        )
+        if action is not None and (
+            action.get("aggregate_id") != task["task_id"]
+            or action.get("idempotency_key") != expected_action_key
+        ):
+            raise WorkforceError(
+                "TASK_CONTINUATION_PAYLOAD_INVALID",
+                "The continuation action does not match its canonical durable reference",
+                retryable=False,
+            )
         baseline_version = payload.get("baseline_task_version")
         baseline_checkpoint = payload.get("baseline_checkpoint")
         if task["status"] == "CANCELLED":
@@ -783,6 +849,20 @@ class Coordinator:
             f'& "{python_executable}" "{workforce_script}" --project-root '
             f'"{project_root}"'
         )
+        continuation = {
+            "task_id": task["task_id"],
+            "attempt_count": attempt_count,
+            "next_action": payload["next_action"],
+            "managed_cli_prefix": managed_cli_prefix,
+            "powershell_wrapper_skeleton": (
+                "$env:AGENT_WORKFORCE_SESSION_CAPABILITY = "
+                "'<RETAINED_SESSION_CAPABILITY>'; try {\n"
+                "<STATIC_MANAGED_CLI_INVOCATION>\n"
+                "} finally { Remove-Item Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY "
+                "-ErrorAction SilentlyContinue }"
+            ),
+            **continuation_reference,
+        }
         prompt = (
             "$agent-workforce:manage-agent-workforce must resume this exact existing task; do not "
             "create a replacement task. Use the session capability retained only in this same root "
@@ -801,20 +881,7 @@ class Coordinator:
             "merge, tag, reset, deploy, publish, or bypass Release Manager review.\n"
             + json.dumps(
                 {
-                    "continuation": {
-                        "task_id": task["task_id"],
-                        "message_id": payload["message_id"],
-                        "attempt_count": attempt_count,
-                        "next_action": payload["next_action"],
-                        "managed_cli_prefix": managed_cli_prefix,
-                        "powershell_wrapper_skeleton": (
-                            "$env:AGENT_WORKFORCE_SESSION_CAPABILITY = "
-                            "'<RETAINED_SESSION_CAPABILITY>'; try {\n"
-                            "<STATIC_MANAGED_CLI_INVOCATION>\n"
-                            "} finally { Remove-Item Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY "
-                            "-ErrorAction SilentlyContinue }"
-                        ),
-                    }
+                    "continuation": continuation
                 },
                 ensure_ascii=False,
                 sort_keys=True,

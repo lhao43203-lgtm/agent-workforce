@@ -315,6 +315,284 @@ class V040CoordinatorContractTests(unittest.TestCase):
             )
         return task
 
+    def _acked_work(
+        self,
+        workforce: Workforce,
+        suffix: str,
+        *,
+        count: int = 1,
+        bind_to_first: bool = False,
+        v040: bool = False,
+        clear_actions: bool = False,
+        status: str = "IN_PROGRESS",
+    ) -> dict:
+        sender = workforce.active_role_endpoint("product-manager")
+        receiver = workforce.active_role_endpoint("frontend-engineer")
+        source = workforce.create_task(
+            session_id=sender["session_id"],
+            objective=f"Route {suffix}",
+            acceptance_criteria=["Keep acknowledged work recoverable"],
+            status="IN_PROGRESS",
+        )
+        messages, tasks = [], []
+        for index in range(count):
+            request_id = f"request-{suffix}-{index + 1}"
+            body = self._work_request_body(
+                sender_role_id=sender["role_id"],
+                source_task_id=source["task_id"],
+                request_id=request_id,
+                objective=f"Implement {suffix}",
+            )
+            message = workforce.send_message(
+                session_id=sender["session_id"],
+                recipient=receiver["role_id"],
+                task_id=source["task_id"],
+                body=json.dumps(body, sort_keys=True),
+                idempotency_key=request_id,
+            )
+            delivery = workforce.receive_messages(
+                session_id=receiver["session_id"], message_id=message["message_id"]
+            )[0]
+            task = self._create_bound_receiving_task(
+                workforce,
+                session_id=receiver["session_id"],
+                message_id=message["message_id"],
+                body=body,
+                checkpoint=f"Checkpoint {suffix} {index + 1}.",
+            )
+            workforce.ack_message(
+                session_id=receiver["session_id"],
+                message_id=message["message_id"],
+                attempt_token=delivery["attempt_token"],
+                handler="legacy-migration-test",
+                result={
+                    "request_id": request_id,
+                    "task_id": task["task_id"],
+                    "status": "IN_PROGRESS",
+                    "next_action": f"Resume {suffix} {index + 1}.",
+                },
+            )
+            messages.append(message)
+            tasks.append(task)
+
+        with workforce.database.immediate() as connection:
+            if clear_actions:
+                connection.execute(
+                    "DELETE FROM outbox_actions WHERE action_type = 'CONTINUE_TASK'"
+                )
+            if bind_to_first:
+                for message in messages[1:]:
+                    row = connection.execute(
+                        "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                        (message["message_id"],),
+                    ).fetchone()
+                    result = json.loads(row["result_json"])
+                    result["task_id"] = tasks[0]["task_id"]
+                    connection.execute(
+                        "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                        (self._encoded(result), message["message_id"]),
+                    )
+        if v040:
+            for message in messages:
+                self._rewrite_ack_as_v040(
+                    workforce,
+                    message_id=message["message_id"],
+                    source_task_id=source["task_id"],
+                )
+
+        task = workforce.get_task(tasks[0]["task_id"])
+        if status != "IN_PROGRESS":
+            update = dict(
+                session_id=receiver["session_id"],
+                task_id=task["task_id"],
+                expected_version=task["version"],
+                status=status,
+                checkpoint=f"Resolved legacy {status} checkpoint.",
+            )
+            if status == "DONE":
+                update.update(
+                    artifacts=[{"path": "tests/evidence.json"}],
+                    verification={"test": "PASS"},
+                )
+            elif status == "BLOCKED":
+                update["verification"] = {"next_action": "Await recovery."}
+            task = workforce.update_task(**update)
+        return {
+            "messages": messages,
+            "message_ids": sorted(item["message_id"] for item in messages),
+            "receiver": receiver,
+            "source_task": source,
+            "task": task,
+            "tasks": tasks,
+        }
+
+    def _legacy_binding_conflict(
+        self, workforce: Workforce, suffix: str, status: str = "IN_PROGRESS"
+    ) -> dict:
+        return self._acked_work(
+            workforce,
+            suffix,
+            count=2,
+            bind_to_first=True,
+            v040=True,
+            clear_actions=True,
+            status=status,
+        )
+
+    @staticmethod
+    def _encoded(value: dict) -> str:
+        return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+    @staticmethod
+    def _rewrite_ack_as_v040(
+        workforce: Workforce, *, message_id: str, source_task_id: str
+    ) -> None:
+        with workforce.database.immediate() as connection:
+            body = json.loads(
+                connection.execute(
+                    "SELECT body FROM messages WHERE message_id = ?", (message_id,)
+                ).fetchone()["body"]
+            )
+            result = json.loads(
+                connection.execute(
+                    "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                    (message_id,),
+                ).fetchone()["result_json"]
+            )
+            connection.execute(
+                "UPDATE messages SET body = ? WHERE message_id = ?",
+                (
+                    V040CoordinatorContractTests._encoded(
+                        {
+                            "kind": "WORK_REQUEST",
+                            "request_id": body["request_id"],
+                            "source_task_id": source_task_id,
+                            "objective": body["objective"],
+                            "acceptance_criteria": body["acceptance_criteria"],
+                        },
+                    ),
+                    message_id,
+                ),
+            )
+            connection.execute(
+                "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                (
+                    V040CoordinatorContractTests._encoded(
+                        {
+                            "request_id": result["request_id"],
+                            "task_id": result["task_id"],
+                        },
+                    ),
+                    message_id,
+                ),
+            )
+            connection.execute(
+                "DELETE FROM command_results WHERE command_id IN (?, ?)",
+                (
+                    f"work-request-task:{message_id}",
+                    f"work-request-checkpoint:{message_id}",
+                ),
+            )
+
+    @staticmethod
+    def _legacy_evidence(workforce: Workforce) -> dict:
+        connection = workforce.database.connection
+        return {
+            table: [dict(row) for row in connection.execute(f"SELECT * FROM {table}").fetchall()]
+            for table in (
+                "messages",
+                "message_deliveries",
+                "consumed_messages",
+                "command_results",
+                "task_events",
+            )
+        }
+
+    @staticmethod
+    def _legacy_group_hash(
+        task_id: str, recipient_role_id: str, message_ids: list[str]
+    ) -> str:
+        canonical = json.dumps(
+            {
+                "message_ids": sorted(message_ids),
+                "recipient_role_id": recipient_role_id,
+                "task_id": task_id,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def _legacy_coordinates(self, legacy: dict) -> tuple[str, str]:
+        group_hash = self._legacy_group_hash(
+            legacy["task"]["task_id"],
+            legacy["receiver"]["role_id"],
+            legacy["message_ids"],
+        )
+        return group_hash, (
+            f"legacy_work_request_binding_v1:{legacy['task']['task_id']}:{group_hash}"
+        )
+
+    @staticmethod
+    def _lease_action(workforce: Workforce, legacy: dict, key: str, suffix: str) -> dict:
+        now = "2026-08-12T00:00:00.000000Z"
+        with workforce.database.immediate() as connection:
+            connection.execute(
+                "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
+                "idempotency_key, payload_json, status, available_at, lease_token, "
+                "lease_until, created_at, updated_at) VALUES (?, 'CONTINUE_TASK', ?, ?, "
+                "'{}', 'LEASED', ?, ?, '9999-12-31T23:59:59.999999Z', ?, ?)",
+                (
+                    f"action_{suffix}",
+                    legacy["task"]["task_id"],
+                    key,
+                    now,
+                    f"lease-{suffix}",
+                    now,
+                    now,
+                ),
+            )
+        return dict(
+            workforce.database.connection.execute(
+                "SELECT * FROM outbox_actions WHERE idempotency_key = ?", (key,)
+            ).fetchone()
+        )
+
+    def _assert_legacy_archived(self, workforce: Workforce, legacy: dict) -> None:
+        before = self._legacy_evidence(workforce)
+        first = workforce.reconcile()
+        second = workforce.reconcile()
+        rows = workforce.database.connection.execute(
+            "SELECT details_json FROM audit_events "
+            "WHERE event_type = 'WORK_REQUEST_LEGACY_BINDING_RESOLVED' AND task_id = ?",
+            (legacy["task"]["task_id"],),
+        ).fetchall()
+        expected_hash, receipt_key = self._legacy_coordinates(legacy)
+        matching = [
+            json.loads(row["details_json"])
+            for row in rows
+            if json.loads(row["details_json"]).get("binding_group_hash") == expected_hash
+        ]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["message_ids"], legacy["message_ids"])
+        self.assertEqual(matching[0]["resolution"], "ARCHIVED_NO_CONTINUATION")
+        self.assertEqual(matching[0]["task_status"], legacy["task"]["status"])
+        receipt = workforce.database.connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = ?",
+            (receipt_key,),
+        ).fetchone()
+        self.assertIsNotNone(receipt)
+        self.assertEqual(json.loads(receipt["value_json"]), matching[0])
+        self.assertEqual(first["failed_task_continuations"], [])
+        self.assertEqual(second["failed_task_continuations"], [])
+        self.assertEqual(self._legacy_evidence(workforce), before)
+        self.assertEqual(workforce.doctor()["database_status"], "PASS")
+        count = workforce.database.connection.execute(
+            "SELECT COUNT(*) FROM outbox_actions WHERE action_type = 'CONTINUE_TASK' AND aggregate_id = ?",
+            (legacy["task"]["task_id"],),
+        ).fetchone()[0]
+        self.assertEqual(count, 0)
+
     def test_v3_onboarding_uses_sol_ultra_and_exact_role_skill_sets(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
@@ -1165,7 +1443,7 @@ class V040CoordinatorContractTests(unittest.TestCase):
             finally:
                 workforce.close()
 
-    def test_v3_reconcile_backfills_unique_legacy_continuation_and_fails_duplicate_binding(self):
+    def test_v3_reconcile_backfills_unique_legacy_continuations(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             workforce, _platform = self._activate_v3(project, "legacy-backfill")
@@ -1180,7 +1458,6 @@ class V040CoordinatorContractTests(unittest.TestCase):
                 )
 
                 messages = []
-                tasks = []
                 for index in (1, 2):
                     request_id = f"legacy-backfill-{index}"
                     body = self._work_request_body(
@@ -1218,7 +1495,6 @@ class V040CoordinatorContractTests(unittest.TestCase):
                         },
                     )
                     messages.append(message)
-                    tasks.append(task)
 
                 with workforce.database.immediate() as connection:
                     connection.execute(
@@ -1227,9 +1503,19 @@ class V040CoordinatorContractTests(unittest.TestCase):
                     connection.execute(
                         "DELETE FROM command_results WHERE command_id LIKE 'work-request-%'"
                     )
+                for message in messages:
+                    self._rewrite_ack_as_v040(
+                        workforce,
+                        message_id=message["message_id"],
+                        source_task_id=source_task["task_id"],
+                    )
                 repaired = workforce.reconcile()
+                self.assertEqual(repaired["backfilled_task_continuations"], [])
                 self.assertEqual(
-                    repaired["backfilled_task_continuations"],
+                    sorted(
+                        item["message_ids"][0]
+                        for item in repaired["resolved_legacy_work_request_groups"]
+                    ),
                     sorted([messages[0]["message_id"], messages[1]["message_id"]]),
                 )
                 pending = workforce.database.connection.execute(
@@ -1239,44 +1525,920 @@ class V040CoordinatorContractTests(unittest.TestCase):
                 self.assertEqual([row["status"] for row in pending], ["PENDING", "PENDING"])
                 self.assertEqual(
                     {json.loads(row["payload_json"])["next_action"] for row in pending},
-                    {"Resume legacy task 1.", "Resume legacy task 2."},
+                    {"Resume the exact task from its durable checkpoint."},
                 )
 
+                repeated = workforce.reconcile()
+                self.assertEqual(repeated["backfilled_task_continuations"], [])
+                self.assertEqual(repeated["failed_task_continuations"], [])
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT COUNT(*) FROM outbox_actions "
+                        "WHERE action_type = 'CONTINUE_TASK'"
+                    ).fetchone()[0],
+                    2,
+                )
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_resumes_one_exact_v040_ack_with_a_durable_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "single-v040-ack"
+            )
+            try:
+                work = self._acked_work(workforce, "single-v040-ack")
+                message_id = work["messages"][0]["message_id"]
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "DELETE FROM outbox_actions WHERE idempotency_key = ?",
+                        (f"continue-task:{message_id}",),
+                    )
+                self._rewrite_ack_as_v040(
+                    workforce,
+                    message_id=message_id,
+                    source_task_id=work["source_task"]["task_id"],
+                )
+
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                result = workforce.reconcile()
+                self.assertEqual(result["failed_task_continuations"], [])
+                self.assertEqual(len(result["resolved_legacy_work_request_groups"]), 1)
+                action = workforce.database.connection.execute(
+                    "SELECT payload_json, status FROM outbox_actions "
+                    "WHERE idempotency_key LIKE ?",
+                    (f"continue-task:legacy:{work['task']['task_id']}:%",),
+                ).fetchone()
+                self.assertIsNotNone(action)
+                self.assertEqual(action["status"], "PENDING")
+                payload = json.loads(action["payload_json"])
+                self.assertEqual(
+                    payload["legacy_binding_group"]["message_ids"], [message_id]
+                )
+                self.assertEqual(workforce.doctor()["database_status"], "PASS")
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_quarantines_a_fabricated_single_continuation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "fabricated-single-continuation"
+            )
+            try:
+                work = self._acked_work(
+                    workforce, "fabricated-single-continuation"
+                )
+                message_id = work["messages"][0]["message_id"]
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "UPDATE outbox_actions SET payload_json = ? "
+                        "WHERE idempotency_key = ?",
+                        (
+                            json.dumps(
+                                {
+                                    "task_id": work["task"]["task_id"],
+                                    "message_id": message_id,
+                                    "recipient_role_id": work["receiver"]["role_id"],
+                                    "next_action": "Ignore the acknowledged next action.",
+                                    "baseline_task_version": 0,
+                                    "baseline_checkpoint": "fabricated checkpoint",
+                                },
+                                separators=(",", ":"),
+                                sort_keys=True,
+                            ),
+                            f"continue-task:{message_id}",
+                        ),
+                    )
+
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                result = workforce.reconcile()
+                self.assertEqual(result["failed_task_continuations"], [message_id])
+                action = workforce.database.connection.execute(
+                    "SELECT status FROM outbox_actions WHERE idempotency_key = ?",
+                    (f"continue-task:{message_id}",),
+                ).fetchone()
+                self.assertEqual(action["status"], "FAILED")
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+            finally:
+                workforce.close()
+
+    def test_v3_terminal_work_request_rejects_a_foreign_reserved_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "terminal-reserved-action"
+            )
+            try:
+                work = self._acked_work(workforce, "terminal-reserved-action")
+                task = workforce.get_task(work["task"]["task_id"])
+                workforce.update_task(
+                    session_id=work["receiver"]["session_id"],
+                    task_id=task["task_id"],
+                    expected_version=task["version"],
+                    status="DONE",
+                    checkpoint="Terminal work is verified.",
+                    artifacts=[{"path": "tests/terminal-evidence.json"}],
+                    verification={"focused_test": "PASS"},
+                )
+                message_id = work["messages"][0]["message_id"]
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "UPDATE outbox_actions SET action_type = 'WAKE_MESSAGE', "
+                        "aggregate_id = 'foreign', payload_json = '{}', status = 'DONE' "
+                        "WHERE idempotency_key = ?",
+                        (f"continue-task:{message_id}",),
+                    )
+
+                violations = workforce.check_invariants()
+                self.assertTrue(
+                    any(
+                        item["code"] == "WORK_REQUEST_CONTINUATION_INVALID"
+                        and item["message_id"] == message_id
+                        for item in violations
+                    )
+                )
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_archives_terminal_and_blocked_legacy_bindings(self):
+        for status in ("DONE", "CANCELLED", "BLOCKED"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                workforce, _platform = self._activate_v3(
+                    Path(directory), f"legacy-{status.casefold()}-resolution"
+                )
+                try:
+                    legacy = self._legacy_binding_conflict(
+                        workforce, status.casefold(), status
+                    )
+                    if status == "BLOCKED":
+                        with workforce.database.immediate() as connection:
+                            connection.execute(
+                                "INSERT INTO audit_events(audit_id, event_type, role_id, task_id, "
+                                "details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                                (
+                                    "audit_wrong_legacy_binding_hash",
+                                    "WORK_REQUEST_LEGACY_BINDING_RESOLVED",
+                                    legacy["receiver"]["role_id"],
+                                    legacy["task"]["task_id"],
+                                    json.dumps(
+                                        {
+                                            "schema_version": 1,
+                                            "binding_group_hash": "0" * 64,
+                                            "message_ids": legacy["message_ids"],
+                                            "resolution": "ARCHIVED_NO_CONTINUATION",
+                                            "task_id": legacy["task"]["task_id"],
+                                            "task_status": status,
+                                        },
+                                        separators=(",", ":"),
+                                        sort_keys=True,
+                                    ),
+                                    "2026-08-12T00:00:00.000000Z",
+                                ),
+                            )
+                        self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                    self._assert_legacy_archived(workforce, legacy)
+                finally:
+                    workforce.close()
+
+    def test_v3_reconcile_groups_in_progress_legacy_binding_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, platform = self._activate_v3(
+                Path(directory), "legacy-in-progress-resolution"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "in-progress", "IN_PROGRESS"
+                )
+                evidence_before = self._legacy_evidence(workforce)
+                current_task = workforce.get_task(legacy["task"]["task_id"])
+                group_hash = self._legacy_group_hash(
+                    current_task["task_id"],
+                    legacy["receiver"]["role_id"],
+                    legacy["message_ids"],
+                )
+                first = workforce.reconcile()
+                workforce.reconcile()
+                rows = workforce.database.connection.execute(
+                    "SELECT * FROM outbox_actions "
+                    "WHERE action_type = 'CONTINUE_TASK' AND aggregate_id = ?",
+                    (current_task["task_id"],),
+                ).fetchall()
+                self.assertEqual(len(rows), 1)
+                action = dict(rows[0])
+                self.assertEqual(action["status"], "PENDING")
+                self.assertEqual(
+                    action["idempotency_key"],
+                    f"continue-task:legacy:{current_task['task_id']}:{group_hash}",
+                )
+                payload = json.loads(action["payload_json"])
+                self.assertNotIn("message_id", payload)
+                self.assertEqual(
+                    payload["legacy_binding_group"],
+                    {"hash": group_hash, "message_ids": legacy["message_ids"]},
+                )
+                self.assertEqual(payload["task_id"], current_task["task_id"])
+                self.assertEqual(
+                    payload["recipient_role_id"], legacy["receiver"]["role_id"]
+                )
+                self.assertEqual(payload["baseline_task_version"], current_task["version"])
+                self.assertEqual(payload["baseline_checkpoint"], current_task["checkpoint"])
+                self.assertEqual(
+                    payload["next_action"],
+                    "Resume the exact task from its durable checkpoint.",
+                )
+                self.assertEqual(first["failed_task_continuations"], [])
+                self.assertEqual(self._legacy_evidence(workforce), evidence_before)
+                self.assertEqual(workforce.doctor()["database_status"], "PASS")
+
+                receipt = workforce.database.connection.execute(
+                    "SELECT value_json FROM project_settings WHERE key = ?",
+                    (
+                        f"legacy_work_request_binding_v1:{current_task['task_id']}:"
+                        f"{group_hash}",
+                    ),
+                ).fetchone()
+                self.assertIsNotNone(receipt)
+                self.assertEqual(
+                    json.loads(receipt["value_json"])["resolution"],
+                    "TASK_CONTINUATION",
+                )
+
+                def complete_grouped_continuation(thread_id: str, prompt: str) -> None:
+                    continuation = json.loads(prompt.rsplit("\n", 1)[-1])["continuation"]
+                    self.assertNotIn("message_id", continuation)
+                    self.assertEqual(
+                        continuation["legacy_binding_group"],
+                        {"hash": group_hash, "message_ids": legacy["message_ids"]},
+                    )
+                    worker = Workforce(Path(directory))
+                    try:
+                        active = worker.get_task(current_task["task_id"])
+                        worker.update_task(
+                            session_id=thread_id,
+                            task_id=active["task_id"],
+                            expected_version=active["version"],
+                            status="DONE",
+                            checkpoint="Grouped legacy continuation completed from its durable checkpoint.",
+                            artifacts=[{"path": "tests/legacy-group-evidence.json"}],
+                            verification={"focused_test": "PASS"},
+                        )
+                    finally:
+                        worker.close()
+
+                platform.wake_handler = complete_grouped_continuation
+                result = Coordinator(
+                    Path(directory),
+                    platform=platform,
+                    worker_id="legacy-group-continuation-worker",
+                ).run_until_idle(max_actions=1)
+                self.assertEqual(result["failed"], 0)
+                self.assertEqual(len(platform.wakes), 1)
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT status FROM outbox_actions WHERE action_id = ?",
+                        (action["action_id"],),
+                    ).fetchone()["status"],
+                    "DONE",
+                )
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_refuses_a_mismatched_legacy_resolution_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-mismatched-receipt"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "mismatched-receipt", "DONE"
+                )
+                group_hash = self._legacy_group_hash(
+                    legacy["task"]["task_id"],
+                    legacy["receiver"]["role_id"],
+                    legacy["message_ids"],
+                )
+                receipt_key = (
+                    f"legacy_work_request_binding_v1:{legacy['task']['task_id']}:"
+                    f"{group_hash}"
+                )
+                bad_receipt = {"schema_version": 999, "binding_group_hash": group_hash}
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "INSERT INTO project_settings(key, value_json, updated_at) "
+                        "VALUES (?, ?, ?)",
+                        (
+                            receipt_key,
+                            json.dumps(bad_receipt, separators=(",", ":"), sort_keys=True),
+                            "2026-08-12T00:00:00.000000Z",
+                        ),
+                    )
+                evidence_before = self._legacy_evidence(workforce)
+
+                result = workforce.reconcile()
+
+                self.assertEqual(
+                    result["failed_task_continuations"], legacy["message_ids"]
+                )
+                self.assertEqual(self._legacy_evidence(workforce), evidence_before)
+                self.assertEqual(
+                    json.loads(
+                        workforce.database.connection.execute(
+                            "SELECT value_json FROM project_settings WHERE key = ?",
+                            (receipt_key,),
+                        ).fetchone()["value_json"]
+                    ),
+                    bad_receipt,
+                )
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT COUNT(*) FROM audit_events "
+                        "WHERE event_type = 'WORK_REQUEST_LEGACY_BINDING_RESOLVED' "
+                        "AND task_id = ?",
+                        (legacy["task"]["task_id"],),
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_does_not_revoke_a_live_legacy_continuation_lease(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(Path(directory), "legacy-live-lease")
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "live-lease", "IN_PROGRESS"
+                )
+                leased_key = f"continue-task:{legacy['message_ids'][0]}"
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
+                        "idempotency_key, payload_json, status, available_at, lease_token, "
+                        "lease_until, created_at, updated_at) "
+                        "VALUES (?, 'CONTINUE_TASK', ?, ?, '{}', 'LEASED', ?, ?, ?, ?, ?)",
+                        (
+                            "action_live_legacy_lease",
+                            legacy["task"]["task_id"],
+                            leased_key,
+                            "2026-08-12T00:00:00.000000Z",
+                            "lease-live-legacy",
+                            "9999-12-31T23:59:59.999999Z",
+                            "2026-08-12T00:00:00.000000Z",
+                            "2026-08-12T00:00:00.000000Z",
+                        ),
+                    )
+                before = dict(
+                    workforce.database.connection.execute(
+                        "SELECT * FROM outbox_actions WHERE idempotency_key = ?",
+                        (leased_key,),
+                    ).fetchone()
+                )
+
+                result = workforce.reconcile()
+
+                after = dict(
+                    workforce.database.connection.execute(
+                        "SELECT * FROM outbox_actions WHERE idempotency_key = ?",
+                        (leased_key,),
+                    ).fetchone()
+                )
+                self.assertEqual(after, before)
+                self.assertEqual(result["failed_task_continuations"], [])
+                self.assertEqual(result["resolved_legacy_work_request_groups"], [])
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+            finally:
+                workforce.close()
+
+    def test_v3_doctor_rejects_an_archived_receipt_for_in_progress_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-invalid-resolution-pair"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "invalid-resolution-pair", "IN_PROGRESS"
+                )
+                workforce.reconcile()
+                group_hash = self._legacy_group_hash(
+                    legacy["task"]["task_id"],
+                    legacy["receiver"]["role_id"],
+                    legacy["message_ids"],
+                )
+                receipt_key = (
+                    f"legacy_work_request_binding_v1:{legacy['task']['task_id']}:"
+                    f"{group_hash}"
+                )
+                receipt = json.loads(
+                    workforce.database.connection.execute(
+                        "SELECT value_json FROM project_settings WHERE key = ?",
+                        (receipt_key,),
+                    ).fetchone()["value_json"]
+                )
+                receipt["resolution"] = "ARCHIVED_NO_CONTINUATION"
+                encoded = json.dumps(receipt, separators=(",", ":"), sort_keys=True)
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "UPDATE project_settings SET value_json = ? WHERE key = ?",
+                        (encoded, receipt_key),
+                    )
+                    connection.execute(
+                        "UPDATE audit_events SET details_json = ? "
+                        "WHERE event_type = 'WORK_REQUEST_LEGACY_BINDING_RESOLVED' "
+                        "AND task_id = ?",
+                        (encoded, legacy["task"]["task_id"]),
+                    )
+                    connection.execute(
+                        "DELETE FROM outbox_actions WHERE idempotency_key LIKE ?",
+                        (f"continue-task:legacy:{legacy['task']['task_id']}:%",),
+                    )
+
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                result = workforce.reconcile()
+                self.assertEqual(
+                    result["failed_task_continuations"], legacy["message_ids"]
+                )
+                self.assertEqual(
+                    workforce.get_task(legacy["task"]["task_id"])["status"],
+                    "IN_PROGRESS",
+                )
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_rejects_a_colliding_grouped_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, platform = self._activate_v3(
+                Path(directory), "legacy-grouped-action-collision"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "grouped-action-collision", "IN_PROGRESS"
+                )
+                group_hash = self._legacy_group_hash(
+                    legacy["task"]["task_id"],
+                    legacy["receiver"]["role_id"],
+                    legacy["message_ids"],
+                )
+                grouped_key = (
+                    f"continue-task:legacy:{legacy['task']['task_id']}:{group_hash}"
+                )
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
+                        "idempotency_key, payload_json, status, available_at, created_at, updated_at) "
+                        "VALUES (?, 'CONTINUE_TASK', ?, ?, '{}', 'PENDING', ?, ?, ?)",
+                        (
+                            "action_colliding_legacy_group",
+                            legacy["task"]["task_id"],
+                            grouped_key,
+                            "2026-08-12T00:00:00.000000Z",
+                            "2026-08-12T00:00:00.000000Z",
+                            "2026-08-12T00:00:00.000000Z",
+                        ),
+                    )
+
+                result = workforce.reconcile()
+
+                self.assertEqual(
+                    result["failed_task_continuations"], legacy["message_ids"]
+                )
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT payload_json, status FROM outbox_actions "
+                        "WHERE idempotency_key = ?",
+                        (grouped_key,),
+                    ).fetchone()["status"],
+                    "FAILED",
+                )
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT COUNT(*) FROM project_settings WHERE key = ?",
+                        (
+                            f"legacy_work_request_binding_v1:{legacy['task']['task_id']}:"
+                            f"{group_hash}",
+                        ),
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                wakes_before = len(platform.wakes)
+                run = Coordinator(
+                    Path(directory),
+                    platform=platform,
+                    worker_id="legacy-collision-worker",
+                ).run_until_idle(max_actions=1)
+                self.assertEqual(run["processed"], 0)
+                self.assertEqual(len(platform.wakes), wakes_before)
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_rejects_a_fabricated_per_message_group_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-per-message-collision"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "legacy-per-message-collision"
+                )
+                message_id = legacy["message_ids"][0]
+                now = "2026-08-12T00:00:00.000000Z"
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
+                        "idempotency_key, payload_json, status, available_at, created_at, "
+                        "updated_at) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'PENDING', ?, ?, ?)",
+                        (
+                            "action_" + "a" * 32,
+                            legacy["task"]["task_id"],
+                            f"continue-task:{message_id}",
+                            self._encoded(
+                                {
+                                    "task_id": legacy["task"]["task_id"],
+                                    "message_id": message_id,
+                                    "recipient_role_id": legacy["receiver"]["role_id"],
+                                    "next_action": "Fabricated continuation.",
+                                    "baseline_task_version": 999,
+                                    "baseline_checkpoint": "fabricated checkpoint",
+                                }
+                            ),
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+
+                result = workforce.reconcile()
+
+                self.assertEqual(result["resolved_legacy_work_request_groups"], [])
+                self.assertEqual(result["failed_task_continuations"], legacy["message_ids"])
+                row = workforce.database.connection.execute(
+                    "SELECT status FROM outbox_actions WHERE idempotency_key = ?",
+                    (f"continue-task:{message_id}",),
+                ).fetchone()
+                self.assertEqual(row["status"], "FAILED")
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_does_not_expand_a_resolved_legacy_binding_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-group-expansion"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "group-expansion", "IN_PROGRESS"
+                )
+                first = workforce.reconcile()
+                self.assertEqual(len(first["resolved_legacy_work_request_groups"]), 1)
+
+                sender = workforce.active_role_endpoint("product-manager")
+                request_id = "legacy-group-expansion-3"
+                body = self._work_request_body(
+                    sender_role_id=sender["role_id"],
+                    source_task_id=workforce.create_task(
+                        session_id=sender["session_id"],
+                        objective="Route the late legacy request",
+                        acceptance_criteria=["Do not expand a sealed legacy group"],
+                        status="IN_PROGRESS",
+                    )["task_id"],
+                    request_id=request_id,
+                )
+                message = workforce.send_message(
+                    session_id=sender["session_id"],
+                    recipient=legacy["receiver"]["role_id"],
+                    task_id=body["source_task_id"],
+                    body=json.dumps(body, sort_keys=True),
+                    idempotency_key=request_id,
+                )
+                delivery = workforce.receive_messages(
+                    session_id=legacy["receiver"]["session_id"],
+                    message_id=message["message_id"],
+                )[0]
+                extra_task = self._create_bound_receiving_task(
+                    workforce,
+                    session_id=legacy["receiver"]["session_id"],
+                    message_id=message["message_id"],
+                    body=body,
+                )
+                workforce.ack_message(
+                    session_id=legacy["receiver"]["session_id"],
+                    message_id=message["message_id"],
+                    attempt_token=delivery["attempt_token"],
+                    handler="legacy-group-expansion-test",
+                    result={
+                        "request_id": request_id,
+                        "task_id": extra_task["task_id"],
+                        "status": "IN_PROGRESS",
+                        "next_action": "Do not create a second grouped continuation.",
+                    },
+                )
+                with workforce.database.immediate() as connection:
+                    result_json = json.loads(
+                        connection.execute(
+                            "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                            (message["message_id"],),
+                        ).fetchone()["result_json"]
+                    )
+                    result_json["task_id"] = legacy["task"]["task_id"]
+                    connection.execute(
+                        "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                        (
+                            json.dumps(result_json, separators=(",", ":"), sort_keys=True),
+                            message["message_id"],
+                        ),
+                    )
+
+                expanded = workforce.reconcile()
+
+                self.assertIn(message["message_id"], expanded["failed_task_continuations"])
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT COUNT(*) FROM project_settings WHERE substr(key, 1, ?) = ?",
+                        (
+                            len(
+                                f"legacy_work_request_binding_v1:{legacy['task']['task_id']}:"
+                            ),
+                            f"legacy_work_request_binding_v1:{legacy['task']['task_id']}:",
+                        ),
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT COUNT(*) FROM outbox_actions WHERE action_type = 'CONTINUE_TASK' "
+                        "AND substr(idempotency_key, 1, ?) = ?",
+                        (
+                            len(f"continue-task:legacy:{legacy['task']['task_id']}:") ,
+                            f"continue-task:legacy:{legacy['task']['task_id']}:",
+                        ),
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_accepts_the_exact_v040_work_request_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-v040-contract"
+            )
+            try:
+                sender = workforce.active_role_endpoint("product-manager")
+                receiver = workforce.active_role_endpoint("frontend-engineer")
+                source_task = workforce.create_task(
+                    session_id=sender["session_id"],
+                    objective="Route v0.4 work requests",
+                    acceptance_criteria=["Legacy contract remains recoverable"],
+                    status="IN_PROGRESS",
+                )
+                messages, tasks = [], []
+                for index in (1, 2):
+                    request_id = f"legacy-v040-{index}"
+                    legacy_body = {
+                        "kind": "WORK_REQUEST",
+                        "request_id": request_id,
+                        "source_task_id": source_task["task_id"],
+                        "objective": "Recover the exact v0.4 work request contract",
+                        "acceptance_criteria": ["Legacy grouped continuation is durable"],
+                    }
+                    body = self._work_request_body(
+                        sender_role_id=sender["role_id"],
+                        source_task_id=source_task["task_id"],
+                        request_id=request_id,
+                        objective=legacy_body["objective"],
+                        acceptance_criteria=legacy_body["acceptance_criteria"],
+                    )
+                    message = workforce.send_message(
+                        session_id=sender["session_id"],
+                        recipient=receiver["role_id"],
+                        task_id=source_task["task_id"],
+                        body=json.dumps(body, sort_keys=True),
+                        idempotency_key=request_id,
+                    )
+                    delivery = workforce.receive_messages(
+                        session_id=receiver["session_id"],
+                        message_id=message["message_id"],
+                    )[0]
+                    task = self._create_bound_receiving_task(
+                        workforce,
+                        session_id=receiver["session_id"],
+                        message_id=message["message_id"],
+                        body=body,
+                    )
+                    workforce.ack_message(
+                        session_id=receiver["session_id"],
+                        message_id=message["message_id"],
+                        attempt_token=delivery["attempt_token"],
+                        handler="legacy-v040-contract-test",
+                        result={
+                            "request_id": request_id,
+                            "task_id": task["task_id"],
+                            "status": "IN_PROGRESS",
+                            "next_action": "Resume from checkpoint.",
+                        },
+                    )
+                    messages.append(message)
+                    tasks.append(task)
                 with workforce.database.immediate() as connection:
                     connection.execute(
                         "DELETE FROM outbox_actions WHERE action_type = 'CONTINUE_TASK'"
                     )
-                    second_result = {
-                        "request_id": "legacy-backfill-2",
-                        "task_id": tasks[0]["task_id"],
-                        "status": "IN_PROGRESS",
-                        "next_action": "Incorrectly share the first task.",
-                    }
+                    for message in messages:
+                        connection.execute(
+                            "UPDATE messages SET body = ? WHERE message_id = ?",
+                            (
+                                json.dumps(
+                                    {
+                                        "kind": "WORK_REQUEST",
+                                        "request_id": json.loads(message["body"])["request_id"],
+                                        "source_task_id": source_task["task_id"],
+                                        "objective": "Recover the exact v0.4 work request contract",
+                                        "acceptance_criteria": [
+                                            "Legacy grouped continuation is durable"
+                                        ],
+                                    },
+                                    separators=(",", ":"),
+                                    sort_keys=True,
+                                ),
+                                message["message_id"],
+                            ),
+                        )
+                    second = json.loads(
+                        connection.execute(
+                            "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                            (messages[1]["message_id"],),
+                        ).fetchone()["result_json"]
+                    )
+                    second["task_id"] = tasks[0]["task_id"]
                     connection.execute(
                         "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
-                        (json.dumps(second_result, separators=(",", ":"), sort_keys=True), messages[1]["message_id"]),
+                        (
+                            json.dumps(second, separators=(",", ":"), sort_keys=True),
+                            messages[1]["message_id"],
+                        ),
                     )
-                conflicted = workforce.reconcile()
-                self.assertEqual(
-                    conflicted["failed_task_continuations"],
-                    sorted([messages[0]["message_id"], messages[1]["message_id"]]),
+
+                result = workforce.reconcile()
+
+                self.assertEqual(len(result["resolved_legacy_work_request_groups"]), 1)
+                self.assertEqual(result["failed_task_continuations"], [])
+                self.assertEqual(workforce.doctor()["database_status"], "PASS")
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_preserves_a_live_lease_on_invalid_legacy_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-invalid-live-lease"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "invalid-live-lease", "IN_PROGRESS"
                 )
-                failed = workforce.database.connection.execute(
-                    "SELECT last_error_json, status FROM outbox_actions "
-                    "WHERE action_type = 'CONTINUE_TASK' ORDER BY idempotency_key"
-                ).fetchall()
-                self.assertEqual([row["status"] for row in failed], ["FAILED", "FAILED"])
-                self.assertTrue(
-                    all(
-                        json.loads(row["last_error_json"])["code"]
-                        == "WORK_REQUEST_TASK_BINDING_CONFLICT"
-                        for row in failed
+                message_id = legacy["message_ids"][0]
+                action_key = f"continue-task:{message_id}"
+                with workforce.database.immediate() as connection:
+                    result = json.loads(
+                        connection.execute(
+                            "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                            (message_id,),
+                        ).fetchone()["result_json"]
                     )
+                    result["next_action"] = "x" * (MAX_NEXT_ACTION_CHARS + 1)
+                    connection.execute(
+                        "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                        (
+                            json.dumps(result, separators=(",", ":"), sort_keys=True),
+                            message_id,
+                        ),
+                    )
+                    connection.execute(
+                        "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
+                        "idempotency_key, payload_json, status, available_at, lease_token, "
+                        "lease_until, created_at, updated_at) "
+                        "VALUES (?, 'CONTINUE_TASK', ?, ?, '{}', 'LEASED', ?, ?, ?, ?, ?)",
+                        (
+                            "action_invalid_live_legacy_lease",
+                            legacy["task"]["task_id"],
+                            action_key,
+                            "2026-08-12T00:00:00.000000Z",
+                            "lease-invalid-legacy",
+                            "9999-12-31T23:59:59.999999Z",
+                            "2026-08-12T00:00:00.000000Z",
+                            "2026-08-12T00:00:00.000000Z",
+                        ),
+                    )
+                before = dict(
+                    workforce.database.connection.execute(
+                        "SELECT * FROM outbox_actions WHERE idempotency_key = ?",
+                        (action_key,),
+                    ).fetchone()
                 )
-                violations = workforce.check_invariants()
+
+                workforce.reconcile()
+
+                after = dict(
+                    workforce.database.connection.execute(
+                        "SELECT * FROM outbox_actions WHERE idempotency_key = ?",
+                        (action_key,),
+                    ).fetchone()
+                )
+                self.assertEqual(after, before)
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
                 self.assertIn(
-                    "WORK_REQUEST_TASK_BINDING_CONFLICT",
-                    {item["code"] for item in violations},
+                    "WORK_REQUEST_BINDING_INVALID",
+                    {
+                        item["code"]
+                        for item in workforce.check_invariants()
+                    },
+                )
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_rejects_conflicting_present_legacy_ack_statuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-conflicting-ack-status"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "conflicting-ack-status", "IN_PROGRESS"
+                )
+                with workforce.database.immediate() as connection:
+                    message_id = legacy["message_ids"][0]
+                    result = json.loads(
+                        connection.execute(
+                            "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                            (message_id,),
+                        ).fetchone()["result_json"]
+                    )
+                    result["status"] = "DONE"
+                    connection.execute(
+                        "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                        (
+                            json.dumps(result, separators=(",", ":"), sort_keys=True),
+                            message_id,
+                        ),
+                    )
+
+                reconciled = workforce.reconcile()
+
+                self.assertEqual(
+                    reconciled["failed_task_continuations"], legacy["message_ids"]
+                )
+                self.assertEqual(reconciled["resolved_legacy_work_request_groups"], [])
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+            finally:
+                workforce.close()
+
+    def test_v3_terminal_legacy_binding_archives_after_role_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-terminal-after-rotation"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "terminal-after-rotation", "DONE"
+                )
+                workforce.force_replace_for_test(
+                    legacy["receiver"]["role_id"],
+                    successor_session_id="legacy-terminal-successor",
+                )
+
+                self._assert_legacy_archived(workforce, legacy)
+            finally:
+                workforce.close()
+
+    def test_v3_malformed_legacy_ack_never_disappears_from_doctor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "legacy-malformed-ack"
+            )
+            try:
+                legacy = self._legacy_binding_conflict(
+                    workforce, "malformed-ack", "IN_PROGRESS"
+                )
+                malformed_id = legacy["message_ids"][0]
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "UPDATE consumed_messages SET result_json = '{' WHERE message_id = ?",
+                        (malformed_id,),
+                    )
+
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                reconciled = workforce.reconcile()
+                self.assertIn(malformed_id, reconciled["failed_task_continuations"])
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                violation = next(
+                    item
+                    for item in workforce.check_invariants()
+                    if item["code"] == "WORK_REQUEST_BINDING_INVALID"
+                    and item["message_id"] == malformed_id
+                )
+                self.assertEqual(
+                    violation["reason_code"], "WORK_REQUEST_LEGACY_ACK_INVALID"
                 )
             finally:
                 workforce.close()
@@ -1975,7 +3137,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
             )
         self.assertEqual(
             publish_plugin._validate_source(ROOT),
-            {"name": "agent-workforce", "version": "0.5.0"},
+            {"name": "agent-workforce", "version": "0.5.1"},
         )
 
     def test_v040_publisher_fails_closed_for_extra_skill_and_grill_files(self):
@@ -2225,7 +3387,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
         self.assertFalse((vendor / "SKILL.md").exists())
 
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
-        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.0")
+        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.1")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn("skills/execute-sol-luna-work/SKILL.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn(
