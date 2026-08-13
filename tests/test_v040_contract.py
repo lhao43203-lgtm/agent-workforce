@@ -448,6 +448,10 @@ class V040CoordinatorContractTests(unittest.TestCase):
         workforce: Workforce, *, message_id: str, source_task_id: str
     ) -> None:
         with workforce.database.immediate() as connection:
+            connection.execute(
+                "DELETE FROM project_settings "
+                "WHERE key = 'work_request_checkpoint_contract_v1'"
+            )
             body = json.loads(
                 connection.execute(
                     "SELECT body FROM messages WHERE message_id = ?", (message_id,)
@@ -1579,6 +1583,220 @@ class V040CoordinatorContractTests(unittest.TestCase):
             finally:
                 workforce.close()
 
+    def test_v3_reconcile_migrates_pre_cutover_schema1_acks_from_v051_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "pre-cutover-schema1"
+            )
+            try:
+                in_progress = self._acked_work(
+                    workforce,
+                    "pre-cutover-in-progress",
+                    count=2,
+                    bind_to_first=True,
+                )
+                done = self._acked_work(
+                    workforce,
+                    "pre-cutover-done",
+                    count=2,
+                    bind_to_first=True,
+                    status="DONE",
+                )
+                blocked = self._acked_work(
+                    workforce,
+                    "pre-cutover-blocked",
+                    count=2,
+                    bind_to_first=True,
+                    status="BLOCKED",
+                )
+                blocked_task = workforce.update_task(
+                    session_id=blocked["receiver"]["session_id"],
+                    task_id=blocked["task"]["task_id"],
+                    expected_version=blocked["task"]["version"],
+                    status="BLOCKED",
+                    checkpoint="Blocked legacy work remains durably checkpointed.",
+                    verification={"exact_next_action": "Await the frozen dependency."},
+                )
+                blocked["task"] = blocked_task
+
+                groups = (in_progress, done, blocked)
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "DELETE FROM project_settings "
+                        "WHERE key = 'work_request_checkpoint_contract_v1'"
+                    )
+                    for group in groups:
+                        for message in group["messages"]:
+                            message_id = message["message_id"]
+                            connection.execute(
+                                "DELETE FROM command_results WHERE command_id IN (?, ?)",
+                                (
+                                    f"work-request-task:{message_id}",
+                                    f"work-request-checkpoint:{message_id}",
+                                ),
+                            )
+                            connection.execute(
+                                "DELETE FROM outbox_actions WHERE idempotency_key = ?",
+                                (f"continue-task:{message_id}",),
+                            )
+
+                    first_in_progress = in_progress["messages"][0]["message_id"]
+                    row = connection.execute(
+                        "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                        (first_in_progress,),
+                    ).fetchone()
+                    result = json.loads(row["result_json"])
+                    result.pop("status", None)
+                    result.pop("next_action", None)
+                    connection.execute(
+                        "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                        (self._encoded(result), first_in_progress),
+                    )
+
+                    for message, ack_status in zip(
+                        done["messages"], ("BLOCKED", "IN_PROGRESS"), strict=True
+                    ):
+                        row = connection.execute(
+                            "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                            (message["message_id"],),
+                        ).fetchone()
+                        result = json.loads(row["result_json"])
+                        result["status"] = ack_status
+                        result.pop("next_action", None)
+                        connection.execute(
+                            "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                            (self._encoded(result), message["message_id"]),
+                        )
+
+                    for message in blocked["messages"]:
+                        row = connection.execute(
+                            "SELECT result_json FROM consumed_messages WHERE message_id = ?",
+                            (message["message_id"],),
+                        ).fetchone()
+                        result = json.loads(row["result_json"])
+                        result.pop("next_action", None)
+                        result["exact_next_action"] = "Await the frozen dependency."
+                        connection.execute(
+                            "UPDATE consumed_messages SET result_json = ? WHERE message_id = ?",
+                            (self._encoded(result), message["message_id"]),
+                        )
+
+                    failure = WorkforceError(
+                        "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED",
+                        "A v0.5 WORK_REQUEST acknowledgement requires its exact durable task and checkpoint ledgers",
+                        retryable=False,
+                    ).as_dict()
+                    action_index = 1
+                    for group in groups:
+                        for message in group["messages"]:
+                            message_id = message["message_id"]
+                            payload = {
+                                "message_id": message_id,
+                                "recipient_role_id": group["receiver"]["role_id"],
+                                "task_id": group["task"]["task_id"],
+                                "invalid_error": failure,
+                            }
+                            connection.execute(
+                                "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
+                                "idempotency_key, payload_json, status, available_at, "
+                                "last_error_json, created_at, updated_at) "
+                                "VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'FAILED', ?, ?, ?, ?)",
+                                (
+                                    f"action_{action_index:032x}",
+                                    group["task"]["task_id"],
+                                    f"continue-task:{message_id}",
+                                    self._encoded(payload),
+                                    "2026-08-12T00:00:00.000000Z",
+                                    self._encoded(failure),
+                                    "2026-08-12T00:00:00.000000Z",
+                                    "2026-08-12T00:00:00.000000Z",
+                                ),
+                            )
+                            action_index += 1
+
+                self.assertEqual(workforce.doctor()["database_status"], "FAIL")
+                result = workforce.reconcile()
+
+                self.assertEqual(result["failed_task_continuations"], [])
+                resolutions = {
+                    item["task_id"]: item["resolution"]
+                    for item in result["resolved_legacy_work_request_groups"]
+                }
+                self.assertEqual(
+                    resolutions,
+                    {
+                        in_progress["task"]["task_id"]: "TASK_CONTINUATION",
+                        done["task"]["task_id"]: "ARCHIVED_NO_CONTINUATION",
+                        blocked["task"]["task_id"]: "ARCHIVED_NO_CONTINUATION",
+                    },
+                )
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT COUNT(*) FROM outbox_actions "
+                        "WHERE idempotency_key LIKE 'continue-task:legacy:%' "
+                        "AND status = 'PENDING'"
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    workforce.database.connection.execute(
+                        "SELECT COUNT(*) FROM outbox_actions "
+                        "WHERE idempotency_key LIKE 'continue-task:msg_%' "
+                        "AND status != 'DONE'"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertIsNotNone(
+                    workforce.database.connection.execute(
+                        "SELECT 1 FROM project_settings "
+                        "WHERE key = 'work_request_checkpoint_contract_v1'"
+                    ).fetchone()
+                )
+                self.assertEqual(workforce.doctor()["database_status"], "PASS")
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_rejects_post_cutover_schema1_ack_without_ledgers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "post-cutover-schema1"
+            )
+            try:
+                work = self._acked_work(
+                    workforce,
+                    "post-cutover-schema1",
+                    count=1,
+                )
+                message_id = work["messages"][0]["message_id"]
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "DELETE FROM command_results WHERE command_id IN (?, ?)",
+                        (
+                            f"work-request-task:{message_id}",
+                            f"work-request-checkpoint:{message_id}",
+                        ),
+                    )
+                    connection.execute(
+                        "DELETE FROM outbox_actions WHERE idempotency_key = ?",
+                        (f"continue-task:{message_id}",),
+                    )
+
+                doctor = workforce.doctor()
+                self.assertEqual(doctor["database_status"], "FAIL")
+                self.assertIn(
+                    "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED",
+                    {
+                        item.get("reason_code")
+                        for item in doctor["invariant_violations"]
+                    },
+                )
+
+                result = workforce.reconcile()
+                self.assertEqual(result["failed_task_continuations"], [message_id])
+                self.assertEqual(result["resolved_legacy_work_request_groups"], [])
+            finally:
+                workforce.close()
+
     def test_v3_reconcile_quarantines_a_fabricated_single_continuation(self):
         with tempfile.TemporaryDirectory() as directory:
             workforce, _platform = self._activate_v3(
@@ -2243,7 +2461,14 @@ class V040CoordinatorContractTests(unittest.TestCase):
                     tasks.append(task)
                 with workforce.database.immediate() as connection:
                     connection.execute(
+                        "DELETE FROM project_settings "
+                        "WHERE key = 'work_request_checkpoint_contract_v1'"
+                    )
+                    connection.execute(
                         "DELETE FROM outbox_actions WHERE action_type = 'CONTINUE_TASK'"
+                    )
+                    connection.execute(
+                        "DELETE FROM command_results WHERE command_id LIKE 'work-request-%'"
                     )
                     for message in messages:
                         connection.execute(
@@ -3137,7 +3362,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
             )
         self.assertEqual(
             publish_plugin._validate_source(ROOT),
-            {"name": "agent-workforce", "version": "0.5.1"},
+            {"name": "agent-workforce", "version": "0.5.2"},
         )
 
     def test_v040_publisher_fails_closed_for_extra_skill_and_grill_files(self):
@@ -3387,7 +3612,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
         self.assertFalse((vendor / "SKILL.md").exists())
 
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
-        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.1")
+        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.2")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn("skills/execute-sol-luna-work/SKILL.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn(

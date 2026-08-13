@@ -1,6 +1,6 @@
 {
   "name": "agent-workforce",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Durable Agent roles plus a governed 15-role enterprise Web/SaaS organization and Skill/Graphify orchestration for Codex.",
   "author": {
     "name": "Local developer"

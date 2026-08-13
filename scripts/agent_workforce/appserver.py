@@ -304,7 +304,7 @@ class AppServerClient:
                     "clientInfo": {
                         "name": "agent-workforce",
                         "title": "Agent Workforce",
-                        "version": "0.5.1",
+                        "version": "0.5.2",
                     }
                 },
             )

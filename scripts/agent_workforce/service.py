@@ -35,6 +35,7 @@ MAX_NEXT_ACTION_CHARS = 4_096
 MAX_COMMAND_ID_CHARS = 256
 MAX_LEGACY_WORK_REQUEST_BINDINGS = 100
 LEGACY_WORK_REQUEST_RECEIPT_PREFIX = "legacy_work_request_binding_v1:"
+WORK_REQUEST_CHECKPOINT_CUTOVER_KEY = "work_request_checkpoint_contract_v1"
 MESSAGE_LEASE_SECONDS = 300
 CONTINUATION_HOLD_AT = "9999-12-31T23:59:59.999999Z"
 AUTO_GATE_STATUSES = {"UNVERIFIED", "READY", "DEGRADED", "DISABLED"}
@@ -615,6 +616,9 @@ class Workforce:
                     """,
                     (json_dumps(auto_gate), utc_now()),
                 )
+                self._ensure_work_request_checkpoint_cutover(
+                    connection, now=utc_now()
+                )
             self.render_views()
             return {
                 "project_id": marker["project_id"],
@@ -651,6 +655,7 @@ class Workforce:
                 """,
                 (json_dumps(auto_gate), utc_now()),
             )
+            self._ensure_work_request_checkpoint_cutover(connection, now=utc_now())
         self._migrate_managed_paths()
         self.render_views()
         return {
@@ -660,6 +665,56 @@ class Workforce:
             "schema_version": SCHEMA_VERSION,
             "device_id": self.device_id,
         }
+
+    @staticmethod
+    def _work_request_checkpoint_cutover(
+        connection: sqlite3.Connection,
+    ) -> tuple[bool, str | None]:
+        row = connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = ?",
+            (WORK_REQUEST_CHECKPOINT_CUTOVER_KEY,),
+        ).fetchone()
+        if row is None:
+            return False, None
+        try:
+            value = json.loads(row["value_json"])
+        except (TypeError, json.JSONDecodeError):
+            return True, None
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"schema_version", "cutover_at"}
+            or value.get("schema_version") != 1
+            or not isinstance(value.get("cutover_at"), str)
+            or not value["cutover_at"].endswith("Z")
+        ):
+            return True, None
+        return True, value["cutover_at"]
+
+    def _ensure_work_request_checkpoint_cutover(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now: str,
+    ) -> str:
+        exists, cutover_at = self._work_request_checkpoint_cutover(connection)
+        if exists:
+            if cutover_at is None:
+                raise WorkforceError(
+                    "WORK_REQUEST_CHECKPOINT_CUTOVER_INVALID",
+                    "The durable WORK_REQUEST checkpoint cutover is invalid",
+                )
+            return cutover_at
+        details = {"schema_version": 1, "cutover_at": now}
+        connection.execute(
+            "INSERT INTO project_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+            (WORK_REQUEST_CHECKPOINT_CUTOVER_KEY, json_dumps(details), now),
+        )
+        connection.execute(
+            "INSERT INTO audit_events(audit_id, event_type, details_json, created_at) "
+            "VALUES (?, 'WORK_REQUEST_CHECKPOINT_CONTRACT_ACTIVATED', ?, ?)",
+            (new_id("audit"), json_dumps(details), now),
+        )
+        return now
 
     def set_auto_gate(self, status: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
         if status not in AUTO_GATE_STATUSES:
@@ -10289,6 +10344,9 @@ class Workforce:
         ).fetchall()
         violations.extend({"code": "ACK_LEDGER", **dict(row)} for row in ack_mismatches)
         if self._current_organization_template_version(connection) == 3:
+            cutover_exists, cutover_at = self._work_request_checkpoint_cutover(connection)
+            if cutover_exists and cutover_at is None:
+                violations.append({"code": "WORK_REQUEST_CHECKPOINT_CUTOVER_INVALID"})
             bindings_by_task: dict[str, list[dict[str, Any]]] = {}
             for binding in self._acked_work_request_bindings(connection):
                 error = binding.get("invalid_error")
@@ -10450,6 +10508,9 @@ class Workforce:
     def _acked_work_request_bindings(
         connection: sqlite3.Connection,
     ) -> list[dict[str, Any]]:
+        cutover_exists, cutover_at = Workforce._work_request_checkpoint_cutover(
+            connection
+        )
         rows = connection.execute(
             """
             SELECT m.message_id, m.recipient_role_id, m.body, c.result_json,
@@ -10496,11 +10557,11 @@ class Workforce:
             if not isinstance(body, dict) or body.get("kind") != "WORK_REQUEST":
                 continue
             request_id = body.get("request_id")
-            is_legacy = "schema_version" not in body
+            has_legacy_schema = "schema_version" not in body
             if not isinstance(request_id, str) or not request_id:
                 reject(row, "WORK_REQUEST_LEGACY_ENVELOPE_INVALID", "A WORK_REQUEST requires its original non-empty request_id")
                 continue
-            if not is_legacy and body.get("schema_version") != 1:
+            if not has_legacy_schema and body.get("schema_version") != 1:
                 reject(row, "WORK_REQUEST_LEGACY_ENVELOPE_INVALID", "An acknowledged WORK_REQUEST has an unsupported durable schema")
                 continue
             raw_result = row["result_json"]
@@ -10570,7 +10631,19 @@ class Workforce:
                     "baseline_task_version": checkpoint_result["version"],
                     "baseline_checkpoint": checkpoint_result["checkpoint"],
                 }
-            if not is_legacy and canonical is None:
+            no_checkpoint_ledgers = (
+                row["create_type"] is None and row["checkpoint_type"] is None
+            )
+            consumed_at = row["consumed_at"]
+            pre_cutover = (
+                no_checkpoint_ledgers
+                and isinstance(consumed_at, str)
+                and (
+                    not cutover_exists
+                    or (isinstance(cutover_at, str) and consumed_at <= cutover_at)
+                )
+            )
+            if canonical is None and not pre_cutover:
                 reject(row, "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED", "A v0.5 WORK_REQUEST acknowledgement requires its exact durable task and checkpoint ledgers", task_id=task_id)
                 continue
             bindings.append(
@@ -10610,6 +10683,7 @@ class Workforce:
             for binding in bindings
             if binding.get("ack_status") is not None
         }
+        task_status = bindings[0].get("task_status") if bindings else None
         if (
             len(message_ids) < 1
             or len(message_ids) > MAX_LEGACY_WORK_REQUEST_BINDINGS
@@ -10622,9 +10696,14 @@ class Workforce:
                 for binding in bindings
                 if binding.get("ack_status") is not None
             )
-            or len(present_ack_statuses) > 1
+            or any(binding.get("task_status") != task_status for binding in bindings)
             or (
-                present_ack_statuses
+                task_status not in TERMINAL_TASK_STATUSES
+                and len(present_ack_statuses) > 1
+            )
+            or (
+                task_status not in TERMINAL_TASK_STATUSES
+                and present_ack_statuses
                 and next(iter(present_ack_statuses))
                 not in {"IN_PROGRESS", bindings[0].get("task_status")}
             )
@@ -10839,9 +10918,13 @@ class Workforce:
                 if isinstance(verification, dict)
                 else None
             )
+            if not (isinstance(next_action, str) and next_action.strip()) and isinstance(
+                verification, dict
+            ):
+                next_action = verification.get("exact_next_action")
             if not checkpoint_text.strip() or not (
                 isinstance(next_action, str) and next_action.strip()
-            ):
+            ) or len(next_action) > MAX_NEXT_ACTION_CHARS:
                 return None
             resolution = "ARCHIVED_NO_CONTINUATION"
         elif task_status in {"DONE", "CANCELLED"}:
@@ -10994,6 +11077,28 @@ class Workforce:
             payload = json.loads(raw_payload)
         except (TypeError, json.JSONDecodeError):
             return False
+        v051_failure = payload.get("invalid_error") if isinstance(payload, dict) else None
+        if row["status"] == "FAILED" and isinstance(v051_failure, dict):
+            return (
+                set(payload) == {
+                    "message_id",
+                    "recipient_role_id",
+                    "task_id",
+                    "invalid_error",
+                }
+                and payload.get("message_id") == binding["message_id"]
+                and payload.get("recipient_role_id") == binding["recipient_role_id"]
+                and payload.get("task_id") == binding["task_id"]
+                and set(v051_failure) == {
+                    "code",
+                    "message",
+                    "retryable",
+                    "details",
+                }
+                and v051_failure.get("code")
+                == "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED"
+                and v051_failure.get("retryable") is False
+            )
         canonical_keys = {
             "task_id",
             "message_id",
@@ -11450,6 +11555,7 @@ class Workforce:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            self._ensure_work_request_checkpoint_cutover(connection, now=now)
             requeued_messages = self._requeue_expired_message_deliveries(
                 connection, now=now
             )

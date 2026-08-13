@@ -44,7 +44,7 @@ Use this shape:
         {
           "namespace": "agent-workforce",
           "name": "manage-agent-workforce",
-          "version": "0.5.1",
+          "version": "0.5.2",
           "content_hash": "<sha256-of-raw-skill-bytes>",
           "availability_state": "AVAILABLE_NOW",
           "selection": "PRIMARY",
