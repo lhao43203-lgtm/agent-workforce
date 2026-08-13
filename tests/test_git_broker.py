@@ -630,6 +630,59 @@ class ManagedGitBrokerTests(unittest.TestCase):
         finally:
             workforce.close()
 
+    def test_recovery_hashes_a_large_67_path_staged_diff_without_reexecuting_add(self) -> None:
+        self.initialize_repository()
+        paths: list[str] = []
+        for index in range(66):
+            relative = f"apps/web/src/recovery/file-{index:02d}.ts"
+            source = self.project.joinpath(*Path(relative).parts)
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(f"export const value{index} = {index};\n", encoding="utf-8")
+            paths.append(relative)
+        binary_path = "apps/web/public/recovery-proof.bin"
+        binary = self.project.joinpath(*Path(binary_path).parts)
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(os.urandom(git_broker._MAX_OUTPUT_BYTES + 131_072))
+        paths.append(binary_path)
+
+        original_persist = git_broker._persist_receipt
+        crashed = False
+
+        def crash_after_git(*args, **kwargs):
+            nonlocal crashed
+            if not crashed and kwargs.get("outcome") == "COMPLETED":
+                crashed = True
+                raise KeyboardInterrupt("simulated process loss after large ADD_PATHS")
+            return original_persist(*args, **kwargs)
+
+        with patch.object(git_broker, "_persist_receipt", side_effect=crash_after_git):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_broker(
+                    "release-manager",
+                    command_id="recoverable-large-add",
+                    operation="ADD_PATHS",
+                    args={"paths": paths},
+                )
+
+        recover_code, recovered = self.run_broker(
+            "release-manager",
+            command_id="recover-large-add-reservation",
+            operation="RECOVER",
+            args={},
+        )
+        replay_code, replayed = self.run_broker(
+            "release-manager",
+            command_id="recoverable-large-add",
+            operation="ADD_PATHS",
+            args={"paths": paths},
+        )
+
+        self.assertEqual(recover_code, 0, recovered)
+        self.assertEqual(recovered["data"]["recovered_outcome"], "COMPLETED")
+        self.assertEqual(recovered["data"]["receipt"]["post"]["state"]["staged_paths"], sorted(paths))
+        self.assertEqual(replay_code, 0, replayed)
+        self.assertTrue(replayed["data"]["replayed"])
+
     def test_managed_commit_disables_hooks_and_replays_without_a_second_commit(self) -> None:
         self.initialize_repository()
         marker = self.project / "hook-ran.txt"

@@ -28,6 +28,7 @@ _MUTATIONS = {"INIT", "ADD_PATHS", "COMMIT", "REVERT"}
 _OPERATIONS = _MUTATIONS | {"STATUS", "DIFF", "RECOVER"}
 _ACTIVE_SETTING = "git_broker_active_v1"
 _MAX_OUTPUT_BYTES = 524_288
+_MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
 _MAX_RECEIPT_BYTES = 1_048_576
 _MAX_PATHS = 256
 _MAX_PATH_BYTES = 512
@@ -242,7 +243,10 @@ def _run_bounded(
     arguments: list[str],
     *,
     timeout: float = 30.0,
+    max_output_bytes: int = _MAX_OUTPUT_BYTES,
 ) -> tuple[int, bytes, bytes]:
+    if not 0 < max_output_bytes <= _MAX_EVIDENCE_BYTES:
+        raise ValueError("max_output_bytes exceeds the managed Git evidence bound")
     argv = [*_fixed_git_prefix(git), *arguments]
     if sum(len(value.encode("utf-8")) + 1 for value in argv) > _MAX_ARGV_BYTES:
         _fail("INVALID_GIT_BROKER_REQUEST", "Managed Git arguments exceed the platform-safe bound")
@@ -272,7 +276,7 @@ def _run_bounded(
                     chunk = stream.read(65_536)
                     if not chunk:
                         return
-                    remaining = _MAX_OUTPUT_BYTES - len(outputs[index])
+                    remaining = max_output_bytes - len(outputs[index])
                     if len(chunk) > remaining:
                         outputs[index].extend(chunk[: max(0, remaining)])
                         exceeded.set()
@@ -309,13 +313,25 @@ def _run_bounded(
             _fail(
                 "GIT_BROKER_OUTPUT_TOO_LARGE",
                 "Managed Git output exceeded the bounded response limit",
-                max_bytes=_MAX_OUTPUT_BYTES,
+                max_bytes=max_output_bytes,
             )
         return return_code, bytes(outputs[0]), bytes(outputs[1])
 
 
-def _git_bytes(git: Path, project: Path, arguments: list[str], *, allow_failure: bool = False) -> bytes:
-    status, stdout, stderr = _run_bounded(git, project, arguments)
+def _git_bytes(
+    git: Path,
+    project: Path,
+    arguments: list[str],
+    *,
+    allow_failure: bool = False,
+    max_output_bytes: int = _MAX_OUTPUT_BYTES,
+) -> bytes:
+    status, stdout, stderr = _run_bounded(
+        git,
+        project,
+        arguments,
+        max_output_bytes=max_output_bytes,
+    )
     if status and not allow_failure:
         _fail(
             "GIT_BROKER_COMMAND_FAILED",
@@ -597,7 +613,12 @@ def _state(git: Path, project: Path) -> dict[str, Any]:
     branch = _git_text(git, project, ["symbolic-ref", "--quiet", "--short", "HEAD"], allow_failure=True).strip() or None
     staged_raw = _git_text(git, project, ["diff", "--cached", "--name-only", "--no-renames", "-z"])
     staged = [value for value in staged_raw.split("\x00") if value]
-    staged_diff = _git_bytes(git, project, ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--"])
+    staged_diff = _git_bytes(
+        git,
+        project,
+        ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--"],
+        max_output_bytes=_MAX_EVIDENCE_BYTES,
+    )
     status = _git_bytes(git, project, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all"])
     index = _bounded_regular_bytes(project / ".git" / "index", label=".git/index", limit=64 * 1024 * 1024)
     return {
