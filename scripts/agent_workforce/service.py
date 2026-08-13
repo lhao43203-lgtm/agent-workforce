@@ -10370,9 +10370,17 @@ class Workforce:
                         "FROM outbox_actions WHERE idempotency_key = ?",
                         (f"continue-task:{binding['message_id']}",),
                     ).fetchone()
+                    action_matches = action is not None and (
+                        self._evidenced_terminal_single_continuation_matches(
+                            action, binding=binding
+                        )
+                        if binding["task_status"] in {"DONE", "BLOCKED"}
+                        else self._legacy_single_continuation_matches(
+                            action, binding=binding
+                        )
+                    )
                     if (binding["task_status"] == "IN_PROGRESS" and action is None) or (
-                        action is not None
-                        and not self._legacy_single_continuation_matches(action, binding=binding)
+                        action is not None and not action_matches
                     ):
                         violations.append(
                             {
@@ -10581,7 +10589,8 @@ class Workforce:
                 reject(row, "WORK_REQUEST_LEGACY_ACK_INVALID", "A legacy WORK_REQUEST acknowledgement must bind its exact request and receiving task")
                 continue
             task = connection.execute(
-                "SELECT owner_role_id, status, version, checkpoint, verification_json "
+                "SELECT owner_role_id, status, version, checkpoint, artifacts_json, "
+                "verification_json "
                 "FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
             if task is None or task["owner_role_id"] != row["recipient_role_id"]:
@@ -10595,6 +10604,10 @@ class Workforce:
                 verification = json.loads(task["verification_json"])
             except (TypeError, json.JSONDecodeError):
                 verification = {}
+            try:
+                artifacts = json.loads(task["artifacts_json"])
+            except (TypeError, json.JSONDecodeError):
+                artifacts = []
             try:
                 create_result = json.loads(row["create_result"])
                 checkpoint_result = json.loads(row["checkpoint_result"])
@@ -10655,6 +10668,7 @@ class Workforce:
                     "ack_status": result.get("status"),
                     "baseline_task_version": task["version"],
                     "baseline_checkpoint": task["checkpoint"],
+                    "task_artifacts": artifacts if isinstance(artifacts, list) else [],
                     "task_verification": verification if isinstance(verification, dict) else {},
                     "canonical_continuation_payload": canonical,
                 }
@@ -11079,7 +11093,77 @@ class Workforce:
         except (TypeError, json.JSONDecodeError):
             return False
         expected = binding.get("canonical_continuation_payload")
-        return isinstance(expected, dict) and payload == expected
+        return isinstance(expected, dict) and payload in (
+            expected,
+            {**expected, "task_status": "IN_PROGRESS", "ack_status": "IN_PROGRESS"},
+        )
+
+    @staticmethod
+    def _legacy_single_continuation_has_obsolete_shape(
+        row: sqlite3.Row,
+        *,
+        binding: dict[str, Any],
+    ) -> bool:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        expected = binding.get("canonical_continuation_payload")
+        return isinstance(expected, dict) and payload == {
+            **expected,
+            "task_status": "IN_PROGRESS",
+            "ack_status": "IN_PROGRESS",
+        }
+
+    @classmethod
+    def _evidenced_terminal_single_continuation_matches(
+        cls,
+        row: sqlite3.Row,
+        *,
+        binding: dict[str, Any],
+    ) -> bool:
+        if not cls._legacy_single_continuation_matches(row, binding=binding):
+            return False
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        baseline_version = payload.get("baseline_task_version")
+        baseline_checkpoint = payload.get("baseline_checkpoint")
+        current_checkpoint = binding.get("baseline_checkpoint")
+        if (
+            type(baseline_version) is not int
+            or binding.get("baseline_task_version", 0) <= baseline_version
+            or not isinstance(current_checkpoint, str)
+            or not current_checkpoint.strip()
+            or (
+                isinstance(baseline_checkpoint, str)
+                and current_checkpoint.strip() == baseline_checkpoint.strip()
+            )
+        ):
+            return False
+        verification = binding.get("task_verification")
+        if binding.get("task_status") == "DONE":
+            return (
+                isinstance(binding.get("task_artifacts"), list)
+                and bool(binding["task_artifacts"])
+                and isinstance(verification, dict)
+                and bool(verification)
+            )
+        if binding.get("task_status") == "BLOCKED":
+            next_action = (
+                verification.get("next_action")
+                if isinstance(verification, dict)
+                else None
+            )
+            return (
+                isinstance(verification, dict)
+                and bool(verification)
+                and isinstance(next_action, str)
+                and bool(next_action.strip())
+                and len(next_action) <= MAX_NEXT_ACTION_CHARS
+            )
+        return False
 
     @staticmethod
     def _legacy_group_member_action_matches(
@@ -11525,17 +11609,32 @@ class Workforce:
                 continue
 
             binding = task_bindings[0]
-            if not (
-                binding["task_status"] == "IN_PROGRESS"
-                and binding["ack_status"] == "IN_PROGRESS"
-            ):
-                continue
             continuation_key = f"continue-task:{binding['message_id']}"
             existing_action = connection.execute(
                 "SELECT action_type, aggregate_id, payload_json, status "
                 "FROM outbox_actions WHERE idempotency_key = ?",
                 (continuation_key,),
             ).fetchone()
+            if binding["task_status"] in {"DONE", "BLOCKED"}:
+                if existing_action is None or existing_action["status"] == "LEASED":
+                    continue
+                if self._evidenced_terminal_single_continuation_matches(
+                    existing_action, binding=binding
+                ) and self._legacy_single_continuation_has_obsolete_shape(
+                    existing_action, binding=binding
+                ):
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'DONE', lease_token = NULL, "
+                        "lease_until = NULL, updated_at = ? "
+                        "WHERE idempotency_key = ? AND status = 'PENDING'",
+                        (now, continuation_key),
+                    )
+                continue
+            if not (
+                binding["task_status"] == "IN_PROGRESS"
+                and binding["ack_status"] == "IN_PROGRESS"
+            ):
+                continue
             if existing_action is not None:
                 if existing_action["status"] == "LEASED":
                     continue
