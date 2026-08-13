@@ -2,7 +2,7 @@
 
 ## Adoption boundary
 
-Plugin 0.5.5 bundles `enterprise-web-saas-14` versions 1, 2, and 3. New projects default to version 3 with the same 15 permanent roles as v2; versions 1 and 2 remain immutable, explicitly selectable legacy templates. v3 adds an exact runtime policy: every permanent role window uses `gpt-5.6-sol` with Codex effort `ultra`, and only the six code aliases may use the governed Luna execution Skill. Adopt a template only in an initialized project when the current organization-controller root is unbound, no other template is adopted, and the project is not an imported or moving device copy. Adoption is a durable project choice: ordinary `role register` and aliases outside the saved template are rejected afterward.
+Plugin 0.5.6 bundles `enterprise-web-saas-14` versions 1, 2, and 3. New projects default to version 3 with the same 15 permanent roles as v2; versions 1 and 2 remain immutable, explicitly selectable legacy templates. v3 adds an exact runtime policy: every permanent role window uses `gpt-5.6-sol` with Codex effort `ultra`, and only the six code aliases may use the governed Luna execution Skill. Adopt a template only in an initialized project when the current organization-controller root is unbound, no other template is adopted, and the project is not an imported or moving device copy. Adoption is a durable project choice: ordinary `role register` and aliases outside the saved template are rejected afterward.
 
 Every organization mutation uses a stable `command_id`; replaying the same logical command and payload returns the saved result, while reusing the ID with another payload is an idempotency conflict. CLI responses keep the common `{ok, code, data, nextActions}` success envelope and structured error envelope.
 
