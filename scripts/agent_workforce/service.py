@@ -11077,12 +11077,16 @@ class Workforce:
         row: sqlite3.Row,
         *,
         binding: dict[str, Any],
+        allow_failed: bool = False,
     ) -> bool:
         raw_payload = row["payload_json"]
+        allowed_statuses = {"PENDING", "LEASED", "DONE"}
+        if allow_failed:
+            allowed_statuses.add("FAILED")
         if (
             row["action_type"] != "CONTINUE_TASK"
             or row["aggregate_id"] != binding["task_id"]
-            or row["status"] not in {"PENDING", "LEASED", "DONE"}
+            or row["status"] not in allowed_statuses
             or (binding["task_status"] == "IN_PROGRESS" and row["status"] == "DONE")
             or not isinstance(raw_payload, str)
             or len(raw_payload.encode("utf-8")) > MAX_STATE_JSON_BYTES
@@ -11122,7 +11126,9 @@ class Workforce:
         *,
         binding: dict[str, Any],
     ) -> bool:
-        if not cls._legacy_single_continuation_matches(row, binding=binding):
+        if not cls._legacy_single_continuation_matches(
+            row, binding=binding, allow_failed=True
+        ):
             return False
         try:
             payload = json.loads(row["payload_json"])
@@ -11151,11 +11157,11 @@ class Workforce:
                 and bool(verification)
             )
         if binding.get("task_status") == "BLOCKED":
-            next_action = (
-                verification.get("next_action")
-                if isinstance(verification, dict)
-                else None
-            )
+            next_action = None
+            if isinstance(verification, dict):
+                next_action = verification.get("next_action")
+                if not isinstance(next_action, str) or not next_action.strip():
+                    next_action = verification.get("exact_next_action")
             return (
                 isinstance(verification, dict)
                 and bool(verification)
@@ -11620,15 +11626,19 @@ class Workforce:
                     continue
                 if self._evidenced_terminal_single_continuation_matches(
                     existing_action, binding=binding
-                ) and self._legacy_single_continuation_has_obsolete_shape(
-                    existing_action, binding=binding
                 ):
-                    connection.execute(
-                        "UPDATE outbox_actions SET status = 'DONE', lease_token = NULL, "
-                        "lease_until = NULL, updated_at = ? "
-                        "WHERE idempotency_key = ? AND status = 'PENDING'",
-                        (now, continuation_key),
-                    )
+                    if (
+                        existing_action["status"] == "FAILED"
+                        or self._legacy_single_continuation_has_obsolete_shape(
+                            existing_action, binding=binding
+                        )
+                    ):
+                        connection.execute(
+                            "UPDATE outbox_actions SET status = 'DONE', lease_token = NULL, "
+                            "lease_until = NULL, last_error_json = NULL, updated_at = ? "
+                            "WHERE idempotency_key = ? AND status IN ('PENDING', 'FAILED')",
+                            (now, continuation_key),
+                        )
                 continue
             if not (
                 binding["task_status"] == "IN_PROGRESS"

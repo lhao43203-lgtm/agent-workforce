@@ -1973,6 +1973,60 @@ class V040CoordinatorContractTests(unittest.TestCase):
             finally:
                 workforce.close()
 
+    def test_v3_reconcile_settles_an_evidenced_failed_canonical_continuation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workforce, _platform = self._activate_v3(
+                Path(directory), "failed-canonical-single-continuation"
+            )
+            try:
+                work = self._acked_work(
+                    workforce, "failed-canonical-single-continuation"
+                )
+                message_id = work["messages"][0]["message_id"]
+                action_key = f"continue-task:{message_id}"
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'FAILED', "
+                        "last_error_json = ? WHERE idempotency_key = ?",
+                        (
+                            self._encoded(
+                                {
+                                    "code": "APP_SERVER_REMOTE_ERROR",
+                                    "message": "The original continuation transport failed.",
+                                    "retryable": False,
+                                    "details": {},
+                                }
+                            ),
+                            action_key,
+                        ),
+                    )
+
+                task = workforce.get_task(work["task"]["task_id"])
+                workforce.update_task(
+                    session_id=work["receiver"]["session_id"],
+                    task_id=task["task_id"],
+                    expected_version=task["version"],
+                    status="BLOCKED",
+                    checkpoint="The bounded review completed after the failed wake transport.",
+                    verification={
+                        "exact_next_action": "Await the exact external approval."
+                    },
+                )
+
+                self.assertEqual(workforce.doctor()["database_status"], "PASS")
+                reconciled = workforce.reconcile()
+
+                self.assertEqual(reconciled["failed_task_continuations"], [])
+                action = workforce.database.connection.execute(
+                    "SELECT status, last_error_json FROM outbox_actions "
+                    "WHERE idempotency_key = ?",
+                    (action_key,),
+                ).fetchone()
+                self.assertEqual(action["status"], "DONE")
+                self.assertIsNone(action["last_error_json"])
+            finally:
+                workforce.close()
+
     def test_v3_reconcile_archives_terminal_and_blocked_legacy_bindings(self):
         for status in ("DONE", "CANCELLED", "BLOCKED"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
