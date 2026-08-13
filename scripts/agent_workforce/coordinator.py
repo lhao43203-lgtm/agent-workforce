@@ -1077,9 +1077,11 @@ class Coordinator:
             retryable=False,
         )
         verification = task.get("verification")
-        next_action = (
-            verification.get("next_action") if isinstance(verification, dict) else None
-        )
+        next_action = None
+        if isinstance(verification, dict):
+            next_action = verification.get("next_action")
+            if not isinstance(next_action, str) or not next_action.strip():
+                next_action = verification.get("exact_next_action")
         if (
             not isinstance(verification, dict)
             or not verification
@@ -1088,7 +1090,7 @@ class Coordinator:
         ):
             raise WorkforceError(
                 "TASK_CONTINUATION_BLOCKED_EVIDENCE_REQUIRED",
-                "A BLOCKED continuation needs evidence and one exact verification.next_action",
+                "A BLOCKED continuation needs evidence and one exact next action",
                 retryable=False,
                 details={"task_id": task.get("task_id")},
             )

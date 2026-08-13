@@ -3278,6 +3278,18 @@ class V040CoordinatorContractTests(unittest.TestCase):
             finally:
                 workforce.close()
 
+    def test_v3_continuation_accepts_the_legacy_exact_next_action_evidence(self):
+        Coordinator._assert_blocked_task_evidence(
+            {
+                "task_id": "task_" + "a" * 32,
+                "checkpoint": "The compatibility recovery checkpoint advanced.",
+                "verification": {
+                    "exact_next_action": "Resume the same durable task after recovery."
+                },
+            },
+            previous_checkpoint="The original continuation checkpoint.",
+        )
+
     def test_v3_rotation_successor_and_continuation_keep_exact_role_runtime(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
