@@ -250,7 +250,7 @@ class AppServerClientTests(unittest.TestCase):
                 if message.get("method") == "initialize"
             )
             self.assertEqual(
-                initialize_request["params"]["clientInfo"]["version"], "0.5.6"
+                initialize_request["params"]["clientInfo"]["version"], "0.5.7"
             )
         finally:
             client.close()
