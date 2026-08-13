@@ -1688,13 +1688,23 @@ class V040CoordinatorContractTests(unittest.TestCase):
                     ).as_dict()
                     action_index = 1
                     for group in groups:
-                        for message in group["messages"]:
+                        for message_index, message in enumerate(group["messages"]):
                             message_id = message["message_id"]
                             payload = {
                                 "message_id": message_id,
                                 "recipient_role_id": group["receiver"]["role_id"],
                                 "task_id": group["task"]["task_id"],
                             }
+                            if group is in_progress and message_index == 1:
+                                payload.update(
+                                    {
+                                        "next_action": "Resume mixed legacy work.",
+                                        "baseline_task_version": group["task"]["version"],
+                                        "baseline_checkpoint": group["task"]["checkpoint"],
+                                        "task_status": "IN_PROGRESS",
+                                        "ack_status": "IN_PROGRESS",
+                                    }
+                                )
                             connection.execute(
                                 "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
                                 "idempotency_key, payload_json, status, available_at, "
@@ -1745,6 +1755,42 @@ class V040CoordinatorContractTests(unittest.TestCase):
                     ).fetchone()[0],
                     0,
                 )
+                grouped_action = workforce.database.connection.execute(
+                    "SELECT idempotency_key FROM outbox_actions "
+                    "WHERE idempotency_key LIKE ?",
+                    (f"continue-task:legacy:{in_progress['task']['task_id']}:%",),
+                ).fetchone()
+                self.assertIsNotNone(grouped_action)
+                collision = WorkforceError(
+                    "WORK_REQUEST_LEGACY_GROUP_COLLISION",
+                    "A grouped legacy continuation does not match its exact durable resolution",
+                    retryable=False,
+                    details={"task_id": in_progress["task"]["task_id"]},
+                ).as_dict()
+                with workforce.database.immediate() as connection:
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'FAILED', last_error_json = ? "
+                        "WHERE idempotency_key = ?",
+                        (
+                            self._encoded(collision),
+                            grouped_action["idempotency_key"],
+                        ),
+                    )
+
+                repeated = workforce.reconcile()
+                self.assertEqual(repeated["failed_task_continuations"], [])
+                self.assertIn(
+                    in_progress["task"]["task_id"],
+                    {
+                        item["task_id"]
+                        for item in repeated["resolved_legacy_work_request_groups"]
+                    },
+                )
+                repaired_action = workforce.database.connection.execute(
+                    "SELECT status FROM outbox_actions WHERE idempotency_key = ?",
+                    (grouped_action["idempotency_key"],),
+                ).fetchone()
+                self.assertEqual(repaired_action["status"], "PENDING")
                 self.assertIsNotNone(
                     workforce.database.connection.execute(
                         "SELECT 1 FROM project_settings "
@@ -3361,7 +3407,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
             )
         self.assertEqual(
             publish_plugin._validate_source(ROOT),
-            {"name": "agent-workforce", "version": "0.5.3"},
+            {"name": "agent-workforce", "version": "0.5.4"},
         )
 
     def test_v040_publisher_fails_closed_for_extra_skill_and_grill_files(self):
@@ -3611,7 +3657,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
         self.assertFalse((vendor / "SKILL.md").exists())
 
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
-        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.3")
+        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.4")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn("skills/execute-sol-luna-work/SKILL.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn(

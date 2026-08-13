@@ -10991,12 +10991,16 @@ class Workforce:
         group: dict[str, Any],
         receipt: dict[str, Any],
         task_status: str,
+        allow_failed: bool = False,
     ) -> bool:
         raw_payload = row["payload_json"]
+        allowed_statuses = {"PENDING", "LEASED", "DONE"}
+        if allow_failed:
+            allowed_statuses.add("FAILED")
         if (
             row["action_type"] != "CONTINUE_TASK"
             or row["aggregate_id"] != group["task_id"]
-            or row["status"] not in {"PENDING", "LEASED", "DONE"}
+            or row["status"] not in allowed_statuses
             or (task_status == "IN_PROGRESS" and row["status"] == "DONE")
             or not isinstance(raw_payload, str)
             or len(raw_payload.encode("utf-8")) > MAX_STATE_JSON_BYTES
@@ -11034,6 +11038,27 @@ class Workforce:
         )
 
     @staticmethod
+    def _legacy_group_collision_failure_matches(
+        row: sqlite3.Row, *, task_id: str
+    ) -> bool:
+        raw_error = row["last_error_json"]
+        if (
+            not isinstance(raw_error, str)
+            or len(raw_error.encode("utf-8")) > MAX_STATE_JSON_BYTES
+        ):
+            return False
+        try:
+            error = json.loads(raw_error)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        return error == WorkforceError(
+            "WORK_REQUEST_LEGACY_GROUP_COLLISION",
+            "A grouped legacy continuation does not match its exact durable resolution",
+            retryable=False,
+            details={"task_id": task_id},
+        ).as_dict()
+
+    @staticmethod
     def _legacy_single_continuation_matches(
         row: sqlite3.Row,
         *,
@@ -11062,13 +11087,18 @@ class Workforce:
         row: sqlite3.Row,
         *,
         binding: dict[str, Any],
+        allow_done: bool = False,
     ) -> bool:
         raw_payload = row["payload_json"]
         if (
             row["action_type"] != "CONTINUE_TASK"
             or row["aggregate_id"] != binding["task_id"]
             or row["status"] not in {"PENDING", "FAILED", "DONE"}
-            or (binding["task_status"] == "IN_PROGRESS" and row["status"] == "DONE")
+            or (
+                binding["task_status"] == "IN_PROGRESS"
+                and row["status"] == "DONE"
+                and not allow_done
+            )
             or not isinstance(raw_payload, str)
             or len(raw_payload.encode("utf-8")) > MAX_STATE_JSON_BYTES
         ):
@@ -11078,10 +11108,10 @@ class Workforce:
         except (TypeError, json.JSONDecodeError):
             return False
         if (
-            row["status"] == "FAILED"
+            row["status"] in {"FAILED", "DONE"}
             and binding.get("canonical_continuation_payload") is None
         ):
-            return (
+            if (
                 set(payload) == {
                     "message_id",
                     "recipient_role_id",
@@ -11090,7 +11120,8 @@ class Workforce:
                 and payload.get("message_id") == binding["message_id"]
                 and payload.get("recipient_role_id") == binding["recipient_role_id"]
                 and payload.get("task_id") == binding["task_id"]
-            )
+            ):
+                return True
         canonical_keys = {
             "task_id",
             "message_id",
@@ -11241,35 +11272,6 @@ class Workforce:
                     for _message_id, row in message_actions
                 ):
                     continue
-                per_message_collision = any(
-                    row is not None
-                    and not self._legacy_group_member_action_matches(
-                        connection,
-                        row,
-                        binding=bindings_by_message[message_id],
-                    )
-                    for message_id, row in message_actions
-                )
-                if per_message_collision:
-                    collision_error = json_dumps(
-                        WorkforceError(
-                            "WORK_REQUEST_LEGACY_GROUP_COLLISION",
-                            "A per-message continuation key is occupied by another action type",
-                            retryable=False,
-                            details={"task_id": task_id},
-                        ).as_dict()
-                    )
-                    for message_id in message_ids:
-                        connection.execute(
-                            "UPDATE outbox_actions SET status = 'FAILED', "
-                            "lease_token = NULL, lease_until = NULL, last_error_json = ?, "
-                            "updated_at = ? WHERE idempotency_key = ? AND status = 'PENDING'",
-                            (
-                                collision_error,
-                                now,
-                                f"continue-task:{message_id}",
-                            ),
-                        )
                 group = self._legacy_work_request_binding_group(task_id, task_bindings)
                 grouped_action_key = (
                     f"continue-task:legacy:{task_id}:{group['binding_group_hash']}"
@@ -11295,8 +11297,8 @@ class Workforce:
                 )
                 existing_grouped_action = (
                     connection.execute(
-                        "SELECT action_type, aggregate_id, payload_json, status "
-                        "FROM outbox_actions WHERE idempotency_key = ?",
+                        "SELECT action_type, aggregate_id, payload_json, status, "
+                        "last_error_json FROM outbox_actions WHERE idempotency_key = ?",
                         (grouped_action_key,),
                     ).fetchone()
                     if grouped_action_key is not None
@@ -11309,17 +11311,73 @@ class Workforce:
                     if group is not None
                     else None
                 )
+                per_message_collision = any(
+                    row is not None
+                    and not self._legacy_group_member_action_matches(
+                        connection,
+                        row,
+                        binding=bindings_by_message[message_id],
+                        allow_done=existing_resolution is not None,
+                    )
+                    for message_id, row in message_actions
+                )
+                if per_message_collision:
+                    collision_error = json_dumps(
+                        WorkforceError(
+                            "WORK_REQUEST_LEGACY_GROUP_COLLISION",
+                            "A per-message continuation key is occupied by another action type",
+                            retryable=False,
+                            details={"task_id": task_id},
+                        ).as_dict()
+                    )
+                    for message_id in message_ids:
+                        connection.execute(
+                            "UPDATE outbox_actions SET status = 'FAILED', "
+                            "lease_token = NULL, lease_until = NULL, last_error_json = ?, "
+                            "updated_at = ? WHERE idempotency_key = ? AND status = 'PENDING'",
+                            (
+                                collision_error,
+                                now,
+                                f"continue-task:{message_id}",
+                            ),
+                        )
+                recoverable_grouped_failure = (
+                    existing_resolution is not None
+                    and task_bindings[0]["task_status"] == "IN_PROGRESS"
+                    and existing_grouped_action is not None
+                    and existing_grouped_action["status"] == "FAILED"
+                    and self._legacy_grouped_continuation_matches(
+                        existing_grouped_action,
+                        group=group,
+                        receipt=existing_resolution,
+                        task_status=task_bindings[0]["task_status"],
+                        allow_failed=True,
+                    )
+                    and self._legacy_group_collision_failure_matches(
+                        existing_grouped_action, task_id=task_id
+                    )
+                )
+                if recoverable_grouped_failure:
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'PENDING', available_at = ?, "
+                        "lease_token = NULL, lease_until = NULL, updated_at = ? "
+                        "WHERE idempotency_key = ? AND status = 'FAILED'",
+                        (now, now, grouped_action_key),
+                    )
                 if per_message_collision or foreign_grouped_action is not None:
                     resolution = None
                 elif existing_grouped_action is not None:
                     resolution = (
                         existing_resolution
                         if existing_resolution is not None
-                        and self._legacy_grouped_continuation_matches(
-                            existing_grouped_action,
-                            group=group,
-                            receipt=existing_resolution,
-                            task_status=task_bindings[0]["task_status"],
+                        and (
+                            recoverable_grouped_failure
+                            or self._legacy_grouped_continuation_matches(
+                                existing_grouped_action,
+                                group=group,
+                                receipt=existing_resolution,
+                                task_status=task_bindings[0]["task_status"],
+                            )
                         )
                         else None
                     )
