@@ -1,8 +1,10 @@
-# Agent Workforce 0.5.4
+# Agent Workforce 0.5.5
 
-Version 0.5.4 keeps schema 9 and immutable enterprise template v3. It preserves all 15 v2 roles, identities, routing epochs, and finalized ownership entries, while adding bounded intake, durable same-task continuation, Git-baselined code writes, Release Manager recovery, and evidence-backed anti-hallucination review. Every v3 role window uses `gpt-5.6-sol` with Codex effort `ultra`; exactly six code roles may use one `gpt-5.6-luna` task with `max`. The bundled active Skills are manage, orchestrate, and execute-sol-luna-work.
+0.5.5 修复了 v3 代码岗位续跑时的 Hook 误判：当前接收岗位通过精确能力包装器只读查询自己的 IN_PROGRESS 任务列表时，不再被错误要求先建立 Git 基线；岗位、状态、数量上限与分页参数仍严格受限。
 
-0.5.4 完成了旧版 ACK 的 fail-closed `reconcile` 迁移，包括早于稳定任务/检查点命令账本的 schema-1 正文，以及 0.5.1 至 0.5.3 产生的三字段身份记录和旧八字段失败续跑记录混合组。持久切换时间把这些历史记录与新 ACK 分开；切换后的 ACK 若缺少账本仍会失败。仅当多个已 ACK 工作请求与同一个接收任务构成精确的任务/接收岗位/消息组时，才写入唯一持久收据和匹配审计事件。`DONE`/`CANCELLED` 组以及证据完整的 `BLOCKED` 组会归档；`IN_PROGRESS` 组只会从任务当前的持久版本和检查点创建一次分组续跑，不采用各旧消息中的历史 next action。重复执行只会在精确收据已经存在时接受已完成的成员动作，并且只恢复被旧版本标记为已知自碰撞错误、且收据和载荷都精确匹配的分组动作。迁移不会改写或删除历史消息、投递、消费记录、命令结果、任务事件或任务检查点；证据缺失、格式错误、位于切换后或收据不匹配时仍保持冲突。若要只检查和迁移、暂不自动续跑，请先用 `{"mode":"fallback"}` 再执行 `init`，随后运行 `reconcile`；续跑动作会保持持久 `PENDING`，直到重新启用 auto 且 `doctor` 通过。
+Version 0.5.5 keeps schema 9 and immutable enterprise template v3. It preserves all 15 v2 roles, identities, routing epochs, and finalized ownership entries, while adding bounded intake, durable same-task continuation, Git-baselined code writes, Release Manager recovery, and evidence-backed anti-hallucination review. Every v3 role window uses `gpt-5.6-sol` with Codex effort `ultra`; exactly six code roles may use one `gpt-5.6-luna` task with `max`. The bundled active Skills are manage, orchestrate, and execute-sol-luna-work.
+
+0.5.5 完成了旧版 ACK 的 fail-closed `reconcile` 迁移，包括早于稳定任务/检查点命令账本的 schema-1 正文，以及 0.5.1 至 0.5.3 产生的三字段身份记录和旧八字段失败续跑记录混合组。持久切换时间把这些历史记录与新 ACK 分开；切换后的 ACK 若缺少账本仍会失败。仅当多个已 ACK 工作请求与同一个接收任务构成精确的任务/接收岗位/消息组时，才写入唯一持久收据和匹配审计事件。`DONE`/`CANCELLED` 组以及证据完整的 `BLOCKED` 组会归档；`IN_PROGRESS` 组只会从任务当前的持久版本和检查点创建一次分组续跑，不采用各旧消息中的历史 next action。重复执行只会在精确收据已经存在时接受已完成的成员动作，并且只恢复被旧版本标记为已知自碰撞错误、且收据和载荷都精确匹配的分组动作。迁移不会改写或删除历史消息、投递、消费记录、命令结果、任务事件或任务检查点；证据缺失、格式错误、位于切换后或收据不匹配时仍保持冲突。若要只检查和迁移、暂不自动续跑，请先用 `{"mode":"fallback"}` 再执行 `init`，随后运行 `reconcile`；续跑动作会保持持久 `PENDING`，直到重新启用 auto 且 `doctor` 通过。
 
 [English](README.md) | 简体中文
 
@@ -247,11 +249,11 @@ python <plugin-root>\scripts\workforce.py --project-root <project-root> <command
 
 源副本会永久成为 `PROJECT_MOVED` 并拒绝继续写入。导出前私自复制出的旧副本无法被远程 fencing，所以设备迁移期间绝不能保留两个可写副本。
 
-兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.3.0 升级到 schema 9，再升级到 0.5.4；不得直接用 0.3.0 或 0.5.4 改写旧封存清单。
+兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.3.0 升级到 schema 9，再升级到 0.5.5；不得直接用 0.3.0 或 0.5.5 改写旧封存清单。
 
 ## 可靠性与安全边界
 
-- v0.5.4 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
+- v0.5.5 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
 - “主动”表示被用户输入或 `role_id` 消息唤醒后主动分析，不代表 Codex 关闭时仍在后台思考。
 - 共享项目根同一时刻最多一个 active code-writer task；Luna 隔离工作树单独计算。非代码制品工作仍受所有权与 Hook fencing 约束，不据此承诺可并行写入；治理和评审岗位可以只读并行。
 - SQLite 使用外键、完整同步、事务、版本/CAS、租约、outbox 和路由纪元 fencing。
@@ -281,7 +283,7 @@ $env:AGENT_WORKFORCE_FULL_STRESS = "1"
 python -m unittest tests.test_full_rotation_stress
 ```
 
-当前源码常规回归通过；v0.5.4 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。Skill 文本是策略指导而非密码学 fencing；父 Sol 和 Workforce 数据库检查仍负责身份、路由纪元、工作树证据和交接验收。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
+当前源码常规回归通过；v0.5.5 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。Skill 文本是策略指导而非密码学 fencing；父 Sol 和 Workforce 数据库检查仍负责身份、路由纪元、工作树证据和交接验收。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
 
 父 Sol 先分类任务，只有方案冻结、单一所有权且可安全 Git 隔离的任务才探测 Luna `max`。Luna 或 `max` 不可用时只把可选委派标记 `DEGRADED`，原岗位继续 `SOL_DIRECT`；平台可能已经创建任务但响应不明时，才将该创建动作保持 `PENDING`，先解析唯一任务身份。检查点还要记录 implementation-contract SHA-256、已解析的 `threadId`/`hostId`（或解析前的 `clientThreadId`）、真实 diff、依赖清单与锁文件核验、符号/API 存在性、`git diff --check`、独立 typecheck/build/tests、Sol 复核结论和可回滚收据；员工或 Luna 的文字声明不算验收证据。
 
