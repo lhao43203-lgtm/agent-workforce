@@ -11077,27 +11077,19 @@ class Workforce:
             payload = json.loads(raw_payload)
         except (TypeError, json.JSONDecodeError):
             return False
-        v051_failure = payload.get("invalid_error") if isinstance(payload, dict) else None
-        if row["status"] == "FAILED" and isinstance(v051_failure, dict):
+        if (
+            row["status"] == "FAILED"
+            and binding.get("canonical_continuation_payload") is None
+        ):
             return (
                 set(payload) == {
                     "message_id",
                     "recipient_role_id",
                     "task_id",
-                    "invalid_error",
                 }
                 and payload.get("message_id") == binding["message_id"]
                 and payload.get("recipient_role_id") == binding["recipient_role_id"]
                 and payload.get("task_id") == binding["task_id"]
-                and set(v051_failure) == {
-                    "code",
-                    "message",
-                    "retryable",
-                    "details",
-                }
-                and v051_failure.get("code")
-                == "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED"
-                and v051_failure.get("retryable") is False
             )
         canonical_keys = {
             "task_id",

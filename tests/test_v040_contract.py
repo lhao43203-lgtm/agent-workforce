@@ -1694,7 +1694,6 @@ class V040CoordinatorContractTests(unittest.TestCase):
                                 "message_id": message_id,
                                 "recipient_role_id": group["receiver"]["role_id"],
                                 "task_id": group["task"]["task_id"],
-                                "invalid_error": failure,
                             }
                             connection.execute(
                                 "INSERT INTO outbox_actions(action_id, action_type, aggregate_id, "
@@ -3362,7 +3361,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
             )
         self.assertEqual(
             publish_plugin._validate_source(ROOT),
-            {"name": "agent-workforce", "version": "0.5.2"},
+            {"name": "agent-workforce", "version": "0.5.3"},
         )
 
     def test_v040_publisher_fails_closed_for_extra_skill_and_grill_files(self):
@@ -3612,7 +3611,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
         self.assertFalse((vendor / "SKILL.md").exists())
 
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
-        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.2")
+        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.3")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn("skills/execute-sol-luna-work/SKILL.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn(
