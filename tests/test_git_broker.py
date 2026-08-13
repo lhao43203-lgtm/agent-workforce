@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import stat
@@ -394,7 +395,13 @@ class ManagedGitBrokerTests(unittest.TestCase):
                 expected_version=task["version"],
                 status="DONE",
                 checkpoint="Reviewed the exact nested change and recovery boundary.",
-                artifacts=["apps/web/src/revert.ts"],
+                artifacts=[
+                    {
+                        "path": "apps/web/src/revert.ts",
+                        "byte_length": source.stat().st_size,
+                        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    }
+                ],
                 verification={"focused_test": "PASS", "diff_review": "PASS"},
                 command_id="finish-review-revert-change",
             )

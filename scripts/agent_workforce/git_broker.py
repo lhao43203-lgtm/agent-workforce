@@ -943,10 +943,11 @@ def _task_evidence(
         _fail("GIT_BROKER_REVIEW_REQUIRED", "DONE requires checkpoint, artifacts, and verification evidence")
     artifact_paths: set[str] = set()
     for value in artifacts:
-        if not isinstance(value, str):
+        path_value = value.get("path") if isinstance(value, dict) else value
+        if not isinstance(path_value, str):
             continue
         try:
-            artifact_paths.add(_canonical_path(project, value))
+            artifact_paths.add(_canonical_path(project, path_value))
         except WorkforceError:
             continue
     if any(path not in artifact_paths for path in affected_paths):
