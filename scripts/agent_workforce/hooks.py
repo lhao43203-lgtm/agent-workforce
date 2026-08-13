@@ -727,6 +727,29 @@ def _managed_wake_powershell_command_allowed(
             and len(remaining) == 3
             and _CANONICAL_TASK_ID.fullmatch(remaining[2]) is not None
         )
+    if remaining[:2] == ["task", "list"]:
+        expected = [
+            "--role",
+            binding["role_id"],
+            "--status",
+            "IN_PROGRESS",
+            "--limit",
+            "1000",
+        ]
+        arguments = remaining[2:]
+        return (
+            not has_stdin
+            and not parsed[2]
+            and (
+                arguments == expected
+                or (
+                    arguments[: len(expected)] == expected
+                    and len(arguments) == len(expected) + 2
+                    and arguments[-2] == "--after"
+                    and _CANONICAL_TASK_ID.fullmatch(arguments[-1]) is not None
+                )
+            )
+        )
     if remaining[:2] == ["message", "send"]:
         return (
             has_stdin

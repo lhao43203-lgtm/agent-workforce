@@ -2572,6 +2572,64 @@ class OrganizationOwnershipHookTests(unittest.TestCase):
             result["hookSpecificOutput"]["permissionDecisionReason"],
         )
 
+    def test_code_role_may_list_its_task_through_the_managed_wrapper_without_a_git_baseline(self):
+        alias = "site-reliability-engineer"
+        capability = "session_test_sre_task_list"
+        self.activate_through(alias)
+        with self.workforce.database.immediate() as connection:
+            connection.execute(
+                "UPDATE employee_sessions SET session_capability_hash = ? WHERE session_id = ?",
+                (content_hash(capability), self.sessions[alias]),
+            )
+        subprocess.run(
+            ["git", "checkout", "--detach"],
+            cwd=self.project,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        role_id = self.workforce.role_status(alias)["role_id"]
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "workforce.py").as_posix()
+        invocation = (
+            f"& '{executable}' '{script}' --project-root '{self.project.as_posix()}' "
+            f"task list --role {role_id} --status IN_PROGRESS --limit 1000"
+        )
+        command = (
+            "$env:AGENT_WORKFORCE_SESSION_CAPABILITY = "
+            f"'{capability}'; try {{\n{invocation}\n}} finally {{ "
+            "Remove-Item Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY "
+            "-ErrorAction SilentlyContinue }"
+        )
+        paged_invocation = (
+            invocation + f" --after {self.code_tasks[alias]['task_id']}"
+        )
+        paged_command = command.replace(invocation, paged_invocation)
+
+        direct = handle_hook(
+            self.payload(
+                alias,
+                tool_name="shell_command",
+                tool_input={"command": command},
+            )
+        )
+        outer = handle_hook(
+            self.payload(
+                alias,
+                tool_name="functions.exec",
+                tool_input={
+                    "code": (
+                        "const result = await tools.shell_command({command:"
+                        + json.dumps(paged_command)
+                        + "}); text(result);"
+                    )
+                },
+            )
+        )
+
+        self.assertEqual(direct, {})
+        self.assertEqual(outer, {})
+
     def test_posttool_hook_dispatches_for_apply_patch_and_other_write_tools(self):
         hooks = json.loads(
             (Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text(
