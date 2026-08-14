@@ -206,9 +206,12 @@ def _sterile_environment(git: Path, home: Path) -> dict[str, str]:
     return environment
 
 
-def _fixed_git_prefix(git: Path) -> list[str]:
+def _fixed_git_prefix(git: Path, project: Path) -> list[str]:
+    safe_project = _ordinary_directory(project, label="Workforce project root").as_posix()
     return [
         str(git),
+        "-c",
+        f"safe.directory={safe_project}",
         "-c",
         f"core.hooksPath={os.devnull}",
         "-c",
@@ -247,7 +250,7 @@ def _run_bounded(
 ) -> tuple[int, bytes, bytes]:
     if not 0 < max_output_bytes <= _MAX_EVIDENCE_BYTES:
         raise ValueError("max_output_bytes exceeds the managed Git evidence bound")
-    argv = [*_fixed_git_prefix(git), *arguments]
+    argv = [*_fixed_git_prefix(git, project), *arguments]
     if sum(len(value.encode("utf-8")) + 1 for value in argv) > _MAX_ARGV_BYTES:
         _fail("INVALID_GIT_BROKER_REQUEST", "Managed Git arguments exceed the platform-safe bound")
     with tempfile.TemporaryDirectory(prefix="agent-workforce-git-home-") as directory:
@@ -787,6 +790,26 @@ def _add_completion_is_proven(
     )
 
 
+def _init_completion_is_proven(
+    git: Path,
+    project: Path,
+    post: dict[str, Any],
+    branch: Any,
+) -> bool:
+    state = post.get("state")
+    if not isinstance(state, dict) or not isinstance(branch, str):
+        return False
+    if (
+        state.get("head") is not None
+        or state.get("branch") != branch
+        or state.get("staged_paths") != []
+        or _index_records(git, project)
+    ):
+        return False
+    status, refs, _ = _run_bounded(git, project, ["show-ref"])
+    return status == 1 and refs == b""
+
+
 def _write_initial_exclude(project: Path) -> None:
     info = _ordinary_directory(project / ".git" / "info", label="Git info directory")
     exclude = info / "exclude"
@@ -1324,8 +1347,8 @@ def _recover_reservation(
             _fail("GIT_BROKER_RECOVERY_REQUIRED", "A receipt and active reservation exist for the same Git command")
 
         pre = reservation["pre"]
-        if original_operation == "INIT":
-            current: dict[str, Any] = {"git_exists": (project / ".git").exists()}
+        if original_operation == "INIT" and not (project / ".git").exists():
+            current: dict[str, Any] = {"git_exists": False}
         else:
             try:
                 current = _snapshot(git, project, affected_paths)
@@ -1341,6 +1364,12 @@ def _recover_reservation(
             original_result = None
         else:
             try:
+                init_completed = original_operation == "INIT" and _init_completion_is_proven(
+                    git,
+                    project,
+                    current,
+                    original_args.get("branch"),
+                )
                 add_completed = original_operation == "ADD_PATHS" and _add_completion_is_proven(
                     git,
                     project,
@@ -1355,10 +1384,10 @@ def _recover_reservation(
                     "Repository completion evidence cannot be safely verified",
                     cause_code=exc.code,
                 )
-            if not add_completed:
+            if not init_completed and not add_completed:
                 _fail(
                     "GIT_BROKER_RECOVERY_REQUIRED",
-                    "Repository state is neither the reserved precondition nor a proven completed ADD_PATHS state",
+                    "Repository state is neither the reserved precondition nor a proven completed mutation state",
                     operation=original_operation,
                     reservation_sha256=content_hash(reservation),
                 )

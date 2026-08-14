@@ -101,6 +101,18 @@ class ManagedGitBrokerTests(unittest.TestCase):
         )
         self.assertEqual((code, result["code"]), (0, "GIT_BROKER_COMPLETED"))
 
+    def test_managed_git_scopes_safe_directory_to_the_exact_project(self) -> None:
+        unicode_project = self.project / "获客方法"
+        unicode_project.mkdir()
+
+        prefix = git_broker._fixed_git_prefix(Path("git"), unicode_project)
+
+        self.assertIn(
+            f"safe.directory={unicode_project.resolve().as_posix()}",
+            prefix,
+        )
+        self.assertNotIn("safe.directory=*", prefix)
+
     def test_broker_requires_exact_ephemeral_json_and_current_capability(self) -> None:
         missing_stdin = io.StringIO("")
         stdout = io.StringIO()
@@ -634,6 +646,85 @@ class ManagedGitBrokerTests(unittest.TestCase):
                 "SELECT 1 FROM project_settings WHERE key = 'git_broker_active_v1'"
             ).fetchone()
             self.assertIsNone(reservation)
+        finally:
+            workforce.close()
+
+    def test_recovery_reconstructs_a_completed_init_without_reexecuting_git(self) -> None:
+        original_persist = git_broker._persist_receipt
+        crashed = False
+
+        def crash_after_git(*args, **kwargs):
+            nonlocal crashed
+            if not crashed and kwargs.get("outcome") == "COMPLETED":
+                crashed = True
+                raise KeyboardInterrupt("simulated process loss after Git init")
+            return original_persist(*args, **kwargs)
+
+        with patch.object(git_broker, "_persist_receipt", side_effect=crash_after_git):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_broker(
+                    "release-manager",
+                    command_id="recoverable-init",
+                    operation="INIT",
+                    args={"branch": "main"},
+                )
+
+        recover_code, recovered = self.run_broker(
+            "release-manager",
+            command_id="recover-init-reservation",
+            operation="RECOVER",
+            args={},
+        )
+        replay_code, replayed = self.run_broker(
+            "release-manager",
+            command_id="recoverable-init",
+            operation="INIT",
+            args={"branch": "main"},
+        )
+
+        self.assertEqual(recover_code, 0, recovered)
+        self.assertEqual(recovered["data"]["recovered_outcome"], "COMPLETED")
+        self.assertEqual(recovered["data"]["receipt"]["post"]["state"]["branch"], "main")
+        self.assertIsNone(recovered["data"]["receipt"]["post"]["state"]["head"])
+        self.assertEqual(replay_code, 0, replayed)
+        self.assertTrue(replayed["data"]["replayed"])
+
+    def test_recovery_preserves_init_reservation_when_the_branch_changed(self) -> None:
+        original_persist = git_broker._persist_receipt
+
+        def crash_after_git(*args, **kwargs):
+            if kwargs.get("outcome") == "COMPLETED":
+                raise KeyboardInterrupt("simulated process loss after Git init")
+            return original_persist(*args, **kwargs)
+
+        with patch.object(git_broker, "_persist_receipt", side_effect=crash_after_git):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_broker(
+                    "release-manager",
+                    command_id="unsafe-init-recovery",
+                    operation="INIT",
+                    args={"branch": "main"},
+                )
+        (self.project / ".git" / "HEAD").write_text(
+            "ref: refs/heads/changed-after-init\n",
+            encoding="ascii",
+        )
+
+        recover_code, recovered = self.run_broker(
+            "release-manager",
+            command_id="reject-changed-init-reservation",
+            operation="RECOVER",
+            args={},
+        )
+
+        self.assertEqual(recover_code, 1, recovered)
+        self.assertEqual(recovered["error"]["code"], "GIT_BROKER_RECOVERY_REQUIRED")
+        workforce = Workforce(self.project)
+        try:
+            reservation = workforce.database.connection.execute(
+                "SELECT 1 FROM project_settings WHERE key = 'git_broker_active_v1'"
+            ).fetchone()
+            self.assertIsNotNone(reservation)
         finally:
             workforce.close()
 

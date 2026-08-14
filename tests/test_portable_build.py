@@ -38,10 +38,10 @@ class PortableBuildTests(unittest.TestCase):
                 PortableBuildError,
                 "v0.5 release integrity file inventory is invalid",
             ):
-                _required_paths(root, {"version": "0.5.10"})
+                _required_paths(root, {"version": "0.5.11"})
 
     def test_v050_portable_inventory_requires_git_broker(self):
-        required = _required_paths(PLUGIN_ROOT, {"version": "0.5.10"})
+        required = _required_paths(PLUGIN_ROOT, {"version": "0.5.11"})
 
         self.assertIn(GIT_BROKER_PATH, V040_REQUIRED_PATHS)
         self.assertIn(GIT_BROKER_PATH, required)
@@ -377,7 +377,7 @@ class PortableBuildTests(unittest.TestCase):
             with (
                 mock.patch(
                     "scripts.build_portable._validate_portable_source",
-                    return_value={"version": "0.5.10"},
+                    return_value={"version": "0.5.11"},
                 ),
                 self.assertRaises(PortableBuildError) as raised,
             ):
