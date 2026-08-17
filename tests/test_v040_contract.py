@@ -787,7 +787,7 @@ class V040CoordinatorContractTests(unittest.TestCase):
             finally:
                 workforce.close()
 
-    def test_v3_reconcile_dead_letters_only_a_schema_missing_request_whose_source_is_done(self):
+    def test_v3_reconcile_dead_letters_only_a_completed_request_with_missing_legacy_declarations(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             workforce, _platform = self._activate_v3(
@@ -810,6 +810,7 @@ class V040CoordinatorContractTests(unittest.TestCase):
                     objective="Diagnose the Git Broker INIT failure",
                 )
                 body.pop("schema_version")
+                body.pop("required_approvals")
                 sent = workforce.send_message(
                     session_id=sender["session_id"],
                     recipient=receiver["role_id"],
@@ -881,7 +882,7 @@ class V040CoordinatorContractTests(unittest.TestCase):
                         "outbox_action_id": action_id,
                         "previous_error_code": "MESSAGE_CAPABILITY_RECOVERY_REQUIRED",
                         "recipient_role_id": receiver["role_id"],
-                        "reason": "SCHEMA_VERSION_MISSING_SOURCE_TASK_DONE",
+                        "reason": "LEGACY_V3_DECLARATIONS_MISSING_SOURCE_TASK_DONE",
                         "sender_role_id": sender["role_id"],
                         "source_task_id": source_task["task_id"],
                     },
@@ -935,6 +936,7 @@ class V040CoordinatorContractTests(unittest.TestCase):
                         request_id=f"unsafe-legacy-{suffix}",
                     )
                     body.pop("schema_version")
+                    body.pop("required_approvals")
                     message = workforce.send_message(
                         session_id=sender["session_id"],
                         recipient=receiver["role_id"],
@@ -955,7 +957,10 @@ class V040CoordinatorContractTests(unittest.TestCase):
                                         "code": "MESSAGE_CAPABILITY_RECOVERY_REQUIRED",
                                         "message": "Bounded wake attempts exhausted",
                                         "retryable": False,
-                                        "details": {"message_id": message["message_id"]},
+                                        "details": {
+                                            "message_id": message["message_id"],
+                                            "attempt_count": 3,
+                                        },
                                     }
                                 ),
                                 message["message_id"],
@@ -3717,7 +3722,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
             )
         self.assertEqual(
             publish_plugin._validate_source(ROOT),
-            {"name": "agent-workforce", "version": "0.5.14"},
+            {"name": "agent-workforce", "version": "0.5.15"},
         )
 
     def test_v040_publisher_fails_closed_for_extra_skill_and_grill_files(self):
@@ -3967,7 +3972,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
         self.assertFalse((vendor / "SKILL.md").exists())
 
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
-        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.14")
+        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.15")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn("skills/execute-sol-luna-work/SKILL.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn(

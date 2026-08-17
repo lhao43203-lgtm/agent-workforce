@@ -9236,6 +9236,7 @@ class Workforce:
                 continue
             candidate = dict(body)
             candidate["schema_version"] = 1
+            candidate.setdefault("required_approvals", [])
             try:
                 self._validate_v3_work_request_envelope(
                     connection,
@@ -9298,7 +9299,7 @@ class Workforce:
                             "outbox_action_id": row["action_id"],
                             "previous_error_code": failure["code"],
                             "recipient_role_id": row["recipient_role_id"],
-                            "reason": "SCHEMA_VERSION_MISSING_SOURCE_TASK_DONE",
+                            "reason": "LEGACY_V3_DECLARATIONS_MISSING_SOURCE_TASK_DONE",
                             "sender_role_id": row["message_sender_role_id"],
                             "source_task_id": row["message_task_id"],
                         }
