@@ -9166,12 +9166,148 @@ class Workforce:
                     available_at = ?, last_error_json = NULL, updated_at = ?
                 WHERE action_type = 'WAKE_MESSAGE' AND status IN ('DONE', 'FAILED')
                   AND aggregate_id IN (
-                      SELECT message_id FROM message_deliveries WHERE status = 'QUEUED'
+                      SELECT delivery.message_id
+                      FROM message_deliveries AS delivery
+                      JOIN messages AS message ON message.message_id = delivery.message_id
+                      WHERE delivery.status = 'QUEUED'
+                        AND message.status != 'DEAD_LETTER'
                   )
                 """,
                 (now, now),
             )
         return int(requeued)
+
+    def _dead_letter_completed_legacy_work_requests(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now: str,
+    ) -> list[str]:
+        if self._current_organization_template_version(connection) != 3:
+            return []
+        rows = connection.execute(
+            """
+            SELECT action.action_id, action.attempt_count, action.last_error_json,
+                   message.message_id, message.body,
+                   message.sender_role_id AS message_sender_role_id,
+                   message.recipient_role_id,
+                   message.task_id AS message_task_id,
+                   source_task.checkpoint AS source_task_checkpoint,
+                   source_task.artifacts_json AS source_task_artifacts_json,
+                   source_task.verification_json AS source_task_verification_json
+            FROM outbox_actions AS action
+            JOIN messages AS message ON message.message_id = action.aggregate_id
+            JOIN tasks AS source_task ON source_task.task_id = message.task_id
+            WHERE action.action_type = 'WAKE_MESSAGE'
+              AND action.status = 'FAILED'
+              AND action.attempt_count >= 3
+              AND message.status IN ('QUEUED', 'DELIVERED')
+              AND source_task.status = 'DONE'
+            ORDER BY message.created_at, message.message_id
+            """
+        ).fetchall()
+        dead_lettered: list[str] = []
+        for row in rows:
+            try:
+                failure = json.loads(row["last_error_json"] or "{}")
+                body = json.loads(row["body"])
+                source_artifacts = json.loads(row["source_task_artifacts_json"])
+                source_verification = json.loads(row["source_task_verification_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            failure_details = failure.get("details") if isinstance(failure, dict) else None
+            if (
+                not isinstance(failure, dict)
+                or failure.get("code") != "MESSAGE_CAPABILITY_RECOVERY_REQUIRED"
+                or failure.get("retryable") is not False
+                or not isinstance(failure_details, dict)
+                or failure_details.get("message_id") != row["message_id"]
+                or failure_details.get("attempt_count") != row["attempt_count"]
+                or not isinstance(body, dict)
+                or body.get("kind") != "WORK_REQUEST"
+                or "schema_version" in body
+                or not isinstance(row["source_task_checkpoint"], str)
+                or not row["source_task_checkpoint"].strip()
+                or not isinstance(source_artifacts, list)
+                or not source_artifacts
+                or not isinstance(source_verification, dict)
+                or not source_verification
+            ):
+                continue
+            candidate = dict(body)
+            candidate["schema_version"] = 1
+            try:
+                self._validate_v3_work_request_envelope(
+                    connection,
+                    delivery=row,
+                    message_body=candidate,
+                )
+            except WorkforceError:
+                continue
+
+            connection.execute(
+                """
+                UPDATE messages
+                SET status = 'DEAD_LETTER', updated_at = ?
+                WHERE message_id = ? AND status IN ('QUEUED', 'DELIVERED')
+                """,
+                (now, row["message_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                continue
+            connection.execute(
+                """
+                UPDATE message_deliveries
+                SET leased_employee_id = NULL, attempt_token = NULL, status = 'QUEUED',
+                    lease_until = NULL, delivered_at = NULL, updated_at = ?
+                WHERE message_id = ? AND recipient_role_id = ?
+                """,
+                (now, row["message_id"], row["recipient_role_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "LEGACY_WORK_REQUEST_DEAD_LETTER_CONFLICT",
+                    "The legacy WORK_REQUEST delivery changed during reconciliation",
+                )
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'DONE', lease_token = NULL, lease_until = NULL, updated_at = ?
+                WHERE action_id = ? AND status = 'FAILED'
+                """,
+                (now, row["action_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "LEGACY_WORK_REQUEST_DEAD_LETTER_CONFLICT",
+                    "The legacy WORK_REQUEST wake changed during reconciliation",
+                )
+            connection.execute(
+                """
+                INSERT INTO audit_events(audit_id, event_type, role_id, task_id,
+                                         details_json, created_at)
+                VALUES (?, 'LEGACY_WORK_REQUEST_DEAD_LETTERED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    row["recipient_role_id"],
+                    row["message_task_id"],
+                    json_dumps(
+                        {
+                            "message_id": row["message_id"],
+                            "outbox_action_id": row["action_id"],
+                            "previous_error_code": failure["code"],
+                            "recipient_role_id": row["recipient_role_id"],
+                            "reason": "SCHEMA_VERSION_MISSING_SOURCE_TASK_DONE",
+                            "sender_role_id": row["message_sender_role_id"],
+                            "source_task_id": row["message_task_id"],
+                        }
+                    ),
+                    now,
+                ),
+            )
+            dead_lettered.append(row["message_id"])
+        return dead_lettered
 
     def receive_messages(
         self,
@@ -9208,6 +9344,8 @@ class Workforce:
                     raise WorkforceError(
                         "MESSAGE_NOT_FOUND", f"Unknown inbox message: {message_id}"
                     )
+                if existing["status"] == "DEAD_LETTER":
+                    return []
                 if (
                     existing["delivery_status"] == "DELIVERED"
                     and existing["leased_employee_id"] == recipient["employee_id"]
@@ -9227,6 +9365,7 @@ class Workforce:
                 JOIN message_deliveries d
                   ON d.message_id = m.message_id AND d.recipient_role_id = m.recipient_role_id
                 WHERE m.recipient_role_id = ? AND d.status = 'QUEUED'
+                  AND m.status = 'QUEUED'
                   AND (? IS NULL OR m.message_id = ?)
                 ORDER BY m.created_at, m.message_id
                 LIMIT ?
@@ -11943,6 +12082,9 @@ class Workforce:
         now = utc_now()
         with database.immediate() as connection:
             self._ensure_work_request_checkpoint_cutover(connection, now=now)
+            dead_lettered_messages = self._dead_letter_completed_legacy_work_requests(
+                connection, now=now
+            )
             requeued_messages = self._requeue_expired_message_deliveries(
                 connection, now=now
             )
@@ -12175,6 +12317,7 @@ class Workforce:
             "repaired_handoffs": repaired_handoffs,
             "invalid_handoffs": invalid_handoffs,
             "invalid_archives": invalid_archives,
+            "dead_lettered_messages": dead_lettered_messages,
             "requeued_messages": requeued_messages,
             "reclaimed_organization_slots": reclaimed_organization_slots,
             "backfilled_task_continuations": backfilled_task_continuations,

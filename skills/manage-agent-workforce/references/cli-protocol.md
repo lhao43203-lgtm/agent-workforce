@@ -264,7 +264,7 @@ Code roles may request only owned `STATUS` (`args:{}`) and `DIFF` (`args:{"cache
 - `failed_outbox`: failed actions; recoverable App Server/authentication classes can be auditably requeued by `reconcile`, while protocol/integrity failures require investigation;
 - `lifecycle_status`: `DEGRADED` when failed outbox actions exist.
 
-`reconcile` has no body. It releases expired leases, requeues expired messages and wake actions, auditably retries only classified recoverable external failures, seals or verifies recoverable files, marks corrupt archives partial, and reports invariant violations. It does not retry permanent protocol/corruption failures or invent external success.
+`reconcile` has no body. It releases expired leases, requeues expired messages and wake actions, auditably retries only classified recoverable external failures, seals or verifies recoverable files, marks corrupt archives partial, and reports invariant violations. It does not retry permanent protocol/corruption failures or invent external success. For a permanently exhausted v3 legacy `WORK_REQUEST`, it may mark the message `DEAD_LETTER` only when `schema_version` is the sole envelope defect and the sender-bound source task is evidence-complete `DONE`; it preserves the original failure and writes an audit receipt without inventing an ACK. Unfinished, tampered, or otherwise invalid requests remain failed closed.
 
 ## Error handling
 

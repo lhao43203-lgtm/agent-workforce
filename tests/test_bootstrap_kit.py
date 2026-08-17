@@ -30,7 +30,7 @@ class BootstrapKitTests(unittest.TestCase):
         guide = (PLUGIN_ROOT / "START_HERE_NEW_DEVICE.txt").read_text(encoding="utf-8-sig")
 
         expected = """请完整读取 START_HERE_NEW_DEVICE.txt。
-安装并校验 Agent Workforce 0.5.13。
+安装并校验 Agent Workforce 0.5.14。
 在当前项目执行 init、doctor，并 bootstrap
 enterprise-web-saas-14 version 3。
 不要自动安装任何可选依赖，先报告需要我批准的项目。"""
@@ -68,7 +68,7 @@ enterprise-web-saas-14 version 3。
             encoding="utf-8"
         )
 
-        self.assertEqual(manifest["version"], "0.5.13")
+        self.assertEqual(manifest["version"], "0.5.14")
         self.assertIn("本项目使用", agents)
         self.assertIn("企业工程规范", agents)
         self.assertIn(CANONICAL_SKILL, agents)

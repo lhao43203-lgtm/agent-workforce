@@ -787,6 +787,200 @@ class V040CoordinatorContractTests(unittest.TestCase):
             finally:
                 workforce.close()
 
+    def test_v3_reconcile_dead_letters_only_a_schema_missing_request_whose_source_is_done(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            workforce, _platform = self._activate_v3(
+                project, "dead-letter-completed-legacy-request"
+            )
+            try:
+                sender = workforce.active_role_endpoint("release-manager")
+                receiver = workforce.active_role_endpoint("platform-engineer")
+                source_task = workforce.create_task(
+                    session_id=sender["session_id"],
+                    objective="Establish the recoverable Git baseline",
+                    acceptance_criteria=["The repository has a clean committed HEAD"],
+                    status="IN_PROGRESS",
+                )
+                request_id = "legacy-platform-git-baseline-diagnosis"
+                body = self._work_request_body(
+                    sender_role_id=sender["role_id"],
+                    source_task_id=source_task["task_id"],
+                    request_id=request_id,
+                    objective="Diagnose the Git Broker INIT failure",
+                )
+                body.pop("schema_version")
+                sent = workforce.send_message(
+                    session_id=sender["session_id"],
+                    recipient=receiver["role_id"],
+                    task_id=source_task["task_id"],
+                    body=json.dumps(body, sort_keys=True),
+                    idempotency_key=request_id,
+                )
+                source_task = workforce.update_task(
+                    session_id=sender["session_id"],
+                    task_id=source_task["task_id"],
+                    expected_version=source_task["version"],
+                    status="DONE",
+                    checkpoint="Git Broker recovery completed and the baseline is clean.",
+                    artifacts=[{"kind": "git_broker_receipt", "outcome": "COMPLETED"}],
+                    verification={"clean": True, "head": "a" * 40},
+                )
+                failure = {
+                    "code": "MESSAGE_CAPABILITY_RECOVERY_REQUIRED",
+                    "message": "The recipient did not acknowledge after bounded wake attempts",
+                    "retryable": False,
+                    "details": {"message_id": sent["message_id"], "attempt_count": 3},
+                }
+                with workforce.database.immediate() as connection:
+                    action = connection.execute(
+                        "SELECT action_id FROM outbox_actions "
+                        "WHERE action_type = 'WAKE_MESSAGE' AND aggregate_id = ?",
+                        (sent["message_id"],),
+                    ).fetchone()
+                    action_id = action["action_id"]
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'FAILED', attempt_count = 3, "
+                        "last_error_json = ? WHERE action_id = ?",
+                        (self._encoded(failure), action_id),
+                    )
+
+                reconciled = workforce.reconcile()
+
+                self.assertEqual(
+                    reconciled.get("dead_lettered_messages"), [sent["message_id"]]
+                )
+                status = workforce.message_status(sent["message_id"])
+                self.assertEqual(status["status"], "DEAD_LETTER")
+                self.assertEqual(status["delivery_status"], "QUEUED")
+                self.assertIsNone(status["ack_result"])
+                self.assertEqual(
+                    workforce.receive_messages(
+                        session_id=receiver["session_id"],
+                        message_id=sent["message_id"],
+                    ),
+                    [],
+                )
+                action = workforce.database.connection.execute(
+                    "SELECT action_id, status, last_error_json FROM outbox_actions "
+                    "WHERE action_type = 'WAKE_MESSAGE' AND aggregate_id = ?",
+                    (sent["message_id"],),
+                ).fetchone()
+                self.assertEqual(action["status"], "DONE")
+                self.assertEqual(json.loads(action["last_error_json"]), failure)
+                audits = workforce.database.connection.execute(
+                    "SELECT details_json FROM audit_events "
+                    "WHERE event_type = 'LEGACY_WORK_REQUEST_DEAD_LETTERED'"
+                ).fetchall()
+                self.assertEqual(len(audits), 1)
+                audit = json.loads(audits[0]["details_json"])
+                self.assertEqual(
+                    audit,
+                    {
+                        "message_id": sent["message_id"],
+                        "outbox_action_id": action_id,
+                        "previous_error_code": "MESSAGE_CAPABILITY_RECOVERY_REQUIRED",
+                        "recipient_role_id": receiver["role_id"],
+                        "reason": "SCHEMA_VERSION_MISSING_SOURCE_TASK_DONE",
+                        "sender_role_id": sender["role_id"],
+                        "source_task_id": source_task["task_id"],
+                    },
+                )
+                health = workforce.doctor()
+                self.assertEqual(health["failed_outbox"], 0)
+                self.assertEqual(health["pending_outbox"], 0)
+                self.assertEqual(health["lifecycle_status"], "READY")
+                self.assertEqual(workforce.reconcile()["dead_lettered_messages"], [])
+            finally:
+                workforce.close()
+
+    def test_v3_reconcile_keeps_unfinished_or_tampered_schema_missing_requests_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            workforce, _platform = self._activate_v3(
+                project, "reject-unsafe-legacy-dead-letter"
+            )
+            try:
+                sender = workforce.active_role_endpoint("release-manager")
+                receiver = workforce.active_role_endpoint("platform-engineer")
+                active_source = workforce.create_task(
+                    session_id=sender["session_id"],
+                    objective="Keep active work routed",
+                    acceptance_criteria=["The active request remains recoverable"],
+                    status="IN_PROGRESS",
+                )
+                done_source = workforce.create_task(
+                    session_id=sender["session_id"],
+                    objective="Complete a separate source task",
+                    acceptance_criteria=["The separate task is terminal"],
+                    status="IN_PROGRESS",
+                )
+                done_source = workforce.update_task(
+                    session_id=sender["session_id"],
+                    task_id=done_source["task_id"],
+                    expected_version=done_source["version"],
+                    status="DONE",
+                    checkpoint="Separate source completed.",
+                    artifacts=[{"kind": "verification", "outcome": "COMPLETED"}],
+                    verification={"focused_test": "PASS"},
+                )
+                messages = []
+                for suffix, envelope_source, body_source in (
+                    ("active", active_source, active_source),
+                    ("tampered", done_source, active_source),
+                ):
+                    body = self._work_request_body(
+                        sender_role_id=sender["role_id"],
+                        source_task_id=body_source["task_id"],
+                        request_id=f"unsafe-legacy-{suffix}",
+                    )
+                    body.pop("schema_version")
+                    message = workforce.send_message(
+                        session_id=sender["session_id"],
+                        recipient=receiver["role_id"],
+                        task_id=envelope_source["task_id"],
+                        body=json.dumps(body, sort_keys=True),
+                        idempotency_key=f"unsafe-legacy-{suffix}",
+                    )
+                    messages.append(message)
+                with workforce.database.immediate() as connection:
+                    for message in messages:
+                        connection.execute(
+                            "UPDATE outbox_actions SET status = 'FAILED', attempt_count = 3, "
+                            "last_error_json = ? WHERE action_type = 'WAKE_MESSAGE' "
+                            "AND aggregate_id = ?",
+                            (
+                                self._encoded(
+                                    {
+                                        "code": "MESSAGE_CAPABILITY_RECOVERY_REQUIRED",
+                                        "message": "Bounded wake attempts exhausted",
+                                        "retryable": False,
+                                        "details": {"message_id": message["message_id"]},
+                                    }
+                                ),
+                                message["message_id"],
+                            ),
+                        )
+
+                reconciled = workforce.reconcile()
+
+                self.assertEqual(reconciled["dead_lettered_messages"], [])
+                for message in messages:
+                    with self.subTest(message_id=message["message_id"]):
+                        self.assertEqual(
+                            workforce.message_status(message["message_id"])["status"],
+                            "QUEUED",
+                        )
+                        action_status = workforce.database.connection.execute(
+                            "SELECT status FROM outbox_actions "
+                            "WHERE action_type = 'WAKE_MESSAGE' AND aggregate_id = ?",
+                            (message["message_id"],),
+                        ).fetchone()["status"]
+                        self.assertEqual(action_status, "FAILED")
+                self.assertEqual(workforce.doctor()["failed_outbox"], 2)
+            finally:
+                workforce.close()
+
     def test_v3_acked_in_progress_work_request_enqueues_and_runs_same_task_continuation(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
@@ -3523,7 +3717,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
             )
         self.assertEqual(
             publish_plugin._validate_source(ROOT),
-            {"name": "agent-workforce", "version": "0.5.13"},
+            {"name": "agent-workforce", "version": "0.5.14"},
         )
 
     def test_v040_publisher_fails_closed_for_extra_skill_and_grill_files(self):
@@ -3773,7 +3967,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
         self.assertFalse((vendor / "SKILL.md").exists())
 
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
-        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.13")
+        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.14")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn("skills/execute-sol-luna-work/SKILL.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn(

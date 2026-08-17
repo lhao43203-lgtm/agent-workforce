@@ -87,7 +87,7 @@ After each action, distinguish:
 - runnable work: PENDING and `available_at <= now`;
 - delayed work: PENDING with future `available_at`;
 - leased work: owned until heartbeat/expiry;
-- failed work: a classified external recovery may be auditably requeued by `reconcile`; protocol, integrity, and other permanent errors remain FAILED for investigation.
+- failed work: a classified external recovery may be auditably requeued by `reconcile`; protocol, integrity, and other permanent errors remain FAILED for investigation. A permanently exhausted v3 legacy `WORK_REQUEST` is dead-lettered only when its missing `schema_version` is the sole envelope defect and its sender-bound source task is evidence-complete `DONE`; reconciliation preserves the original failure, records the decision, and never fabricates an ACK.
 
 Transient failures receive a five-second durable backoff. The short-lived launcher drains runnable actions, waits/retries bounded delays up to 60 seconds, may schedule another hidden short process, and exits. Long-dated Stop gates wait for a lifecycle Hook/reconcile release. It is not a Windows service.
 
