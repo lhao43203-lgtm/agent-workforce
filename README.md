@@ -1,4 +1,4 @@
-# Agent Workforce 0.5.11
+# Agent Workforce 0.5.12
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -20,13 +20,15 @@ It is a local coordination and continuity layer—not a hosted multi-agent servi
 
 `agent-workforce` is a local Codex plugin for long-lived functional roles. A role keeps one stable `role_id`; every generation gets a new `employee_id` and an independent root task. Tasks, role-ID-routed messages, compaction events, handoffs, organization approvals, and visible-history archives live in the project-local schema 9 SQLite ledger.
 
+Version 0.5.12 allows the governed DRAFT engineering orchestrator to run exact managed Workforce health commands through the Windows PowerShell call operator and the static `functions.exec` wrapper. Executable, bundled script, project root, arguments, and nested-call shape remain exact; dynamic values, foreign paths, pipelines, and appended commands still fail closed. Atomic view publication also retries bounded transient Windows sharing violations while rechecking protected-file state before every retry.
+
 Version 0.5.11 fixes Managed Git Broker initialization when Codex sandbox file ownership differs from the interactive Windows account. Every Git invocation now trusts only the exact attested project root, and `RECOVER` can reconstruct a proven completed unborn-repository `INIT` without rerunning Git or moving `.git`.
 
 Version 0.5.10 safely settles a pending or failed legacy single-task continuation when the same durable task has already advanced to evidence-complete `DONE` or `BLOCKED`. Exact message, task, checkpoint, version, and legacy payload binding remain mandatory; live leases, malformed payloads, `CANCELLED`, and foreign actions still fail closed.
 
 Version 0.5.5 fixes v3 code-role continuations so the exact capability-scoped read of the receiving role's IN_PROGRESS task list works before any Git baseline exists; the wrapper remains restricted to the current role, fixed status and limit, and canonical pagination.
 
-Version 0.5.11 keeps schema 9 and the historical template ID `enterprise-web-saas-14`. New projects default to template version 3, preserving the v2 fifteen-role organization and adding a strictly validated Sol/Luna runtime policy: all role windows use `gpt-5.6-sol` with Codex effort `ultra`, while the six code roles may receive exactly one dispatched `gpt-5.6-luna` task with `max`. Version 0.5 adds bounded intake, durable same-task continuation, Git-baselined code writes, Release Manager recovery, and evidence-backed anti-hallucination review without changing immutable templates 1-3 or database schema 9. Template versions 1 and 2 remain explicitly selectable legacy behavior; projects that do not adopt a template keep the original free-form role workflow.
+Version 0.5.12 keeps schema 9 and the historical template ID `enterprise-web-saas-14`. New projects default to template version 3, preserving the v2 fifteen-role organization and adding a strictly validated Sol/Luna runtime policy: all role windows use `gpt-5.6-sol` with Codex effort `ultra`, while the six code roles may receive exactly one dispatched `gpt-5.6-luna` task with `max`. Version 0.5 adds bounded intake, durable same-task continuation, Git-baselined code writes, Release Manager recovery, and evidence-backed anti-hallucination review without changing immutable templates 1-3 or database schema 9. Template versions 1 and 2 remain explicitly selectable legacy behavior; projects that do not adopt a template keep the original free-form role workflow.
 
 Version 0.5.5 completes the fail-closed `reconcile` migration for pre-cutover WORK_REQUEST acknowledgements, including historical schema-1 bodies that predate the stable task/checkpoint command ledgers and mixed identity-only or legacy eight-field failed continuation records produced by 0.5.1 through 0.5.3. A durable cutover timestamp separates those historical rows from new acknowledgements; after cutover, missing ledgers remain an error. Exact task/recipient/message groups are resolved once with a durable receipt and matching audit event: `DONE`/`CANCELLED` groups and evidence-complete `BLOCKED` groups are archived, while an `IN_PROGRESS` group receives one continuation from the task's current durable version and checkpoint rather than any historical per-message next action. Repeated reconciliation accepts completed member actions only when that exact receipt already exists, and reopens only an exact grouped action that an earlier revision marked with the known self-collision error. The migration never rewrites or deletes historical messages, deliveries, consumption records, command results, task events, or task checkpoints; missing, malformed, post-cutover, or mismatched evidence remains a conflict. To inspect and reconcile without automatically running restored continuations, first call `init` with `{"mode":"fallback"}`; the actions stay durable and pending until auto mode passes `doctor` again.
 
@@ -168,7 +170,7 @@ The 31st unique root-task compaction triggers a durable rotation saga and change
 
 Moving an existing project is a fenced offline ownership transfer, not synchronization. From a fresh unbound source controller run `device prepare`, wait for `copy_ready=true`, close all project processes, and copy the complete project without SQLite WAL/SHM sidecars. Install the exact plugin/schema revision used for export on the target, then use one fresh root per role to run `device claim`. Upgrade only after the imported project returns to `ACTIVE`.
 
-Important compatibility rule: a project already sealed/exported under schema 8 must first be installed and imported with Agent Workforce 0.1.1. After every target role claim has completed and the project is `ACTIVE`, install 0.3.0 and allow migration to schema 9; only then upgrade to 0.5.11. Do not open the sealed schema 8 project directly with 0.3.0 or 0.5.11 or try to rewrite its manifest.
+Important compatibility rule: a project already sealed/exported under schema 8 must first be installed and imported with Agent Workforce 0.1.1. After every target role claim has completed and the project is `ACTIVE`, install 0.3.0 and allow migration to schema 9; only then upgrade to 0.5.12. Do not open the sealed schema 8 project directly with 0.3.0 or 0.5.12 or try to rewrite its manifest.
 
 ## Verify this source
 

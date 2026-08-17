@@ -590,8 +590,6 @@ def _parse_workforce_shell_command(
     if not tokens:
         return None
     punctuation = {"|", "&", ";", "<", ">", "(", ")"}
-    if any(token != "|" and set(token) <= punctuation for token in tokens):
-        return None
     if tokens.count("|") > 1:
         return None
     if "|" in tokens:
@@ -603,6 +601,11 @@ def _parse_workforce_shell_command(
     else:
         prefix = []
         tail = tokens
+
+    if tail[:1] == ["&"]:
+        tail = tail[1:]
+    if not tail or any(set(token) <= punctuation for token in [*prefix, *tail]):
+        return None
 
     raw_tail = tail
     tail = [_unquote_shell_token(token) for token in raw_tail]
@@ -3953,6 +3956,20 @@ def _organization_pretool_guard(
             )
             if nested_result:
                 return nested_result
+        if (
+            classification != "workforce"
+            and orchestrated_commands
+            and not orchestrated_patches
+            and all(
+                _shell_analysis(
+                    nested_command, project_root=workforce.project_root
+                )[0]
+                == "workforce"
+                for nested_command in orchestrated_commands
+            )
+        ):
+            classification = "workforce"
+            reason = "every static nested call is an exact managed Workforce command"
 
     forbidden_reason: str | None = None
     if (

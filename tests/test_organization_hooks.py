@@ -2779,6 +2779,87 @@ class EngineeringOrchestratorHookTests(unittest.TestCase):
         )
         self.assertEqual(adapter_status, {})
 
+    def test_draft_allows_exact_powershell_call_operator_for_workforce_health_commands(self):
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).as_posix()
+        root = self.project.resolve().as_posix()
+
+        for action in ("doctor", "reconcile"):
+            command = (
+                f'& "{executable}" "{script}" '
+                f'--project-root "{root}" {action}'
+            )
+            with self.subTest(action=action, wrapper="direct"):
+                self.assertEqual(
+                    handle_hook(
+                        self.payload(
+                            tool_name="shell_command",
+                            tool_input={"command": command},
+                            suffix=f"health-{action}-direct",
+                        )
+                    ),
+                    {},
+                )
+            with self.subTest(action=action, wrapper="functions.exec"):
+                source = (
+                    "const result = await tools.exec_command({cmd:"
+                    + json.dumps(command)
+                    + "}); text(result);"
+                )
+                self.assertEqual(
+                    handle_hook(
+                        self.payload(
+                            tool_name="functions.exec",
+                            tool_input={"code": source},
+                            suffix=f"health-{action}-exec",
+                        )
+                    ),
+                    {},
+                )
+
+    def test_powershell_call_operator_does_not_expand_the_workforce_cli_boundary(self):
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).as_posix()
+        root = self.project.resolve().as_posix()
+        trusted = (
+            f'& "{executable}" "{script}" '
+            f'--project-root "{root}" reconcile'
+        )
+        cases = {
+            "double-call-operator": "& " + trusted,
+            "dynamic-executable": trusted.replace(
+                f'& "{executable}"', "& $pythonExecutable", 1
+            ),
+            "wrong-executable": trusted.replace(
+                f'& "{executable}"', '& "C:/attacker/python.exe"', 1
+            ),
+            "wrong-script": trusted.replace(
+                f'"{script}"', '"C:/attacker/workforce.py"', 1
+            ),
+            "wrong-project-root": trusted.replace(
+                f'"{root}"', '"C:/attacker/project"', 1
+            ),
+            "trailing-command": trusted + "; Set-Content owned.txt unsafe",
+            "trailing-pipeline": trusted + " | Write-Output",
+        }
+
+        for name, command in cases.items():
+            with self.subTest(name=name):
+                result = handle_hook(
+                    self.payload(
+                        tool_name="shell_command",
+                        tool_input={"command": command},
+                        suffix=f"health-call-operator-denied-{name}",
+                    )
+                )
+                self.assertEqual(
+                    result["hookSpecificOutput"]["permissionDecision"], "deny"
+                )
+
     def test_draft_allows_static_managed_wake_cli_for_bash_and_exec_wrappers(self):
         self.set_test_session_capability()
         message_id = "msg_" + "a" * 32

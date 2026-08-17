@@ -116,21 +116,28 @@ def atomic_write_text(
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        if expected_state is not None:
-            observed_state = _file_content_state(path)
-            if observed_state != expected_state:
-                raise WorkforceError(
-                    "AGENTS_POLICY_CONCURRENT_MODIFICATION",
-                    "AGENTS.md changed after it was read; the managed policy was not overwritten",
-                    details={
-                        "path": str(path),
-                        "expected_exists": expected_state[0],
-                        "expected_sha256": expected_state[1],
-                        "observed_exists": observed_state[0],
-                        "observed_sha256": observed_state[1],
-                    },
-                )
-        os.replace(temp_name, path)
+        for attempt in range(8):
+            if expected_state is not None:
+                observed_state = _file_content_state(path)
+                if observed_state != expected_state:
+                    raise WorkforceError(
+                        "AGENTS_POLICY_CONCURRENT_MODIFICATION",
+                        "AGENTS.md changed after it was read; the managed policy was not overwritten",
+                        details={
+                            "path": str(path),
+                            "expected_exists": expected_state[0],
+                            "expected_sha256": expected_state[1],
+                            "observed_exists": observed_state[0],
+                            "observed_sha256": observed_state[1],
+                        },
+                    )
+            try:
+                os.replace(temp_name, path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(min(0.025 * (2**attempt), 0.2))
     except Exception:
         try:
             os.unlink(temp_name)
