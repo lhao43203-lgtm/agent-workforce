@@ -72,7 +72,8 @@ The protocol is at least once. Keep arbitrary external effects in a transactiona
 - The first full App Server sync stores a session baseline and ignores stable compaction IDs from before role registration. If provisional Hook rows already exist, only the newest matching stable IDs are associated; later unseen IDs count normally.
 - `Stop` permits one checkpoint continuation and releases its durable gate on the continued Stop.
 - `PreToolUse` is defense in depth. SQLite epoch/version/token/lease fencing remains authoritative.
-- For template projects, `PreToolUse` consults finalized organization ownership. It denies confidently parsed out-of-scope file writes and Git writes by every role except `release-manager`. Ambiguous shell/script effects are recorded as audit events for release review; the Hook does not claim complete arbitrary-script analysis.
+- For an exact bundled mutation from the current active permanent root, `PreToolUse` requires host-supplied `turn_id` and `tool_use_id`, rotates the session capability, injects it only into the approved subprocess, and records hashes rather than the secret. The CLI atomically consumes that Hook-scoped capability on first authentication. Missing host identity, stale/temporary/unbound employees, non-static wrappers, and replay fail closed. Wake and continuation prompts never ask the model to retain or recover a capability.
+- For template projects, `PreToolUse` consults organization ownership. It denies confidently parsed out-of-scope file writes and, in v3, every direct or wrapped Git command for every role. `release-manager` uses only the capability-scoped managed Git Broker. Ambiguous non-Git shell/script effects are recorded as audit events for release review; the Hook does not claim complete arbitrary-script analysis.
 - `PreToolUse Agent` requires exactly one canonical `task_id`; `SubagentStart/Stop` record temporary runs and prevent their compactions from counting.
 - Official child Hooks share parent session/turn identity. Temporary agents must use the parent task gateway and never invoke the CLI; known child-turn CLI attempts are denied, but independent child-process attribution is unavailable in the current platform integration.
 - Installing, enabling, or changing the plugin does not trust its Hooks. Review the exact hash with `/hooks`; disabled/untrusted Hooks force degraded operation.
@@ -86,7 +87,7 @@ After each action, distinguish:
 - runnable work: PENDING and `available_at <= now`;
 - delayed work: PENDING with future `available_at`;
 - leased work: owned until heartbeat/expiry;
-- failed work: a classified external recovery may be auditably requeued by `reconcile`; protocol, integrity, and other permanent errors remain FAILED for investigation.
+- failed work: a classified external recovery may be auditably requeued by `reconcile`; protocol, integrity, and other permanent errors remain FAILED for investigation. A permanently exhausted v3 legacy `WORK_REQUEST` is dead-lettered only when its missing historical declaration fields (`schema_version` and, if absent, `required_approvals`) are the sole envelope defects and its sender-bound source task is evidence-complete `DONE`; reconciliation validates schema 1 with an empty approval list, preserves the original failure, records the decision, and never fabricates an ACK.
 
 Transient failures receive a five-second durable backoff. The short-lived launcher drains runnable actions, waits/retries bounded delays up to 60 seconds, may schedule another hidden short process, and exits. Long-dated Stop gates wait for a lifecycle Hook/reconcile release. It is not a Windows service.
 

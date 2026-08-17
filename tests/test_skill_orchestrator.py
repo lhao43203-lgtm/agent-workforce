@@ -86,6 +86,29 @@ class OrchestrateWorkforceSkillContractTests(unittest.TestCase):
             "LOCAL_TRUSTED | REVIEW_REQUIRED | HIGH_RISK | REJECTED", discovery
         )
 
+    def test_intake_is_bounded_and_cannot_block_a_reversible_p0_slice(self):
+        skill = read(SKILL_PATH)
+        contract = read(CONTRACT_PATH)
+
+        for expected in (
+            "at most three user turns",
+            "reversible minimum P0",
+            "explicit assumptions",
+            "implementation-blocking",
+            "release-blocking",
+            "SOL_DIRECT",
+        ):
+            self.assertIn(expected, skill)
+        self.assertIn("IMPLEMENTATION", contract)
+        self.assertIn("RELEASE", contract)
+        self.assertIn("first executable slice", contract)
+        self.assertIn("clean committed named-branch Git baseline", skill)
+        self.assertIn("release-manager", skill)
+        self.assertNotIn(
+            "Continue until every material branch is visited",
+            skill,
+        )
+
     def test_discovery_never_installs_or_executes_candidate_content(self):
         discovery = read(DISCOVERY_PATH)
 

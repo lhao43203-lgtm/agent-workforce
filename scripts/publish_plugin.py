@@ -110,8 +110,10 @@ V030_INTEGRITY_PATHS = {
     "templates/enterprise-web-saas-14/v2.json",
 } | V030_CORE_RUNTIME_PATHS
 V030_REQUIRED_PATHS = V030_INTEGRITY_PATHS | {".codex-plugin/release-integrity.json"}
-V040_PLUGIN_VERSION = "0.4.0"
+V040_PLUGIN_VERSION = "0.5.16"
 V040_INTEGRITY_PATHS = V030_INTEGRITY_PATHS | {
+    "NEW_DEVICE_TOOLS.md",
+    "scripts/agent_workforce/git_broker.py",
     "skills/execute-sol-luna-work/SKILL.md",
     "skills/execute-sol-luna-work/agents/openai.yaml",
     "skills/orchestrate-workforce-skills/references/vendor/grill-me/grill-me-reference.md",
@@ -149,7 +151,7 @@ V030_ROOT_FILES = {
 }
 V040_EXACT_NAMESPACE_ROOTS = V030_EXACT_NAMESPACE_ROOTS
 V040_SOURCE_ONLY_ROOTS = V030_SOURCE_ONLY_ROOTS
-V040_ROOT_FILES = V030_ROOT_FILES
+V040_ROOT_FILES = V030_ROOT_FILES | {"NEW_DEVICE_TOOLS.md"}
 FIND_SKILLS_SHA256 = "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f"
 FIND_SKILLS_LICENSE_SHA256 = "661142e53c313d2bb5e1b055f5c0a39001450ff1b5e27b89dc4bc7de9a6352ca"
 GRAPHIFY_WHEEL_SHA256 = "97f5aa68a2779fe0bf14ce0419c3bfa42afeca2f4dc0c3db93b922c191f6967f"
@@ -346,7 +348,7 @@ def _validate_v040_namespace_inventory(source: Path) -> None:
         exact_namespace_roots=V040_EXACT_NAMESPACE_ROOTS,
         source_only_roots=V040_SOURCE_ONLY_ROOTS,
         root_files=V040_ROOT_FILES,
-        release_label="v0.4",
+        release_label="v0.5",
     )
 
 
@@ -942,7 +944,7 @@ def _validate_v040_bundle(source: Path, version: str) -> None:
     for relative in sorted(V040_REQUIRED_PATHS):
         path = source / relative
         if not path.is_file() or _is_reparse(path):
-            _integrity_error("Required v0.4 bundle file is missing", path=relative)
+            _integrity_error("Required v0.5 bundle file is missing", path=relative)
     if _sha256(source / "LICENSE") != ROOT_LICENSE_SHA256:
         _integrity_error("The plugin MIT license does not match the pinned release", path="LICENSE")
     _validate_skill_metadata(
@@ -1391,7 +1393,7 @@ def _validate_source(
     elif _version_at_least(version, (0, 3, 0)):
         raise PublishError(
             "UNSUPPORTED_PLUGIN_VERSION",
-            "Only the pinned Agent Workforce 0.3.0 and 0.4.0 bundle contracts are publishable",
+            "Only the pinned Agent Workforce 0.3.0 and 0.5.16 bundle contracts are publishable",
             details={"version": version},
         )
     _iter_files(source, source_filter=True)

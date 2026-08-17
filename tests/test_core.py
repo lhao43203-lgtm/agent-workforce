@@ -1,10 +1,11 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_workforce.service import Workforce, WorkforceError
+from agent_workforce.service import Workforce, WorkforceError, atomic_write_text
 
 
 class WorkforceCoreTests(unittest.TestCase):
@@ -29,6 +30,27 @@ class WorkforceCoreTests(unittest.TestCase):
             },
             session_id=session_id,
         )
+
+    def test_atomic_write_retries_a_transient_windows_permission_error(self):
+        target = self.project / "transient-view.md"
+        real_replace = os.replace
+        attempts = 0
+
+        def transient_replace(source, destination):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError("transient Windows sharing violation")
+            return real_replace(source, destination)
+
+        with mock.patch(
+            "agent_workforce.service.os.replace", side_effect=transient_replace
+        ), mock.patch("agent_workforce.service.time.sleep") as sleep:
+            atomic_write_text(target, "durable\n")
+
+        self.assertEqual(target.read_text(encoding="utf-8"), "durable\n")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleep.call_count, 2)
 
     def test_initialize_creates_database_marker_and_empty_views(self):
         state = self.project / ".agent-workforce"

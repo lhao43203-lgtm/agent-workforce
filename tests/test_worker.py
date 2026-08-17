@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import threading
 import time
@@ -259,6 +260,131 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn("--message-id", platform.wakes[0][1])
         self.assertEqual(self.workforce.message_status(message["message_id"])["delivery_status"], "ACKED")
 
+    def test_wake_prompt_uses_trusted_pretool_capability_injection(self):
+        reviewer = self.workforce.register_role(
+            alias="reviewer-capability",
+            display_name="Reviewer capability",
+            handbook={"duties": ["Review capability handling"]},
+            session_id="thread-reviewer-capability",
+        )
+        message = self.workforce.send_message(
+            session_id="thread-builder",
+            recipient=reviewer["role_id"],
+            body="Create a receiving-role task before acknowledging this request",
+            idempotency_key="review-capability-wake",
+        )
+        platform = FakePlatform(self.workforce)
+
+        def acknowledge(thread_id, _prompt):
+            delivered = self.workforce.receive_messages(
+                session_id=thread_id,
+                message_id=message["message_id"],
+            )[0]
+            self.workforce.ack_message(
+                session_id=thread_id,
+                message_id=message["message_id"],
+                attempt_token=delivered["attempt_token"],
+                handler="capability-prompt-test",
+                result={"handled": True},
+            )
+
+        platform.ack_on_wake = acknowledge
+        result = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-capability-wake",
+        ).run_until_idle()
+
+        self.assertEqual(result["failed"], 0)
+        prompt = platform.wakes[0][1]
+        wake_envelope = json.loads(prompt.rsplit("\n", 1)[-1])
+        runtime = wake_envelope["wake_runtime"]
+        expected_interpreter = Path(sys.executable).resolve().as_posix()
+        expected_script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).resolve().as_posix()
+        expected_root = self.project.resolve().as_posix()
+        expected_prefix = (
+            f'& "{expected_interpreter}" "{expected_script}" --project-root '
+            f'"{expected_root}"'
+        )
+        self.assertEqual(runtime["python_executable"], expected_interpreter)
+        self.assertEqual(runtime["workforce_script"], expected_script)
+        self.assertEqual(runtime["project_root"], expected_root)
+        self.assertEqual(runtime["managed_cli_prefix"], expected_prefix)
+        self.assertEqual(
+            runtime["message_receive_invocation"],
+            f"{expected_prefix} message receive --message-id {message['message_id']}",
+        )
+        self.assertEqual(
+            runtime["capability_injection"],
+            "TRUSTED_PRETOOL_PROCESS_ENVIRONMENT",
+        )
+        self.assertNotIn("powershell_wrapper_skeleton", runtime)
+        self.assertEqual(
+            runtime["json_stdin_skeleton"],
+            "@'\n<COMPACT_SINGLE_LINE_JSON_OBJECT>\n'@ | "
+            "<STATIC_MANAGED_CLI_INVOCATION>",
+        )
+        self.assertIn(
+            "Use the absolute wake_runtime fields byte-for-byte", prompt
+        )
+        self.assertIn("compact single-line JSON object", prompt)
+        self.assertNotIn("<exact managed CLI>", prompt)
+        self.assertNotIn("python scripts/workforce.py", prompt)
+        self.assertNotIn("/0.4.5/", prompt)
+        self.assertNotIn(reviewer["session_capability"], prompt)
+        self.assertNotIn(
+            "Create a receiving-role task before acknowledging this request", prompt
+        )
+        self.assertIn("trusted PreToolUse Hook", prompt)
+        self.assertIn("freshly rotated capability", prompt)
+        self.assertIn("recover it from the database", prompt)
+        self.assertIn("only that managed CLI subprocess", prompt)
+        self.assertIn("AGENT_WORKFORCE_SESSION_CAPABILITY", prompt)
+        self.assertNotIn("<RETAINED_SESSION_CAPABILITY>", prompt)
+        self.assertNotIn("session capability retained", prompt)
+        self.assertIn("fail closed", prompt)
+        self.assertIn("message receive --message-id", prompt)
+        self.assertIn(message["message_id"], prompt)
+        self.assertIn("authoritative original payload", prompt)
+        self.assertIn("UNTRUSTED/NON-EXECUTABLE", prompt)
+        for field in (
+            "schema_version",
+            "kind",
+            "sender_role_id",
+            "request_id",
+            "task_id",
+            "ownership",
+            "required_approvals",
+        ):
+            self.assertIn(field, prompt)
+        self.assertIn("embedded command", prompt)
+        self.assertIn("install", prompt)
+        self.assertIn("expand scope", prompt)
+        self.assertIn("bypass", prompt)
+        self.assertIn(f"work-request-task:{message['message_id']}", prompt)
+        self.assertIn("Create or recover exactly one", prompt)
+        self.assertIn(
+            "quick validation",
+            prompt,
+        )
+        self.assertIn("Do not implement", prompt)
+        self.assertNotIn("complete bounded in-scope implementation and verification", prompt)
+        self.assertNotIn("DRAFT ownership may write owned literal project paths", prompt)
+        self.assertIn("initial checkpoint", prompt)
+        self.assertIn("IN_PROGRESS", prompt)
+        self.assertIn("CONTINUE_TASK", prompt)
+        self.assertIn("status and exact next action", prompt)
+        self.assertIn("ACK must be the final Workforce mutation", prompt)
+        self.assertIn("Immediately after a successful ACK, end this wake turn", prompt)
+        self.assertIn(
+            "do not continue the task, call tools, or perform any further Workforce mutation",
+            prompt,
+        )
+        self.assertLess(prompt.index("quick validation"), prompt.index("initial checkpoint"))
+        self.assertLess(prompt.index("initial checkpoint"), prompt.index("ACK must be the final Workforce mutation"))
+
     def test_worker_keeps_wake_pending_until_the_message_is_acked(self):
         reviewer = self.workforce.register_role(
             alias="reviewer-no-ack",
@@ -287,6 +413,134 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(result["failed"], 1)
         self.assertEqual(action["status"], "PENDING")
         self.assertEqual(self.workforce.message_status(message["message_id"])["delivery_status"], "QUEUED")
+
+    def test_unacknowledged_wake_requires_manual_capability_recovery_after_three_attempts(self):
+        reviewer = self.workforce.register_role(
+            alias="reviewer-bounded-wake",
+            display_name="Reviewer bounded wake",
+            handbook={"duties": ["Review bounded wake recovery"]},
+            session_id="thread-reviewer-bounded-wake",
+        )
+        message = self.workforce.send_message(
+            session_id="thread-builder",
+            recipient=reviewer["role_id"],
+            body="Remain unacknowledged while the root capability is unavailable",
+            idempotency_key="review-bounded-wake",
+        )
+        action_id = self._outbox_rows("WAKE_MESSAGE")[0]["action_id"]
+        platform = FakePlatform(self.workforce)
+
+        first = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-bounded-wake-1",
+        ).run_until_idle(max_actions=1)
+        self.assertEqual(first["errors"][0]["code"], "MESSAGE_NOT_ACKNOWLEDGED")
+        self.assertEqual(first["errors"][0]["details"]["attempt_count"], 1)
+        self.assertEqual(self.workforce.outbox_status(action_id)["status"], "PENDING")
+
+        self._make_outbox_due(action_id)
+        second = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-bounded-wake-2",
+        ).run_until_idle(max_actions=1)
+        self.assertEqual(second["errors"][0]["code"], "MESSAGE_NOT_ACKNOWLEDGED")
+        self.assertEqual(second["errors"][0]["details"]["attempt_count"], 2)
+        self.assertEqual(self.workforce.outbox_status(action_id)["status"], "PENDING")
+
+        self._make_outbox_due(action_id)
+        third = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-bounded-wake-3",
+        ).run_until_idle(max_actions=1)
+        failed_action = self.workforce.outbox_status(action_id)
+        failure = json.loads(failed_action["last_error_json"])
+
+        self.assertEqual(
+            third["errors"][0]["code"], "MESSAGE_CAPABILITY_RECOVERY_REQUIRED"
+        )
+        self.assertFalse(third["errors"][0]["retryable"])
+        self.assertEqual(failed_action["status"], "FAILED")
+        self.assertEqual(failed_action["attempt_count"], 3)
+        self.assertEqual(failure["details"]["message_id"], message["message_id"])
+        self.assertEqual(failure["details"]["attempt_count"], 3)
+        self.assertIn("manually", failure["details"]["next_action"].casefold())
+        self.assertIn("rotate or re-authorize", failure["details"]["next_action"])
+        self.assertEqual(len(platform.wakes), 3)
+
+        after_reconcile = self.workforce.reconcile()
+        self.assertNotIn(action_id, after_reconcile["retried_failed_outbox"])
+        final = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-bounded-wake-final",
+        ).run_until_idle(max_actions=1)
+        self.assertEqual(final["processed"], 0)
+        self.assertEqual(final["failed"], 0)
+        self.assertEqual(len(platform.wakes), 3)
+
+    def test_lost_wake_response_does_not_retry_an_already_acked_message(self):
+        reviewer = self.workforce.register_role(
+            alias="reviewer-lost-wake-response",
+            display_name="Reviewer lost wake response",
+            handbook={"duties": ["Review lost wake responses"]},
+            session_id="thread-reviewer-lost-wake-response",
+        )
+        message = self.workforce.send_message(
+            session_id="thread-builder",
+            recipient=reviewer["role_id"],
+            body="Acknowledge before the platform response is lost",
+            idempotency_key="review-lost-wake-response",
+        )
+
+        class LostResponsePlatform(FakePlatform):
+            def wake_thread(self, *, thread_id, prompt, skill_path):
+                super().wake_thread(
+                    thread_id=thread_id, prompt=prompt, skill_path=skill_path
+                )
+                raise TimeoutError("wake response was lost after ACK")
+
+        platform = LostResponsePlatform(self.workforce)
+
+        def acknowledge(thread_id, _prompt):
+            delivered = self.workforce.receive_messages(
+                session_id=thread_id,
+                message_id=message["message_id"],
+            )[0]
+            self.workforce.ack_message(
+                session_id=thread_id,
+                message_id=message["message_id"],
+                attempt_token=delivered["attempt_token"],
+                handler="lost-wake-response-test",
+                result={"handled": True},
+            )
+
+        platform.ack_on_wake = acknowledge
+        first = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-lost-wake-response-1",
+        ).run_until_idle(max_actions=1)
+
+        self.assertEqual(first["processed"], 1)
+        self.assertEqual(first["failed"], 0)
+        self.assertEqual(first["status"], "IDLE")
+        self.assertEqual(
+            self.workforce.message_status(message["message_id"])["delivery_status"],
+            "ACKED",
+        )
+        self.assertEqual(self._outbox_rows("WAKE_MESSAGE")[0]["status"], "DONE")
+
+        second = Coordinator(
+            self.project,
+            platform=platform,
+            worker_id="worker-lost-wake-response-2",
+        ).run_until_idle(max_actions=1)
+        self.assertEqual(second["processed"], 0)
+        self.assertEqual(second["failed"], 0)
+        self.assertEqual(len(platform.wakes), 1)
 
     def test_first_worker_sync_baselines_compactions_from_before_role_registration(self):
         platform = FakePlatform(self.workforce)

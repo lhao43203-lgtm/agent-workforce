@@ -31,7 +31,11 @@ MAX_HANDBOOK_BYTES = 1_048_576
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_BODY_CHARS = 100_000
 MAX_STATE_JSON_BYTES = 1_048_576
+MAX_NEXT_ACTION_CHARS = 4_096
 MAX_COMMAND_ID_CHARS = 256
+MAX_LEGACY_WORK_REQUEST_BINDINGS = 100
+LEGACY_WORK_REQUEST_RECEIPT_PREFIX = "legacy_work_request_binding_v1:"
+WORK_REQUEST_CHECKPOINT_CUTOVER_KEY = "work_request_checkpoint_contract_v1"
 MESSAGE_LEASE_SECONDS = 300
 CONTINUATION_HOLD_AT = "9999-12-31T23:59:59.999999Z"
 AUTO_GATE_STATUSES = {"UNVERIFIED", "READY", "DEGRADED", "DISABLED"}
@@ -112,21 +116,28 @@ def atomic_write_text(
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        if expected_state is not None:
-            observed_state = _file_content_state(path)
-            if observed_state != expected_state:
-                raise WorkforceError(
-                    "AGENTS_POLICY_CONCURRENT_MODIFICATION",
-                    "AGENTS.md changed after it was read; the managed policy was not overwritten",
-                    details={
-                        "path": str(path),
-                        "expected_exists": expected_state[0],
-                        "expected_sha256": expected_state[1],
-                        "observed_exists": observed_state[0],
-                        "observed_sha256": observed_state[1],
-                    },
-                )
-        os.replace(temp_name, path)
+        for attempt in range(8):
+            if expected_state is not None:
+                observed_state = _file_content_state(path)
+                if observed_state != expected_state:
+                    raise WorkforceError(
+                        "AGENTS_POLICY_CONCURRENT_MODIFICATION",
+                        "AGENTS.md changed after it was read; the managed policy was not overwritten",
+                        details={
+                            "path": str(path),
+                            "expected_exists": expected_state[0],
+                            "expected_sha256": expected_state[1],
+                            "observed_exists": observed_state[0],
+                            "observed_sha256": observed_state[1],
+                        },
+                    )
+            try:
+                os.replace(temp_name, path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(min(0.025 * (2**attempt), 0.2))
     except Exception:
         try:
             os.unlink(temp_name)
@@ -612,6 +623,9 @@ class Workforce:
                     """,
                     (json_dumps(auto_gate), utc_now()),
                 )
+                self._ensure_work_request_checkpoint_cutover(
+                    connection, now=utc_now()
+                )
             self.render_views()
             return {
                 "project_id": marker["project_id"],
@@ -648,6 +662,7 @@ class Workforce:
                 """,
                 (json_dumps(auto_gate), utc_now()),
             )
+            self._ensure_work_request_checkpoint_cutover(connection, now=utc_now())
         self._migrate_managed_paths()
         self.render_views()
         return {
@@ -657,6 +672,56 @@ class Workforce:
             "schema_version": SCHEMA_VERSION,
             "device_id": self.device_id,
         }
+
+    @staticmethod
+    def _work_request_checkpoint_cutover(
+        connection: sqlite3.Connection,
+    ) -> tuple[bool, str | None]:
+        row = connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = ?",
+            (WORK_REQUEST_CHECKPOINT_CUTOVER_KEY,),
+        ).fetchone()
+        if row is None:
+            return False, None
+        try:
+            value = json.loads(row["value_json"])
+        except (TypeError, json.JSONDecodeError):
+            return True, None
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"schema_version", "cutover_at"}
+            or value.get("schema_version") != 1
+            or not isinstance(value.get("cutover_at"), str)
+            or not value["cutover_at"].endswith("Z")
+        ):
+            return True, None
+        return True, value["cutover_at"]
+
+    def _ensure_work_request_checkpoint_cutover(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now: str,
+    ) -> str:
+        exists, cutover_at = self._work_request_checkpoint_cutover(connection)
+        if exists:
+            if cutover_at is None:
+                raise WorkforceError(
+                    "WORK_REQUEST_CHECKPOINT_CUTOVER_INVALID",
+                    "The durable WORK_REQUEST checkpoint cutover is invalid",
+                )
+            return cutover_at
+        details = {"schema_version": 1, "cutover_at": now}
+        connection.execute(
+            "INSERT INTO project_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+            (WORK_REQUEST_CHECKPOINT_CUTOVER_KEY, json_dumps(details), now),
+        )
+        connection.execute(
+            "INSERT INTO audit_events(audit_id, event_type, details_json, created_at) "
+            "VALUES (?, 'WORK_REQUEST_CHECKPOINT_CONTRACT_ACTIVATED', ?, ?)",
+            (new_id("audit"), json_dumps(details), now),
+        )
+        return now
 
     def set_auto_gate(self, status: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
         if status not in AUTO_GATE_STATUSES:
@@ -4998,6 +5063,14 @@ class Workforce:
                         "INVALID_SESSION_CAPABILITY",
                         "The delivery-manager identity and capability do not match",
                     )
+                self._consume_hook_session_capability(
+                    connection,
+                    session_id=issuer_session_id,
+                    session_capability_hash=supplied_capability_hash,
+                    employee_id=issuer["employee_id"],
+                    role_id=issuer["role_id"],
+                    now=now,
+                )
             if issuer_session_id == target_session_id:
                 raise WorkforceError(
                     "ORGANIZATION_CONTROLLER_REQUIRED",
@@ -5759,39 +5832,252 @@ class Workforce:
             "session_capability": session_capability,
         }
 
+    @staticmethod
+    def _consume_hook_session_capability(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+        session_capability_hash: str,
+        employee_id: str,
+        role_id: str,
+        now: str,
+    ) -> bool:
+        setting_key = "hook_session_capability_v1:" + content_hash(session_id)
+        setting = connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = ?",
+            (setting_key,),
+        ).fetchone()
+        if setting is None:
+            return False
+        try:
+            record = json.loads(setting["value_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The Hook-scoped session capability record is invalid",
+            ) from exc
+        expected_keys = {
+            "schema_version",
+            "session_id_hash",
+            "capability_hash",
+            "turn_id_hash",
+            "tool_use_id_hash",
+            "command_sha256",
+        }
+        if (
+            not isinstance(record, dict)
+            or set(record) != expected_keys
+            or record.get("schema_version") != 1
+            or record.get("session_id_hash") != content_hash(session_id)
+            or record.get("capability_hash") != session_capability_hash
+            or any(
+                re.fullmatch(r"[0-9a-f]{64}", record.get(field, "")) is None
+                for field in (
+                    "turn_id_hash",
+                    "tool_use_id_hash",
+                    "command_sha256",
+                )
+            )
+        ):
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The Hook-scoped session capability record does not match this call",
+            )
+        retired_hash = content_hash(new_id("consumed"))
+        connection.execute(
+            """
+            UPDATE employee_sessions
+            SET session_capability_hash = ?, updated_at = ?
+            WHERE session_id = ? AND employee_id = ? AND status = 'ACTIVE'
+              AND session_capability_hash = ?
+            """,
+            (retired_hash, now, session_id, employee_id, session_capability_hash),
+        )
+        if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The Hook-scoped session capability was already consumed",
+            )
+        connection.execute("DELETE FROM project_settings WHERE key = ?", (setting_key,))
+        connection.execute(
+            """
+            INSERT INTO audit_events(
+                audit_id, event_type, role_id, employee_id, details_json, created_at
+            ) VALUES (?, 'SESSION_CAPABILITY_CONSUMED', ?, ?, ?, ?)
+            """,
+            (
+                new_id("audit"),
+                role_id,
+                employee_id,
+                json_dumps(
+                    {
+                        "source": "TRUSTED_PRETOOL",
+                        "session_id_hash": record["session_id_hash"],
+                        "turn_id_hash": record["turn_id_hash"],
+                        "tool_use_id_hash": record["tool_use_id_hash"],
+                        "command_sha256": record["command_sha256"],
+                    }
+                ),
+                now,
+            ),
+        )
+        return True
+
     def authenticate_session(self, session_id: str, session_capability: str) -> dict[str, Any]:
         if not isinstance(session_capability, str) or not session_capability:
             raise WorkforceError(
                 "SESSION_CAPABILITY_REQUIRED",
                 "The current employee session capability is required",
             )
-        row = self._db().connection.execute(
-            """
-            SELECT session.employee_id, session.session_capability_hash,
-                   employee.role_id, employee.status AS employee_status,
-                   session.status AS session_status
-            FROM employee_sessions AS session
-            JOIN employees AS employee ON employee.employee_id = session.employee_id
-            WHERE session.session_id = ?
-            """,
-            (session_id,),
-        ).fetchone()
         supplied_hash = content_hash(session_capability)
-        if (
-            row is None
-            or not isinstance(row["session_capability_hash"], str)
-            or not hmac.compare_digest(row["session_capability_hash"], supplied_hash)
-        ):
-            raise WorkforceError(
-                "INVALID_SESSION_CAPABILITY",
-                "The session identity and capability do not match",
+        now = utc_now()
+        with self._db().immediate() as connection:
+            row = connection.execute(
+                """
+                SELECT session.employee_id, session.session_capability_hash,
+                       employee.role_id, employee.status AS employee_status,
+                       session.status AS session_status
+                FROM employee_sessions AS session
+                JOIN employees AS employee ON employee.employee_id = session.employee_id
+                WHERE session.session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if (
+                row is None
+                or not isinstance(row["session_capability_hash"], str)
+                or not hmac.compare_digest(row["session_capability_hash"], supplied_hash)
+            ):
+                raise WorkforceError(
+                    "INVALID_SESSION_CAPABILITY",
+                    "The session identity and capability do not match",
+                )
+            self._consume_hook_session_capability(
+                connection,
+                session_id=session_id,
+                session_capability_hash=supplied_hash,
+                employee_id=row["employee_id"],
+                role_id=row["role_id"],
+                now=now,
             )
-        return {
-            "employee_id": row["employee_id"],
-            "role_id": row["role_id"],
-            "employee_status": row["employee_status"],
-            "session_status": row["session_status"],
-        }
+            return {
+                "employee_id": row["employee_id"],
+                "role_id": row["role_id"],
+                "employee_status": row["employee_status"],
+                "session_status": row["session_status"],
+            }
+
+    def issue_hook_session_capability(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        tool_use_id: str,
+        command_sha256: str,
+    ) -> str:
+        """Rotate a root capability for one trusted, exact PreToolUse call."""
+
+        for field, value in (("turn_id", turn_id), ("tool_use_id", tool_use_id)):
+            if (
+                not isinstance(value, str)
+                or not value
+                or len(value) > 512
+                or re.search(r"[\x00-\x1f]", value)
+            ):
+                raise WorkforceError(
+                    "SESSION_REAUTHORIZATION_CONTEXT_REQUIRED",
+                    f"{field} must be a bounded host-supplied identifier",
+                )
+        if not isinstance(command_sha256, str) or re.fullmatch(
+            r"[0-9a-f]{64}", command_sha256
+        ) is None:
+            raise WorkforceError(
+                "SESSION_REAUTHORIZATION_CONTEXT_REQUIRED",
+                "The trusted Hook command fingerprint is invalid",
+            )
+
+        capability = new_id("session")
+        now = utc_now()
+        with self._db().immediate() as connection:
+            employee = self._employee_for_session(connection, session_id)
+            if employee["kind"] != "ROOT":
+                raise WorkforceError(
+                    "SESSION_REAUTHORIZATION_FORBIDDEN",
+                    "Only the current permanent root may receive a Hook-scoped capability",
+                )
+            subagent_turn = connection.execute(
+                """
+                SELECT 1 FROM subagent_runs
+                WHERE parent_session_id = ? AND turn_id = ?
+                  AND status IN ('AUTHORIZED', 'ACTIVE')
+                LIMIT 1
+                """,
+                (session_id, turn_id),
+            ).fetchone()
+            if subagent_turn is not None:
+                raise WorkforceError(
+                    "SESSION_REAUTHORIZATION_FORBIDDEN",
+                    "Temporary subagent turns cannot receive the permanent root capability",
+                )
+            connection.execute(
+                """
+                INSERT INTO project_settings(key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    "hook_session_capability_v1:" + content_hash(session_id),
+                    json_dumps(
+                        {
+                            "schema_version": 1,
+                            "session_id_hash": content_hash(session_id),
+                            "capability_hash": content_hash(capability),
+                            "turn_id_hash": content_hash(turn_id),
+                            "tool_use_id_hash": content_hash(tool_use_id),
+                            "command_sha256": command_sha256,
+                        }
+                    ),
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE employee_sessions
+                SET session_capability_hash = ?, updated_at = ?
+                WHERE session_id = ? AND employee_id = ? AND status = 'ACTIVE'
+                """,
+                (content_hash(capability), now, session_id, employee["employee_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "STALE_EMPLOYEE",
+                    "The root session changed before Hook reauthorization",
+                )
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, details_json, created_at
+                ) VALUES (?, 'SESSION_CAPABILITY_REAUTHORIZED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    employee["role_id"],
+                    employee["employee_id"],
+                    json_dumps(
+                        {
+                            "source": "TRUSTED_PRETOOL",
+                            "session_id_hash": content_hash(session_id),
+                            "turn_id_hash": content_hash(turn_id),
+                            "tool_use_id_hash": content_hash(tool_use_id),
+                            "command_sha256": command_sha256,
+                        }
+                    ),
+                    now,
+                ),
+            )
+        return capability
 
     def role_status(self, address: str) -> dict[str, Any]:
         connection = self._db().connection
@@ -8880,12 +9166,149 @@ class Workforce:
                     available_at = ?, last_error_json = NULL, updated_at = ?
                 WHERE action_type = 'WAKE_MESSAGE' AND status IN ('DONE', 'FAILED')
                   AND aggregate_id IN (
-                      SELECT message_id FROM message_deliveries WHERE status = 'QUEUED'
+                      SELECT delivery.message_id
+                      FROM message_deliveries AS delivery
+                      JOIN messages AS message ON message.message_id = delivery.message_id
+                      WHERE delivery.status = 'QUEUED'
+                        AND message.status != 'DEAD_LETTER'
                   )
                 """,
                 (now, now),
             )
         return int(requeued)
+
+    def _dead_letter_completed_legacy_work_requests(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now: str,
+    ) -> list[str]:
+        if self._current_organization_template_version(connection) != 3:
+            return []
+        rows = connection.execute(
+            """
+            SELECT action.action_id, action.attempt_count, action.last_error_json,
+                   message.message_id, message.body,
+                   message.sender_role_id AS message_sender_role_id,
+                   message.recipient_role_id,
+                   message.task_id AS message_task_id,
+                   source_task.checkpoint AS source_task_checkpoint,
+                   source_task.artifacts_json AS source_task_artifacts_json,
+                   source_task.verification_json AS source_task_verification_json
+            FROM outbox_actions AS action
+            JOIN messages AS message ON message.message_id = action.aggregate_id
+            JOIN tasks AS source_task ON source_task.task_id = message.task_id
+            WHERE action.action_type = 'WAKE_MESSAGE'
+              AND action.status = 'FAILED'
+              AND action.attempt_count >= 3
+              AND message.status IN ('QUEUED', 'DELIVERED')
+              AND source_task.status = 'DONE'
+            ORDER BY message.created_at, message.message_id
+            """
+        ).fetchall()
+        dead_lettered: list[str] = []
+        for row in rows:
+            try:
+                failure = json.loads(row["last_error_json"] or "{}")
+                body = json.loads(row["body"])
+                source_artifacts = json.loads(row["source_task_artifacts_json"])
+                source_verification = json.loads(row["source_task_verification_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            failure_details = failure.get("details") if isinstance(failure, dict) else None
+            if (
+                not isinstance(failure, dict)
+                or failure.get("code") != "MESSAGE_CAPABILITY_RECOVERY_REQUIRED"
+                or failure.get("retryable") is not False
+                or not isinstance(failure_details, dict)
+                or failure_details.get("message_id") != row["message_id"]
+                or failure_details.get("attempt_count") != row["attempt_count"]
+                or not isinstance(body, dict)
+                or body.get("kind") != "WORK_REQUEST"
+                or "schema_version" in body
+                or not isinstance(row["source_task_checkpoint"], str)
+                or not row["source_task_checkpoint"].strip()
+                or not isinstance(source_artifacts, list)
+                or not source_artifacts
+                or not isinstance(source_verification, dict)
+                or not source_verification
+            ):
+                continue
+            candidate = dict(body)
+            candidate["schema_version"] = 1
+            candidate.setdefault("required_approvals", [])
+            try:
+                self._validate_v3_work_request_envelope(
+                    connection,
+                    delivery=row,
+                    message_body=candidate,
+                )
+            except WorkforceError:
+                continue
+
+            connection.execute(
+                """
+                UPDATE messages
+                SET status = 'DEAD_LETTER', updated_at = ?
+                WHERE message_id = ? AND status IN ('QUEUED', 'DELIVERED')
+                """,
+                (now, row["message_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                continue
+            connection.execute(
+                """
+                UPDATE message_deliveries
+                SET leased_employee_id = NULL, attempt_token = NULL, status = 'QUEUED',
+                    lease_until = NULL, delivered_at = NULL, updated_at = ?
+                WHERE message_id = ? AND recipient_role_id = ?
+                """,
+                (now, row["message_id"], row["recipient_role_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "LEGACY_WORK_REQUEST_DEAD_LETTER_CONFLICT",
+                    "The legacy WORK_REQUEST delivery changed during reconciliation",
+                )
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'DONE', lease_token = NULL, lease_until = NULL, updated_at = ?
+                WHERE action_id = ? AND status = 'FAILED'
+                """,
+                (now, row["action_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "LEGACY_WORK_REQUEST_DEAD_LETTER_CONFLICT",
+                    "The legacy WORK_REQUEST wake changed during reconciliation",
+                )
+            connection.execute(
+                """
+                INSERT INTO audit_events(audit_id, event_type, role_id, task_id,
+                                         details_json, created_at)
+                VALUES (?, 'LEGACY_WORK_REQUEST_DEAD_LETTERED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    row["recipient_role_id"],
+                    row["message_task_id"],
+                    json_dumps(
+                        {
+                            "message_id": row["message_id"],
+                            "outbox_action_id": row["action_id"],
+                            "previous_error_code": failure["code"],
+                            "recipient_role_id": row["recipient_role_id"],
+                            "reason": "LEGACY_V3_DECLARATIONS_MISSING_SOURCE_TASK_DONE",
+                            "sender_role_id": row["message_sender_role_id"],
+                            "source_task_id": row["message_task_id"],
+                        }
+                    ),
+                    now,
+                ),
+            )
+            dead_lettered.append(row["message_id"])
+        return dead_lettered
 
     def receive_messages(
         self,
@@ -8922,6 +9345,8 @@ class Workforce:
                     raise WorkforceError(
                         "MESSAGE_NOT_FOUND", f"Unknown inbox message: {message_id}"
                     )
+                if existing["status"] == "DEAD_LETTER":
+                    return []
                 if (
                     existing["delivery_status"] == "DELIVERED"
                     and existing["leased_employee_id"] == recipient["employee_id"]
@@ -8941,6 +9366,7 @@ class Workforce:
                 JOIN message_deliveries d
                   ON d.message_id = m.message_id AND d.recipient_role_id = m.recipient_role_id
                 WHERE m.recipient_role_id = ? AND d.status = 'QUEUED'
+                  AND m.status = 'QUEUED'
                   AND (? IS NULL OR m.message_id = ?)
                 ORDER BY m.created_at, m.message_id
                 LIMIT ?
@@ -8986,6 +9412,261 @@ class Workforce:
                 received.append(item)
         return received
 
+    @staticmethod
+    def _current_organization_template_version(
+        connection: sqlite3.Connection,
+    ) -> int | None:
+        row = connection.execute(
+            """
+            SELECT version.template_version
+            FROM project_organization AS project
+            JOIN organizations AS organization
+              ON organization.organization_id = project.organization_id
+            JOIN organization_versions AS version
+              ON version.organization_id = organization.organization_id
+             AND version.organization_version = organization.current_organization_version
+            WHERE project.singleton_id = 1
+            """
+        ).fetchone()
+        return int(row["template_version"]) if row is not None else None
+
+    @staticmethod
+    def _validate_v3_work_request_envelope(
+        connection: sqlite3.Connection,
+        *,
+        delivery: sqlite3.Row,
+        message_body: dict[str, Any],
+    ) -> None:
+        schema_version = message_body.get("schema_version")
+        if type(schema_version) is not int or schema_version != 1:
+            raise WorkforceError(
+                "WORK_REQUEST_SCHEMA_INVALID",
+                "A v3 WORK_REQUEST must declare schema_version 1",
+            )
+        sender_role_id = message_body.get("sender_role_id")
+        if sender_role_id != delivery["message_sender_role_id"]:
+            raise WorkforceError(
+                "WORK_REQUEST_SENDER_MISMATCH",
+                "The WORK_REQUEST sender_role_id does not match its durable message envelope",
+            )
+        request_id = message_body.get("request_id")
+        if (
+            not isinstance(request_id, str)
+            or not request_id.strip()
+            or len(request_id) > 256
+            or re.search(r"[\x00-\x1f]", request_id)
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_SCHEMA_INVALID",
+                "A v3 WORK_REQUEST needs a bounded non-empty request_id",
+            )
+        source_task_id = message_body.get("source_task_id")
+        if (
+            not isinstance(source_task_id, str)
+            or source_task_id != delivery["message_task_id"]
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_SOURCE_TASK_MISMATCH",
+                "The WORK_REQUEST source_task_id does not match its durable message envelope",
+            )
+        source_task = connection.execute(
+            "SELECT owner_role_id FROM tasks WHERE task_id = ?", (source_task_id,)
+        ).fetchone()
+        if (
+            source_task is None
+            or source_task["owner_role_id"] != delivery["message_sender_role_id"]
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_SOURCE_TASK_INVALID",
+                "The WORK_REQUEST source task must exist and belong to its durable sender role",
+            )
+        objective = message_body.get("objective")
+        if (
+            not isinstance(objective, str)
+            or not objective.strip()
+            or len(objective) > MAX_OBJECTIVE_CHARS
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_OBJECTIVE_INVALID",
+                "A v3 WORK_REQUEST needs a bounded non-empty objective",
+            )
+        acceptance = message_body.get("acceptance_criteria")
+        if (
+            not isinstance(acceptance, list)
+            or not acceptance
+            or not all(isinstance(item, str) and item.strip() for item in acceptance)
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_ACCEPTANCE_INVALID",
+                "A v3 WORK_REQUEST needs non-empty acceptance_criteria strings",
+            )
+        approvals = message_body.get("required_approvals")
+        if not isinstance(approvals, list):
+            raise WorkforceError(
+                "WORK_REQUEST_APPROVALS_INVALID",
+                "A v3 WORK_REQUEST required_approvals field must be an array",
+            )
+        seen_approvals: set[tuple[str, str]] = set()
+        for approval in approvals:
+            if not isinstance(approval, dict) or set(approval) != {"gate", "phase", "reason"}:
+                raise WorkforceError(
+                    "WORK_REQUEST_APPROVALS_INVALID",
+                    "Each required approval needs exactly gate, phase, and reason",
+                )
+            gate = approval.get("gate")
+            phase = approval.get("phase")
+            reason = approval.get("reason")
+            if (
+                not isinstance(gate, str)
+                or not gate.strip()
+                or phase not in {"IMPLEMENTATION", "RELEASE"}
+                or not isinstance(reason, str)
+                or not reason.strip()
+            ):
+                raise WorkforceError(
+                    "WORK_REQUEST_APPROVALS_INVALID",
+                    "Each required approval needs a non-empty gate/reason and a known phase",
+                )
+            approval_key = (gate.strip().casefold(), phase)
+            if approval_key in seen_approvals:
+                raise WorkforceError(
+                    "WORK_REQUEST_APPROVALS_INVALID",
+                    "A required approval gate/phase pair cannot be duplicated",
+                )
+            seen_approvals.add(approval_key)
+
+    @staticmethod
+    def _validate_v3_work_request_task_binding(
+        connection: sqlite3.Connection,
+        *,
+        recipient: sqlite3.Row,
+        message_id: str,
+        message_body: dict[str, Any],
+        result: dict[str, Any],
+        receiver_task: sqlite3.Row,
+    ) -> None:
+        command_id = f"work-request-task:{message_id}"
+        binding = connection.execute(
+            """
+            SELECT command_type, payload_hash, result_json, task_id
+            FROM command_results
+            WHERE actor_role_id = ? AND command_id = ?
+            """,
+            (recipient["role_id"], command_id),
+        ).fetchone()
+        expected_payload_hash = content_hash(
+            {
+                "objective": message_body["objective"].strip(),
+                "acceptance_criteria": message_body["acceptance_criteria"],
+                "status": "IN_PROGRESS",
+            }
+        )
+        if (
+            binding is None
+            or binding["command_type"] != "TASK_CREATE"
+            or binding["task_id"] != receiver_task["task_id"]
+            or binding["payload_hash"] != expected_payload_hash
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_TASK_BINDING_REQUIRED",
+                "The receiving task must be created or recovered by the stable message command_id",
+                details={"command_id": command_id},
+            )
+        try:
+            binding_result = json.loads(binding["result_json"])
+        except (TypeError, json.JSONDecodeError):
+            binding_result = None
+        if (
+            not isinstance(binding_result, dict)
+            or binding_result.get("task_id") != receiver_task["task_id"]
+            or binding_result.get("objective") != message_body["objective"].strip()
+            or binding_result.get("acceptance_criteria")
+            != message_body["acceptance_criteria"]
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_TASK_BINDING_REQUIRED",
+                "The stable receiving task command result does not match the request contract",
+                details={"command_id": command_id},
+            )
+        conflicting = connection.execute(
+            """
+            SELECT command_id FROM command_results
+            WHERE actor_role_id = ? AND task_id = ?
+              AND command_id LIKE 'work-request-task:%' AND command_id != ?
+            ORDER BY command_id
+            """,
+            (recipient["role_id"], receiver_task["task_id"], command_id),
+        ).fetchall()
+        if conflicting:
+            raise WorkforceError(
+                "WORK_REQUEST_TASK_BINDING_CONFLICT",
+                "One receiving task is bound to more than one WORK_REQUEST message",
+                details={
+                    "task_id": receiver_task["task_id"],
+                    "command_ids": [command_id, *[row["command_id"] for row in conflicting]],
+                },
+            )
+
+        task_status = receiver_task["status"]
+        if task_status != "IN_PROGRESS":
+            raise WorkforceError(
+                "WORK_REQUEST_INITIAL_STATUS_REQUIRED",
+                "The first v3 WORK_REQUEST ACK requires an IN_PROGRESS receiving task; only CONTINUE_TASK may reach a terminal state",
+            )
+        if result.get("status") != task_status:
+            raise WorkforceError(
+                "WORK_REQUEST_STATUS_MISMATCH",
+                "The ACK result status must equal the receiving task's current status",
+            )
+
+        checkpoint_command_id = f"work-request-checkpoint:{message_id}"
+        checkpoint_binding = connection.execute(
+            """
+            SELECT command_type, result_json, task_id
+            FROM command_results
+            WHERE actor_role_id = ? AND command_id = ?
+            """,
+            (recipient["role_id"], checkpoint_command_id),
+        ).fetchone()
+        try:
+            checkpoint_result = (
+                json.loads(checkpoint_binding["result_json"])
+                if checkpoint_binding is not None
+                else None
+            )
+        except (TypeError, json.JSONDecodeError):
+            checkpoint_result = None
+        checkpoint = receiver_task["checkpoint"]
+        if (
+            checkpoint_binding is None
+            or checkpoint_binding["command_type"] != "TASK_UPDATE"
+            or checkpoint_binding["task_id"] != receiver_task["task_id"]
+            or not isinstance(checkpoint_result, dict)
+            or checkpoint_result.get("task_id") != receiver_task["task_id"]
+            or checkpoint_result.get("version") != receiver_task["version"]
+            or checkpoint_result.get("status") != "IN_PROGRESS"
+            or not isinstance(checkpoint, str)
+            or not checkpoint.strip()
+            or checkpoint_result.get("checkpoint") != checkpoint
+        ):
+            raise WorkforceError(
+                "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED",
+                "The initial non-empty checkpoint must be the current result of the stable message checkpoint command_id",
+                details={"command_id": checkpoint_command_id},
+            )
+        next_action = result.get("next_action")
+        if not isinstance(next_action, str) or not next_action.strip():
+            raise WorkforceError(
+                "WORK_REQUEST_NEXT_ACTION_REQUIRED",
+                "An IN_PROGRESS v3 WORK_REQUEST ACK needs one exact next action",
+            )
+        if len(next_action) > MAX_NEXT_ACTION_CHARS:
+            raise WorkforceError(
+                "WORK_REQUEST_NEXT_ACTION_TOO_LARGE",
+                "A WORK_REQUEST next_action exceeds the bounded continuation prompt limit",
+                details={"max_chars": MAX_NEXT_ACTION_CHARS},
+            )
+
     def ack_message(
         self,
         *,
@@ -8998,14 +9679,25 @@ class Workforce:
         handler = handler.strip()
         if not handler:
             raise WorkforceError("INVALID_HANDLER", "handler is required")
+        if not isinstance(result, dict):
+            raise WorkforceError("INVALID_ACK_RESULT", "result must be a JSON object")
         database = self._db()
         result_json = json_dumps(result)
+        if len(result_json.encode("utf-8")) > MAX_STATE_JSON_BYTES:
+            raise WorkforceError(
+                "MESSAGE_ACK_RESULT_TOO_LARGE",
+                "The acknowledgement result exceeds the bounded durable-state limit",
+                details={"max_bytes": MAX_STATE_JSON_BYTES},
+            )
         now = utc_now()
         with database.immediate() as connection:
             recipient = self._employee_for_session(connection, session_id)
             delivery = connection.execute(
                 """
-                SELECT d.*, m.status AS message_status, m.body AS message_body
+                SELECT d.*, m.status AS message_status, m.body AS message_body,
+                       m.sender_role_id AS message_sender_role_id,
+                       m.sender_employee_id AS message_sender_employee_id,
+                       m.task_id AS message_task_id
                 FROM message_deliveries d JOIN messages m ON m.message_id = d.message_id
                 WHERE d.message_id = ? AND d.recipient_role_id = ?
                 """,
@@ -9018,11 +9710,35 @@ class Workforce:
             if delivery["attempt_token"] != attempt_token:
                 raise WorkforceError("INVALID_ATTEMPT_TOKEN", "The delivery attempt token does not match")
 
+            consumed = connection.execute(
+                """
+                SELECT result_json FROM consumed_messages
+                WHERE recipient_role_id = ? AND handler = ? AND message_id = ?
+                """,
+                (recipient["role_id"], handler, message_id),
+            ).fetchone()
+            if consumed is not None:
+                if consumed["result_json"] != result_json:
+                    raise WorkforceError(
+                        "IDEMPOTENCY_CONFLICT",
+                        "The message was already consumed with a different result",
+                    )
+                return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
+
             try:
                 message_body = json.loads(delivery["message_body"])
             except (TypeError, json.JSONDecodeError):
                 message_body = None
+            result_task_id: str | None = None
+            receiver_task = None
+            template_version = self._current_organization_template_version(connection)
             if isinstance(message_body, dict) and message_body.get("kind") == "WORK_REQUEST":
+                if template_version == 3:
+                    self._validate_v3_work_request_envelope(
+                        connection,
+                        delivery=delivery,
+                        message_body=message_body,
+                    )
                 request_id = message_body.get("request_id")
                 result_task_id = result.get("task_id") if isinstance(result, dict) else None
                 if (
@@ -9039,7 +9755,9 @@ class Workforce:
                     )
                 receiver_task = connection.execute(
                     """
-                    SELECT owner_role_id, current_employee_id
+                    SELECT task_id, objective, acceptance_json, owner_role_id,
+                           current_employee_id, status, version, checkpoint,
+                           artifacts_json, verification_json
                     FROM tasks WHERE task_id = ?
                     """,
                     (result_task_id,),
@@ -9053,21 +9771,16 @@ class Workforce:
                         "WORK_REQUEST_TASK_REQUIRED",
                         "The returned task_id must be owned by the current receiving employee",
                     )
-
-            consumed = connection.execute(
-                """
-                SELECT result_json FROM consumed_messages
-                WHERE recipient_role_id = ? AND handler = ? AND message_id = ?
-                """,
-                (recipient["role_id"], handler, message_id),
-            ).fetchone()
-            if consumed is not None:
-                if consumed["result_json"] != result_json:
-                    raise WorkforceError(
-                        "IDEMPOTENCY_CONFLICT",
-                        "The message was already consumed with a different result",
+                if template_version == 3:
+                    self._validate_v3_work_request_task_binding(
+                        connection,
+                        recipient=recipient,
+                        message_id=message_id,
+                        message_body=message_body,
+                        result=result,
+                        receiver_task=receiver_task,
                     )
-                return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
+
             if delivery["status"] != "DELIVERED":
                 raise WorkforceError("INVALID_DELIVERY_STATE", "The message is not awaiting acknowledgement")
             if delivery["lease_until"] is None or delivery["lease_until"] <= now:
@@ -9116,10 +9829,44 @@ class Workforce:
                 """,
                 (now, message_id),
             )
+            if (
+                isinstance(message_body, dict)
+                and message_body.get("kind") == "WORK_REQUEST"
+                and receiver_task is not None
+                and template_version == 3
+                and receiver_task["status"] == "IN_PROGRESS"
+            ):
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO outbox_actions(
+                        action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                        status, available_at, created_at, updated_at
+                    ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'PENDING', ?, ?, ?)
+                    """,
+                    (
+                        new_id("action"),
+                        result_task_id,
+                        f"continue-task:{message_id}",
+                        json_dumps(
+                            {
+                                "task_id": result_task_id,
+                                "message_id": message_id,
+                                "recipient_role_id": recipient["role_id"],
+                                "next_action": result["next_action"].strip(),
+                                "baseline_task_version": receiver_task["version"],
+                                "baseline_checkpoint": receiver_task["checkpoint"],
+                            }
+                        ),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
             return dict(connection.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone())
 
     def message_status(self, message_id: str) -> dict[str, Any]:
-        row = self._db().connection.execute(
+        connection = self._db().connection
+        row = connection.execute(
             """
             SELECT m.*, d.status AS delivery_status, d.attempt_count,
                    d.leased_employee_id, d.attempt_token, d.lease_until
@@ -9131,7 +9878,24 @@ class Workforce:
         ).fetchone()
         if row is None:
             raise WorkforceError("MESSAGE_NOT_FOUND", f"Unknown message: {message_id}")
-        return dict(row)
+        result = dict(row)
+        consumed = connection.execute(
+            """
+            SELECT handler, result_json, consumed_at
+            FROM consumed_messages WHERE message_id = ?
+            ORDER BY consumed_at, handler LIMIT 1
+            """,
+            (message_id,),
+        ).fetchone()
+        if consumed is not None:
+            result["ack_handler"] = consumed["handler"]
+            result["ack_result"] = json.loads(consumed["result_json"])
+            result["ack_consumed_at"] = consumed["consumed_at"]
+        else:
+            result["ack_handler"] = None
+            result["ack_result"] = None
+            result["ack_consumed_at"] = None
+        return result
 
     def force_replace_for_test(
         self,
@@ -9947,6 +10711,85 @@ class Workforce:
             """
         ).fetchall()
         violations.extend({"code": "ACK_LEDGER", **dict(row)} for row in ack_mismatches)
+        if self._current_organization_template_version(connection) == 3:
+            cutover_exists, cutover_at = self._work_request_checkpoint_cutover(connection)
+            if cutover_exists and cutover_at is None:
+                violations.append({"code": "WORK_REQUEST_CHECKPOINT_CUTOVER_INVALID"})
+            bindings_by_task: dict[str, list[dict[str, Any]]] = {}
+            for binding in self._acked_work_request_bindings(connection):
+                error = binding.get("invalid_error")
+                if isinstance(error, dict):
+                    violations.append(
+                        {
+                            "code": "WORK_REQUEST_BINDING_INVALID",
+                            "message_id": binding["message_id"],
+                            "recipient_role_id": binding["recipient_role_id"],
+                            "reason_code": error.get("code"),
+                        }
+                    )
+                elif isinstance(binding.get("task_id"), str):
+                    bindings_by_task.setdefault(binding["task_id"], []).append(binding)
+            for task_id, bindings in sorted(bindings_by_task.items()):
+                message_ids = sorted({item["message_id"] for item in bindings})
+                if len(message_ids) == 1 and bindings[0].get("canonical_continuation_payload") is not None:
+                    binding = bindings[0]
+                    action = connection.execute(
+                        "SELECT action_type, aggregate_id, payload_json, status "
+                        "FROM outbox_actions WHERE idempotency_key = ?",
+                        (f"continue-task:{binding['message_id']}",),
+                    ).fetchone()
+                    action_matches = action is not None and (
+                        self._evidenced_terminal_single_continuation_matches(
+                            action, binding=binding
+                        )
+                        if binding["task_status"] in {"DONE", "BLOCKED"}
+                        else self._legacy_single_continuation_matches(
+                            action, binding=binding
+                        )
+                    )
+                    if (binding["task_status"] == "IN_PROGRESS" and action is None) or (
+                        action is not None and not action_matches
+                    ):
+                        violations.append(
+                            {
+                                "code": "WORK_REQUEST_CONTINUATION_INVALID",
+                                "message_id": binding["message_id"],
+                                "task_id": task_id,
+                            }
+                        )
+                    continue
+                group = self._legacy_work_request_binding_group(task_id, bindings)
+                receipt = (
+                    self._matching_legacy_work_request_resolution(
+                        connection, group, binding=bindings[0]
+                    )
+                    if group is not None
+                    else None
+                )
+                if receipt is not None:
+                    if receipt["resolution"] == "ARCHIVED_NO_CONTINUATION":
+                        continue
+                    action = connection.execute(
+                        "SELECT action_type, aggregate_id, payload_json, status "
+                        "FROM outbox_actions WHERE idempotency_key = ?",
+                        (f"continue-task:legacy:{task_id}:{group['binding_group_hash']}",),
+                    ).fetchone()
+                    if action is not None and self._legacy_grouped_continuation_matches(
+                        action,
+                        group=group,
+                        receipt=receipt,
+                        task_status=bindings[0]["task_status"],
+                    ):
+                        continue
+                violations.append(
+                    {
+                        "code": "WORK_REQUEST_TASK_BINDING_CONFLICT",
+                        "task_id": task_id,
+                        "message_count": len(message_ids),
+                        "message_ids": message_ids[:MAX_LEGACY_WORK_REQUEST_BINDINGS],
+                        "truncated": len(message_ids) > MAX_LEGACY_WORK_REQUEST_BINDINGS,
+                    }
+                )
         duplicate_active = connection.execute(
             """
             SELECT role_id, COUNT(*) AS active_count FROM employees
@@ -10037,6 +10880,1181 @@ class Workforce:
             ),
         }
 
+    @staticmethod
+    def _acked_work_request_bindings(
+        connection: sqlite3.Connection,
+    ) -> list[dict[str, Any]]:
+        cutover_exists, cutover_at = Workforce._work_request_checkpoint_cutover(
+            connection
+        )
+        rows = connection.execute(
+            """
+            SELECT m.message_id, m.recipient_role_id, m.body, c.result_json,
+                   c.consumed_at, create_cmd.command_type AS create_type,
+                   create_cmd.task_id AS create_task_id,
+                   create_cmd.result_json AS create_result,
+                   create_cmd.created_at AS create_at,
+                   checkpoint_cmd.command_type AS checkpoint_type,
+                   checkpoint_cmd.task_id AS checkpoint_task_id,
+                   checkpoint_cmd.result_json AS checkpoint_result,
+                   checkpoint_cmd.created_at AS checkpoint_at
+            FROM messages m
+            JOIN consumed_messages c ON c.message_id = m.message_id
+             AND c.recipient_role_id = m.recipient_role_id
+            LEFT JOIN command_results create_cmd
+              ON create_cmd.actor_role_id = m.recipient_role_id
+             AND create_cmd.command_id = 'work-request-task:' || m.message_id
+            LEFT JOIN command_results checkpoint_cmd
+              ON checkpoint_cmd.actor_role_id = m.recipient_role_id
+             AND checkpoint_cmd.command_id = 'work-request-checkpoint:' || m.message_id
+            WHERE m.status = 'ACKED'
+            ORDER BY m.created_at, m.message_id, c.handler
+            """
+        ).fetchall()
+        bindings: list[dict[str, Any]] = []
+
+        def reject(row: sqlite3.Row, code: str, message: str, **extra: Any) -> None:
+            bindings.append(
+                {
+                    "message_id": row["message_id"],
+                    "recipient_role_id": row["recipient_role_id"],
+                    **extra,
+                    "invalid_error": WorkforceError(
+                        code, message, retryable=False
+                    ).as_dict(),
+                }
+            )
+
+        for row in rows:
+            try:
+                body = json.loads(row["body"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(body, dict) or body.get("kind") != "WORK_REQUEST":
+                continue
+            request_id = body.get("request_id")
+            has_legacy_schema = "schema_version" not in body
+            if not isinstance(request_id, str) or not request_id:
+                reject(row, "WORK_REQUEST_LEGACY_ENVELOPE_INVALID", "A WORK_REQUEST requires its original non-empty request_id")
+                continue
+            if not has_legacy_schema and body.get("schema_version") != 1:
+                reject(row, "WORK_REQUEST_LEGACY_ENVELOPE_INVALID", "An acknowledged WORK_REQUEST has an unsupported durable schema")
+                continue
+            raw_result = row["result_json"]
+            if not isinstance(raw_result, str) or len(raw_result.encode()) > MAX_STATE_JSON_BYTES:
+                reject(row, "MESSAGE_ACK_RESULT_TOO_LARGE", "A legacy acknowledgement is too large to resume safely")
+                continue
+            try:
+                result = json.loads(raw_result)
+            except (TypeError, json.JSONDecodeError):
+                reject(row, "WORK_REQUEST_LEGACY_ACK_INVALID", "A legacy WORK_REQUEST acknowledgement is not valid JSON")
+                continue
+            if not isinstance(result, dict):
+                reject(row, "WORK_REQUEST_LEGACY_ACK_INVALID", "A legacy WORK_REQUEST acknowledgement must be an object")
+                continue
+            task_id = result.get("task_id")
+            if result.get("request_id") != request_id or not isinstance(task_id, str) or re.fullmatch(r"task_[0-9a-f]{32}", task_id) is None:
+                reject(row, "WORK_REQUEST_LEGACY_ACK_INVALID", "A legacy WORK_REQUEST acknowledgement must bind its exact request and receiving task")
+                continue
+            task = connection.execute(
+                "SELECT owner_role_id, status, version, checkpoint, artifacts_json, "
+                "verification_json "
+                "FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if task is None or task["owner_role_id"] != row["recipient_role_id"]:
+                reject(row, "WORK_REQUEST_LEGACY_TASK_INVALID", "A legacy WORK_REQUEST acknowledgement references an unavailable receiving task", task_id=task_id)
+                continue
+            next_action = result.get("next_action")
+            if isinstance(next_action, str) and len(next_action) > MAX_NEXT_ACTION_CHARS:
+                reject(row, "WORK_REQUEST_NEXT_ACTION_TOO_LARGE", "A legacy next_action is too large to resume safely", task_id=task_id)
+                continue
+            try:
+                verification = json.loads(task["verification_json"])
+            except (TypeError, json.JSONDecodeError):
+                verification = {}
+            try:
+                artifacts = json.loads(task["artifacts_json"])
+            except (TypeError, json.JSONDecodeError):
+                artifacts = []
+            try:
+                create_result = json.loads(row["create_result"])
+                checkpoint_result = json.loads(row["checkpoint_result"])
+            except (TypeError, json.JSONDecodeError):
+                create_result = checkpoint_result = None
+            canonical = None
+            if (
+                row["create_type"] == "TASK_CREATE"
+                and row["create_task_id"] == task_id
+                and row["checkpoint_type"] == "TASK_UPDATE"
+                and row["checkpoint_task_id"] == task_id
+                and isinstance(create_result, dict)
+                and create_result.get("task_id") == task_id
+                and isinstance(body.get("objective"), str)
+                and create_result.get("objective") == body["objective"].strip()
+                and create_result.get("acceptance_criteria") == body.get("acceptance_criteria")
+                and isinstance(checkpoint_result, dict)
+                and checkpoint_result.get("task_id") == task_id
+                and checkpoint_result.get("status") == "IN_PROGRESS"
+                and type(checkpoint_result.get("version")) is int
+                and checkpoint_result["version"] >= 1
+                and isinstance(checkpoint_result.get("checkpoint"), str)
+                and checkpoint_result["checkpoint"].strip()
+                and result.get("status") == "IN_PROGRESS"
+                and isinstance(next_action, str) and next_action.strip()
+                and row["create_at"] <= row["consumed_at"]
+                and row["checkpoint_at"] <= row["consumed_at"]
+            ):
+                canonical = {
+                    "task_id": task_id,
+                    "message_id": row["message_id"],
+                    "recipient_role_id": row["recipient_role_id"],
+                    "next_action": next_action.strip(),
+                    "baseline_task_version": checkpoint_result["version"],
+                    "baseline_checkpoint": checkpoint_result["checkpoint"],
+                }
+            no_checkpoint_ledgers = (
+                row["create_type"] is None and row["checkpoint_type"] is None
+            )
+            consumed_at = row["consumed_at"]
+            pre_cutover = (
+                no_checkpoint_ledgers
+                and isinstance(consumed_at, str)
+                and (
+                    not cutover_exists
+                    or (isinstance(cutover_at, str) and consumed_at <= cutover_at)
+                )
+            )
+            if canonical is None and not pre_cutover:
+                reject(row, "WORK_REQUEST_CHECKPOINT_BINDING_REQUIRED", "A v0.5 WORK_REQUEST acknowledgement requires its exact durable task and checkpoint ledgers", task_id=task_id)
+                continue
+            bindings.append(
+                {
+                    "message_id": row["message_id"],
+                    "recipient_role_id": row["recipient_role_id"],
+                    "task_id": task_id,
+                    "task_status": task["status"],
+                    "ack_status": result.get("status"),
+                    "baseline_task_version": task["version"],
+                    "baseline_checkpoint": task["checkpoint"],
+                    "task_artifacts": artifacts if isinstance(artifacts, list) else [],
+                    "task_verification": verification if isinstance(verification, dict) else {},
+                    "canonical_continuation_payload": canonical,
+                }
+            )
+        return bindings
+
+    @staticmethod
+    def _legacy_work_request_binding_group(
+        task_id: str,
+        bindings: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        message_ids = sorted(
+            {
+                binding["message_id"]
+                for binding in bindings
+                if isinstance(binding.get("message_id"), str)
+            }
+        )
+        recipient_role_ids = {
+            binding["recipient_role_id"]
+            for binding in bindings
+            if isinstance(binding.get("recipient_role_id"), str)
+        }
+        present_ack_statuses = {
+            binding["ack_status"]
+            for binding in bindings
+            if binding.get("ack_status") is not None
+        }
+        task_status = bindings[0].get("task_status") if bindings else None
+        if (
+            len(message_ids) < 1
+            or len(message_ids) > MAX_LEGACY_WORK_REQUEST_BINDINGS
+            or len(recipient_role_ids) != 1
+            or any(binding.get("task_id") != task_id for binding in bindings)
+            or any(
+                not isinstance(binding.get("ack_status"), str)
+                or binding["ack_status"]
+                not in {"IN_PROGRESS", "DONE", "BLOCKED", "CANCELLED"}
+                for binding in bindings
+                if binding.get("ack_status") is not None
+            )
+            or any(binding.get("task_status") != task_status for binding in bindings)
+            or (
+                task_status not in TERMINAL_TASK_STATUSES
+                and len(present_ack_statuses) > 1
+            )
+            or (
+                task_status not in TERMINAL_TASK_STATUSES
+                and present_ack_statuses
+                and next(iter(present_ack_statuses))
+                not in {"IN_PROGRESS", bindings[0].get("task_status")}
+            )
+        ):
+            return None
+        return {
+            "task_id": task_id,
+            "recipient_role_id": next(iter(recipient_role_ids)),
+            "message_ids": message_ids,
+            "binding_group_hash": content_hash(
+                {
+                    "message_ids": message_ids,
+                    "recipient_role_id": next(iter(recipient_role_ids)),
+                    "task_id": task_id,
+                }
+            ),
+        }
+
+    @staticmethod
+    def _legacy_work_request_receipt_key(group: dict[str, Any]) -> str:
+        return (
+            f"{LEGACY_WORK_REQUEST_RECEIPT_PREFIX}{group['task_id']}:"
+            f"{group['binding_group_hash']}"
+        )
+
+    @staticmethod
+    def _matching_legacy_work_request_resolution(
+        connection: sqlite3.Connection,
+        group: dict[str, Any],
+        *,
+        binding: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        receipt_key = Workforce._legacy_work_request_receipt_key(group)
+        receipt_prefix = f"{LEGACY_WORK_REQUEST_RECEIPT_PREFIX}{group['task_id']}:"
+        receipt_keys = connection.execute(
+            "SELECT key FROM project_settings WHERE substr(key, 1, ?) = ?",
+            (len(receipt_prefix), receipt_prefix),
+        ).fetchall()
+        if len(receipt_keys) != 1 or receipt_keys[0]["key"] != receipt_key:
+            return None
+        receipt_row = connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = ?",
+            (receipt_key,),
+        ).fetchone()
+        if receipt_row is None:
+            return None
+        raw_receipt = receipt_row["value_json"]
+        if (
+            not isinstance(raw_receipt, str)
+            or len(raw_receipt.encode("utf-8")) > MAX_STATE_JSON_BYTES
+        ):
+            return None
+        try:
+            receipt = json.loads(raw_receipt)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(receipt, dict):
+            return None
+        required_keys = {
+            "schema_version",
+            "resolution",
+            "task_id",
+            "recipient_role_id",
+            "message_ids",
+            "binding_group_hash",
+            "task_status",
+            "task_version",
+            "checkpoint_hash",
+            "state_fingerprint",
+        }
+        if set(receipt) != required_keys:
+            return None
+        resolution = receipt.get("resolution")
+        if resolution not in {"ARCHIVED_NO_CONTINUATION", "TASK_CONTINUATION"}:
+            return None
+        receipt_status = receipt.get("task_status")
+        if (
+            resolution == "TASK_CONTINUATION"
+            and receipt_status != "IN_PROGRESS"
+        ) or (
+            resolution == "ARCHIVED_NO_CONTINUATION"
+            and receipt_status not in {"DONE", "CANCELLED", "BLOCKED"}
+        ):
+            return None
+        if (
+            receipt.get("schema_version") != 1
+            or receipt.get("task_id") != group["task_id"]
+            or receipt.get("recipient_role_id") != group["recipient_role_id"]
+            or receipt.get("message_ids") != group["message_ids"]
+            or receipt.get("binding_group_hash") != group["binding_group_hash"]
+            or re.fullmatch(r"[0-9a-f]{64}", receipt.get("binding_group_hash", ""))
+            is None
+            or re.fullmatch(r"[0-9a-f]{64}", receipt.get("checkpoint_hash", ""))
+            is None
+            or re.fullmatch(r"[0-9a-f]{64}", receipt.get("state_fingerprint", ""))
+            is None
+            or type(receipt.get("task_version")) is not int
+            or receipt["task_version"] < 0
+        ):
+            return None
+        checkpoint = binding.get("baseline_checkpoint")
+        current_checkpoint_hash = hashlib.sha256(
+            (checkpoint if isinstance(checkpoint, str) else "").encode("utf-8")
+        ).hexdigest()
+        if resolution == "ARCHIVED_NO_CONTINUATION":
+            if (
+                binding["task_status"] != receipt["task_status"]
+                or binding["baseline_task_version"] != receipt["task_version"]
+                or current_checkpoint_hash != receipt["checkpoint_hash"]
+            ):
+                return None
+        elif (
+            binding["task_status"] in {"BACKLOG", "READY"}
+            or binding["baseline_task_version"] < receipt["task_version"]
+            or (
+                binding["baseline_task_version"] == receipt["task_version"]
+                and current_checkpoint_hash != receipt["checkpoint_hash"]
+            )
+        ):
+            return None
+        expected_fingerprint = content_hash(
+            {
+                "checkpoint_hash": receipt["checkpoint_hash"],
+                "status": receipt["task_status"],
+                "task_version": receipt["task_version"],
+            }
+        )
+        if receipt["state_fingerprint"] != expected_fingerprint:
+            return None
+        rows = connection.execute(
+            "SELECT role_id, details_json FROM audit_events "
+            "WHERE event_type = 'WORK_REQUEST_LEGACY_BINDING_RESOLVED' "
+            "AND task_id = ? ORDER BY created_at, audit_id",
+            (group["task_id"],),
+        ).fetchall()
+        for row in rows:
+            raw = row["details_json"]
+            if (
+                row["role_id"] != group["recipient_role_id"]
+                or not isinstance(raw, str)
+                or len(raw.encode("utf-8")) > MAX_STATE_JSON_BYTES
+            ):
+                continue
+            try:
+                details = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if details == receipt:
+                return receipt
+        return None
+
+    def _resolve_legacy_work_request_binding(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        group: dict[str, Any],
+        binding: dict[str, Any],
+        now: str,
+    ) -> dict[str, Any] | None:
+        task_status = binding["task_status"]
+        existing = self._matching_legacy_work_request_resolution(
+            connection, group, binding=binding
+        )
+        if existing is not None:
+            return existing
+        receipt_key = self._legacy_work_request_receipt_key(group)
+        receipt_prefix = f"{LEGACY_WORK_REQUEST_RECEIPT_PREFIX}{group['task_id']}:"
+        existing_receipt_keys = connection.execute(
+            "SELECT key FROM project_settings WHERE substr(key, 1, ?) = ?",
+            (len(receipt_prefix), receipt_prefix),
+        ).fetchall()
+        if any(row["key"] != receipt_key for row in existing_receipt_keys):
+            return None
+        if connection.execute(
+            "SELECT 1 FROM project_settings WHERE key = ?", (receipt_key,)
+        ).fetchone() is not None:
+            return None
+        for message_id in group["message_ids"]:
+            live_action = connection.execute(
+                "SELECT status FROM outbox_actions WHERE action_type = 'CONTINUE_TASK' "
+                "AND idempotency_key = ?",
+                (f"continue-task:{message_id}",),
+            ).fetchone()
+            if live_action is not None and live_action["status"] == "LEASED":
+                return None
+        checkpoint = binding.get("baseline_checkpoint")
+        checkpoint_text = checkpoint if isinstance(checkpoint, str) else ""
+        if task_status == "IN_PROGRESS":
+            active_holder = connection.execute(
+                """
+                SELECT 1 FROM tasks AS task
+                JOIN roles AS role ON role.role_id = task.owner_role_id
+                JOIN employees AS employee
+                  ON employee.employee_id = task.current_employee_id
+                WHERE task.task_id = ? AND task.owner_role_id = ?
+                  AND role.status = 'ACTIVE'
+                  AND role.active_employee_id = task.current_employee_id
+                  AND employee.status = 'ACTIVE' AND employee.kind = 'ROOT'
+                  AND employee.routing_epoch = role.routing_epoch
+                """,
+                (group["task_id"], group["recipient_role_id"]),
+            ).fetchone()
+            if not checkpoint_text.strip():
+                return None
+            if active_holder is None:
+                return None
+            resolution = "TASK_CONTINUATION"
+        elif task_status == "BLOCKED":
+            verification = binding.get("task_verification")
+            next_action = (
+                verification.get("next_action")
+                if isinstance(verification, dict)
+                else None
+            )
+            if not (isinstance(next_action, str) and next_action.strip()) and isinstance(
+                verification, dict
+            ):
+                next_action = verification.get("exact_next_action")
+            if not checkpoint_text.strip() or not (
+                isinstance(next_action, str) and next_action.strip()
+            ) or len(next_action) > MAX_NEXT_ACTION_CHARS:
+                return None
+            resolution = "ARCHIVED_NO_CONTINUATION"
+        elif task_status in {"DONE", "CANCELLED"}:
+            resolution = "ARCHIVED_NO_CONTINUATION"
+        else:
+            return None
+        checkpoint_hash = hashlib.sha256(checkpoint_text.encode("utf-8")).hexdigest()
+        state_fingerprint = content_hash(
+            {
+                "checkpoint_hash": checkpoint_hash,
+                "status": task_status,
+                "task_version": binding["baseline_task_version"],
+            }
+        )
+        details = {
+            "schema_version": 1,
+            "resolution": resolution,
+            "task_id": group["task_id"],
+            "recipient_role_id": group["recipient_role_id"],
+            "message_ids": group["message_ids"],
+            "binding_group_hash": group["binding_group_hash"],
+            "task_status": task_status,
+            "task_version": binding["baseline_task_version"],
+            "checkpoint_hash": checkpoint_hash,
+            "state_fingerprint": state_fingerprint,
+        }
+        connection.execute(
+            "INSERT INTO project_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+            (receipt_key, json_dumps(details), now),
+        )
+        connection.execute(
+            "INSERT INTO audit_events(audit_id, event_type, role_id, task_id, "
+            "details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                new_id("audit"),
+                "WORK_REQUEST_LEGACY_BINDING_RESOLVED",
+                group["recipient_role_id"],
+                group["task_id"],
+                json_dumps(details),
+                now,
+            ),
+        )
+        return details
+
+    @staticmethod
+    def _supersede_legacy_message_continuations(
+        connection: sqlite3.Connection,
+        *,
+        message_ids: list[str],
+        now: str,
+    ) -> None:
+        for message_id in message_ids:
+            connection.execute(
+                "UPDATE outbox_actions SET status = 'DONE', lease_token = NULL, "
+                "lease_until = NULL, updated_at = ? WHERE action_type = 'CONTINUE_TASK' "
+                "AND idempotency_key = ? AND status != 'DONE'",
+                (now, f"continue-task:{message_id}"),
+            )
+
+    @staticmethod
+    def _legacy_grouped_continuation_matches(
+        row: sqlite3.Row,
+        *,
+        group: dict[str, Any],
+        receipt: dict[str, Any],
+        task_status: str,
+        allow_failed: bool = False,
+    ) -> bool:
+        raw_payload = row["payload_json"]
+        allowed_statuses = {"PENDING", "LEASED", "DONE"}
+        if allow_failed:
+            allowed_statuses.add("FAILED")
+        if (
+            row["action_type"] != "CONTINUE_TASK"
+            or row["aggregate_id"] != group["task_id"]
+            or row["status"] not in allowed_statuses
+            or (task_status == "IN_PROGRESS" and row["status"] == "DONE")
+            or not isinstance(raw_payload, str)
+            or len(raw_payload.encode("utf-8")) > MAX_STATE_JSON_BYTES
+        ):
+            return False
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict) or set(payload) != {
+            "task_id",
+            "recipient_role_id",
+            "baseline_task_version",
+            "baseline_checkpoint",
+            "next_action",
+            "legacy_binding_group",
+        }:
+            return False
+        checkpoint = payload.get("baseline_checkpoint")
+        checkpoint_hash = hashlib.sha256(
+            (checkpoint if isinstance(checkpoint, str) else "").encode("utf-8")
+        ).hexdigest()
+        return (
+            payload.get("task_id") == group["task_id"]
+            and payload.get("recipient_role_id") == group["recipient_role_id"]
+            and payload.get("baseline_task_version") == receipt["task_version"]
+            and checkpoint_hash == receipt["checkpoint_hash"]
+            and payload.get("next_action")
+            == "Resume the exact task from its durable checkpoint."
+            and payload.get("legacy_binding_group")
+            == {
+                "hash": group["binding_group_hash"],
+                "message_ids": group["message_ids"],
+            }
+        )
+
+    @staticmethod
+    def _legacy_group_collision_failure_matches(
+        row: sqlite3.Row, *, task_id: str
+    ) -> bool:
+        raw_error = row["last_error_json"]
+        if (
+            not isinstance(raw_error, str)
+            or len(raw_error.encode("utf-8")) > MAX_STATE_JSON_BYTES
+        ):
+            return False
+        try:
+            error = json.loads(raw_error)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        return error == WorkforceError(
+            "WORK_REQUEST_LEGACY_GROUP_COLLISION",
+            "A grouped legacy continuation does not match its exact durable resolution",
+            retryable=False,
+            details={"task_id": task_id},
+        ).as_dict()
+
+    @staticmethod
+    def _legacy_single_continuation_matches(
+        row: sqlite3.Row,
+        *,
+        binding: dict[str, Any],
+        allow_failed: bool = False,
+    ) -> bool:
+        raw_payload = row["payload_json"]
+        allowed_statuses = {"PENDING", "LEASED", "DONE"}
+        if allow_failed:
+            allowed_statuses.add("FAILED")
+        if (
+            row["action_type"] != "CONTINUE_TASK"
+            or row["aggregate_id"] != binding["task_id"]
+            or row["status"] not in allowed_statuses
+            or (binding["task_status"] == "IN_PROGRESS" and row["status"] == "DONE")
+            or not isinstance(raw_payload, str)
+            or len(raw_payload.encode("utf-8")) > MAX_STATE_JSON_BYTES
+        ):
+            return False
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        expected = binding.get("canonical_continuation_payload")
+        return isinstance(expected, dict) and payload in (
+            expected,
+            {**expected, "task_status": "IN_PROGRESS", "ack_status": "IN_PROGRESS"},
+        )
+
+    @staticmethod
+    def _legacy_single_continuation_has_obsolete_shape(
+        row: sqlite3.Row,
+        *,
+        binding: dict[str, Any],
+    ) -> bool:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        expected = binding.get("canonical_continuation_payload")
+        return isinstance(expected, dict) and payload == {
+            **expected,
+            "task_status": "IN_PROGRESS",
+            "ack_status": "IN_PROGRESS",
+        }
+
+    @classmethod
+    def _evidenced_terminal_single_continuation_matches(
+        cls,
+        row: sqlite3.Row,
+        *,
+        binding: dict[str, Any],
+    ) -> bool:
+        if not cls._legacy_single_continuation_matches(
+            row, binding=binding, allow_failed=True
+        ):
+            return False
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        baseline_version = payload.get("baseline_task_version")
+        baseline_checkpoint = payload.get("baseline_checkpoint")
+        current_checkpoint = binding.get("baseline_checkpoint")
+        if (
+            type(baseline_version) is not int
+            or binding.get("baseline_task_version", 0) <= baseline_version
+            or not isinstance(current_checkpoint, str)
+            or not current_checkpoint.strip()
+            or (
+                isinstance(baseline_checkpoint, str)
+                and current_checkpoint.strip() == baseline_checkpoint.strip()
+            )
+        ):
+            return False
+        verification = binding.get("task_verification")
+        if binding.get("task_status") == "DONE":
+            return (
+                isinstance(binding.get("task_artifacts"), list)
+                and bool(binding["task_artifacts"])
+                and isinstance(verification, dict)
+                and bool(verification)
+            )
+        if binding.get("task_status") == "BLOCKED":
+            next_action = None
+            if isinstance(verification, dict):
+                next_action = verification.get("next_action")
+                if not isinstance(next_action, str) or not next_action.strip():
+                    next_action = verification.get("exact_next_action")
+            return (
+                isinstance(verification, dict)
+                and bool(verification)
+                and isinstance(next_action, str)
+                and bool(next_action.strip())
+                and len(next_action) <= MAX_NEXT_ACTION_CHARS
+            )
+        return False
+
+    @staticmethod
+    def _legacy_group_member_action_matches(
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        binding: dict[str, Any],
+        allow_done: bool = False,
+    ) -> bool:
+        raw_payload = row["payload_json"]
+        if (
+            row["action_type"] != "CONTINUE_TASK"
+            or row["aggregate_id"] != binding["task_id"]
+            or row["status"] not in {"PENDING", "FAILED", "DONE"}
+            or (
+                binding["task_status"] == "IN_PROGRESS"
+                and row["status"] == "DONE"
+                and not allow_done
+            )
+            or not isinstance(raw_payload, str)
+            or len(raw_payload.encode("utf-8")) > MAX_STATE_JSON_BYTES
+        ):
+            return False
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        if (
+            row["status"] in {"FAILED", "DONE"}
+            and binding.get("canonical_continuation_payload") is None
+        ):
+            if (
+                set(payload) == {
+                    "message_id",
+                    "recipient_role_id",
+                    "task_id",
+                }
+                and payload.get("message_id") == binding["message_id"]
+                and payload.get("recipient_role_id") == binding["recipient_role_id"]
+                and payload.get("task_id") == binding["task_id"]
+            ):
+                return True
+        canonical_keys = {
+            "task_id",
+            "message_id",
+            "recipient_role_id",
+            "next_action",
+            "baseline_task_version",
+            "baseline_checkpoint",
+        }
+        legacy_keys = canonical_keys | {"task_status", "ack_status"}
+        if not isinstance(payload, dict) or frozenset(payload) not in {
+            frozenset(canonical_keys),
+            frozenset(legacy_keys),
+        }:
+            return False
+        version = payload.get("baseline_task_version")
+        checkpoint = payload.get("baseline_checkpoint")
+        next_action = payload.get("next_action")
+        if (
+            payload.get("task_id") != binding["task_id"]
+            or payload.get("message_id") != binding["message_id"]
+            or payload.get("recipient_role_id") != binding["recipient_role_id"]
+            or type(version) is not int
+            or version < 1
+            or version > binding["baseline_task_version"]
+            or (checkpoint is not None and not isinstance(checkpoint, str))
+            or not isinstance(next_action, str)
+            or not next_action.strip()
+            or len(next_action) > MAX_NEXT_ACTION_CHARS
+            or (
+                set(payload) == legacy_keys
+                and (
+                    payload.get("task_status") != "IN_PROGRESS"
+                    or payload.get("ack_status") != "IN_PROGRESS"
+                )
+            )
+        ):
+            return False
+        event = connection.execute(
+            "SELECT event_type, payload_json FROM task_events "
+            "WHERE task_id = ? AND version = ?",
+            (binding["task_id"], version),
+        ).fetchone()
+        if event is None:
+            return False
+        try:
+            event_payload = json.loads(event["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        return (
+            isinstance(event_payload, dict)
+            and event_payload.get("status") == "IN_PROGRESS"
+            and (
+                event_payload.get("checkpoint") if event["event_type"] == "UPDATED" else None
+            )
+            == checkpoint
+        )
+
+    def _reconcile_v3_work_request_continuations(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now: str,
+    ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+        if self._current_organization_template_version(connection) != 3:
+            return [], [], []
+        all_bindings = self._acked_work_request_bindings(connection)
+        failed: list[str] = []
+        for binding in all_bindings:
+            invalid_error = binding.get("invalid_error")
+            if not isinstance(invalid_error, dict):
+                continue
+            existing_action = connection.execute(
+                "SELECT action_type, status FROM outbox_actions WHERE idempotency_key = ?",
+                (f"continue-task:{binding['message_id']}",),
+            ).fetchone()
+            if existing_action is not None and existing_action["status"] == "LEASED":
+                continue
+            aggregate_id = binding.get("task_id") or binding["message_id"]
+            payload = {
+                "message_id": binding["message_id"],
+                "recipient_role_id": binding["recipient_role_id"],
+            }
+            if isinstance(binding.get("task_id"), str):
+                payload["task_id"] = binding["task_id"]
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO outbox_actions(
+                    action_id, action_type, aggregate_id, idempotency_key,
+                    payload_json, status, available_at, last_error_json,
+                    created_at, updated_at
+                ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'FAILED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("action"),
+                    aggregate_id,
+                    f"continue-task:{binding['message_id']}",
+                    json_dumps(payload),
+                    now,
+                    json_dumps(invalid_error),
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE outbox_actions
+                SET status = 'FAILED', lease_token = NULL, lease_until = NULL,
+                    last_error_json = ?, updated_at = ?
+                WHERE idempotency_key = ? AND status IN ('PENDING', 'FAILED')
+                """,
+                (
+                    json_dumps(invalid_error),
+                    now,
+                    f"continue-task:{binding['message_id']}",
+                ),
+            )
+            failed.append(binding["message_id"])
+
+        bindings = [item for item in all_bindings if "invalid_error" not in item]
+        by_task: dict[str, list[dict[str, Any]]] = {}
+        for binding in bindings:
+            by_task.setdefault(binding["task_id"], []).append(binding)
+
+        backfilled: list[str] = []
+        resolved: list[dict[str, Any]] = []
+        for task_id, task_bindings in sorted(by_task.items()):
+            message_ids = sorted({item["message_id"] for item in task_bindings})
+            if (
+                len(message_ids) > 1
+                or task_bindings[0].get("canonical_continuation_payload") is None
+            ):
+                bindings_by_message = {
+                    binding["message_id"]: binding for binding in task_bindings
+                }
+                message_actions = [
+                    (
+                        message_id,
+                        connection.execute(
+                            "SELECT action_type, aggregate_id, payload_json, status "
+                            "FROM outbox_actions WHERE idempotency_key = ?",
+                            (f"continue-task:{message_id}",),
+                        ).fetchone(),
+                    )
+                    for message_id in message_ids
+                ]
+                if any(
+                    row is not None and row["status"] == "LEASED"
+                    for _message_id, row in message_actions
+                ):
+                    continue
+                group = self._legacy_work_request_binding_group(task_id, task_bindings)
+                grouped_action_key = (
+                    f"continue-task:legacy:{task_id}:{group['binding_group_hash']}"
+                    if group is not None
+                    else None
+                )
+                grouped_action_prefix = f"continue-task:legacy:{task_id}:"
+                grouped_actions = connection.execute(
+                    "SELECT action_id, action_type, aggregate_id, idempotency_key, "
+                    "payload_json, status FROM outbox_actions "
+                    "WHERE substr(idempotency_key, 1, ?) = ?",
+                    (len(grouped_action_prefix), grouped_action_prefix),
+                ).fetchall()
+                if any(row["status"] == "LEASED" for row in grouped_actions):
+                    continue
+                foreign_grouped_action = next(
+                    (
+                        row
+                        for row in grouped_actions
+                        if row["idempotency_key"] != grouped_action_key
+                    ),
+                    None,
+                )
+                existing_grouped_action = (
+                    connection.execute(
+                        "SELECT action_type, aggregate_id, payload_json, status, "
+                        "last_error_json FROM outbox_actions WHERE idempotency_key = ?",
+                        (grouped_action_key,),
+                    ).fetchone()
+                    if grouped_action_key is not None
+                    else None
+                )
+                existing_resolution = (
+                    self._matching_legacy_work_request_resolution(
+                        connection, group, binding=task_bindings[0]
+                    )
+                    if group is not None
+                    else None
+                )
+                per_message_collision = any(
+                    row is not None
+                    and not self._legacy_group_member_action_matches(
+                        connection,
+                        row,
+                        binding=bindings_by_message[message_id],
+                        allow_done=existing_resolution is not None,
+                    )
+                    for message_id, row in message_actions
+                )
+                if per_message_collision:
+                    collision_error = json_dumps(
+                        WorkforceError(
+                            "WORK_REQUEST_LEGACY_GROUP_COLLISION",
+                            "A per-message continuation key is occupied by another action type",
+                            retryable=False,
+                            details={"task_id": task_id},
+                        ).as_dict()
+                    )
+                    for message_id in message_ids:
+                        connection.execute(
+                            "UPDATE outbox_actions SET status = 'FAILED', "
+                            "lease_token = NULL, lease_until = NULL, last_error_json = ?, "
+                            "updated_at = ? WHERE idempotency_key = ? AND status = 'PENDING'",
+                            (
+                                collision_error,
+                                now,
+                                f"continue-task:{message_id}",
+                            ),
+                        )
+                recoverable_grouped_failure = (
+                    existing_resolution is not None
+                    and task_bindings[0]["task_status"] == "IN_PROGRESS"
+                    and existing_grouped_action is not None
+                    and existing_grouped_action["status"] == "FAILED"
+                    and self._legacy_grouped_continuation_matches(
+                        existing_grouped_action,
+                        group=group,
+                        receipt=existing_resolution,
+                        task_status=task_bindings[0]["task_status"],
+                        allow_failed=True,
+                    )
+                    and self._legacy_group_collision_failure_matches(
+                        existing_grouped_action, task_id=task_id
+                    )
+                )
+                if recoverable_grouped_failure:
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'PENDING', available_at = ?, "
+                        "lease_token = NULL, lease_until = NULL, updated_at = ? "
+                        "WHERE idempotency_key = ? AND status = 'FAILED'",
+                        (now, now, grouped_action_key),
+                    )
+                if per_message_collision or foreign_grouped_action is not None:
+                    resolution = None
+                elif existing_grouped_action is not None:
+                    resolution = (
+                        existing_resolution
+                        if existing_resolution is not None
+                        and (
+                            recoverable_grouped_failure
+                            or self._legacy_grouped_continuation_matches(
+                                existing_grouped_action,
+                                group=group,
+                                receipt=existing_resolution,
+                                task_status=task_bindings[0]["task_status"],
+                            )
+                        )
+                        else None
+                    )
+                else:
+                    resolution = (
+                        self._resolve_legacy_work_request_binding(
+                            connection,
+                            group=group,
+                            binding=task_bindings[0],
+                            now=now,
+                        )
+                        if group is not None
+                        else None
+                    )
+                if group is not None and resolution is not None:
+                    if (
+                        resolution["resolution"] == "TASK_CONTINUATION"
+                        and task_bindings[0]["task_status"] == "IN_PROGRESS"
+                    ):
+                        if existing_grouped_action is None:
+                            checkpoint = task_bindings[0]["baseline_checkpoint"]
+                            checkpoint_hash = hashlib.sha256(
+                                (checkpoint if isinstance(checkpoint, str) else "").encode(
+                                    "utf-8"
+                                )
+                            ).hexdigest()
+                            if (
+                                task_bindings[0]["baseline_task_version"]
+                                != resolution["task_version"]
+                                or checkpoint_hash != resolution["checkpoint_hash"]
+                            ):
+                                resolution = None
+                            else:
+                                payload = {
+                                    "task_id": task_id,
+                                    "recipient_role_id": group["recipient_role_id"],
+                                    "baseline_task_version": resolution["task_version"],
+                                    "baseline_checkpoint": checkpoint,
+                                    "next_action": (
+                                        "Resume the exact task from its durable checkpoint."
+                                    ),
+                                    "legacy_binding_group": {
+                                        "hash": group["binding_group_hash"],
+                                        "message_ids": message_ids,
+                                    },
+                                }
+                                connection.execute(
+                                    """
+                                    INSERT INTO outbox_actions(
+                                        action_id, action_type, aggregate_id, idempotency_key,
+                                        payload_json, status, available_at, created_at, updated_at
+                                    ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'PENDING', ?, ?, ?)
+                                    """,
+                                    (
+                                        new_id("action"),
+                                        task_id,
+                                        grouped_action_key,
+                                        json_dumps(payload),
+                                        now,
+                                        now,
+                                        now,
+                                    ),
+                                )
+                    if resolution is None:
+                        # A stale receipt cannot be rebound to a newer task checkpoint.
+                        pass
+                    else:
+                        self._supersede_legacy_message_continuations(
+                            connection, message_ids=message_ids, now=now
+                        )
+                        resolved.append(
+                            {
+                                "task_id": task_id,
+                                "message_ids": message_ids,
+                                "binding_group_hash": group["binding_group_hash"],
+                                "resolution": resolution["resolution"],
+                            }
+                        )
+                        continue
+                failure = WorkforceError(
+                    "WORK_REQUEST_TASK_BINDING_CONFLICT",
+                    "One receiving task is bound to multiple acknowledged WORK_REQUEST messages without a safe legacy resolution",
+                    retryable=False,
+                    details={
+                        "task_id": task_id,
+                        "message_count": len(message_ids),
+                        "message_ids": message_ids[:MAX_LEGACY_WORK_REQUEST_BINDINGS],
+                        "truncated": len(message_ids) > MAX_LEGACY_WORK_REQUEST_BINDINGS,
+                    },
+                ).as_dict()
+                connection.execute(
+                    "UPDATE outbox_actions SET status = 'FAILED', lease_token = NULL, "
+                    "lease_until = NULL, last_error_json = ?, updated_at = ? "
+                    "WHERE substr(idempotency_key, 1, ?) = ? AND status = 'PENDING'",
+                    (
+                        json_dumps(
+                            WorkforceError(
+                                "WORK_REQUEST_LEGACY_GROUP_COLLISION",
+                                "A grouped legacy continuation does not match its exact durable resolution",
+                                retryable=False,
+                                details={"task_id": task_id},
+                            ).as_dict()
+                        ),
+                        now,
+                        len(grouped_action_prefix),
+                        grouped_action_prefix,
+                    ),
+                )
+                for binding in task_bindings:
+                    action_id = new_id("action")
+                    connection.execute(
+                        """
+                        INSERT OR IGNORE INTO outbox_actions(
+                            action_id, action_type, aggregate_id, idempotency_key,
+                            payload_json, status, available_at, last_error_json,
+                            created_at, updated_at
+                        ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'FAILED', ?, ?, ?, ?)
+                        """,
+                        (
+                            action_id,
+                            task_id,
+                            f"continue-task:{binding['message_id']}",
+                            json_dumps(binding),
+                            now,
+                            json_dumps(failure),
+                            now,
+                            now,
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE outbox_actions
+                        SET status = 'FAILED', lease_token = NULL, lease_until = NULL,
+                            last_error_json = ?, updated_at = ?
+                        WHERE action_type = 'CONTINUE_TASK' AND idempotency_key = ?
+                          AND status IN ('PENDING', 'FAILED')
+                        """,
+                        (
+                            json_dumps(failure),
+                            now,
+                            f"continue-task:{binding['message_id']}",
+                        ),
+                    )
+                failed.extend(message_ids)
+                continue
+
+            binding = task_bindings[0]
+            continuation_key = f"continue-task:{binding['message_id']}"
+            existing_action = connection.execute(
+                "SELECT action_type, aggregate_id, payload_json, status "
+                "FROM outbox_actions WHERE idempotency_key = ?",
+                (continuation_key,),
+            ).fetchone()
+            if binding["task_status"] in {"DONE", "BLOCKED"}:
+                if existing_action is None or existing_action["status"] == "LEASED":
+                    continue
+                if self._evidenced_terminal_single_continuation_matches(
+                    existing_action, binding=binding
+                ):
+                    if (
+                        existing_action["status"] == "FAILED"
+                        or self._legacy_single_continuation_has_obsolete_shape(
+                            existing_action, binding=binding
+                        )
+                    ):
+                        connection.execute(
+                            "UPDATE outbox_actions SET status = 'DONE', lease_token = NULL, "
+                            "lease_until = NULL, last_error_json = NULL, updated_at = ? "
+                            "WHERE idempotency_key = ? AND status IN ('PENDING', 'FAILED')",
+                            (now, continuation_key),
+                        )
+                continue
+            if not (
+                binding["task_status"] == "IN_PROGRESS"
+                and binding["ack_status"] == "IN_PROGRESS"
+            ):
+                continue
+            if existing_action is not None:
+                if existing_action["status"] == "LEASED":
+                    continue
+                if not self._legacy_single_continuation_matches(
+                    existing_action, binding=binding
+                ):
+                    failure = WorkforceError(
+                        "WORK_REQUEST_LEGACY_GROUP_COLLISION",
+                        "A continuation key does not match its exact legacy task binding",
+                        retryable=False,
+                        details={"message_id": binding["message_id"]},
+                    ).as_dict()
+                    connection.execute(
+                        "UPDATE outbox_actions SET status = 'FAILED', "
+                        "lease_token = NULL, lease_until = NULL, last_error_json = ?, "
+                        "updated_at = ? WHERE idempotency_key = ? AND status = 'PENDING'",
+                        (json_dumps(failure), now, continuation_key),
+                    )
+                    failed.append(binding["message_id"])
+                    continue
+                continue
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO outbox_actions(
+                    action_id, action_type, aggregate_id, idempotency_key, payload_json,
+                    status, available_at, created_at, updated_at
+                ) VALUES (?, 'CONTINUE_TASK', ?, ?, ?, 'PENDING', ?, ?, ?)
+                """,
+                (
+                    new_id("action"),
+                    task_id,
+                    continuation_key,
+                    json_dumps(binding["canonical_continuation_payload"]),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] == 1:
+                backfilled.append(binding["message_id"])
+        return sorted(backfilled), sorted(set(failed)), resolved
+
     def reconcile_fast(self) -> dict[str, Any]:
         """Recover only expiring ledgers; safe for latency-bounded lifecycle Hooks."""
 
@@ -10064,6 +12082,10 @@ class Workforce:
         database = self._db()
         now = utc_now()
         with database.immediate() as connection:
+            self._ensure_work_request_checkpoint_cutover(connection, now=now)
+            dead_lettered_messages = self._dead_letter_completed_legacy_work_requests(
+                connection, now=now
+            )
             requeued_messages = self._requeue_expired_message_deliveries(
                 connection, now=now
             )
@@ -10076,6 +12098,13 @@ class Workforce:
                 (now, now),
             )
             reclaimed_organization_slots = self._reclaim_expired_organization_candidates(
+                connection, now=now
+            )
+            (
+                backfilled_task_continuations,
+                failed_task_continuations,
+                resolved_legacy_work_request_groups,
+            ) = self._reconcile_v3_work_request_continuations(
                 connection, now=now
             )
             retried_failed_outbox: list[str] = []
@@ -10116,9 +12145,14 @@ class Workforce:
                 }
                 externally_recoverable = bool(failure.get("retryable")) or code in recoverable_codes
                 if code == "APP_SERVER_REMOTE_ERROR" and isinstance(message, str):
-                    externally_recoverable = externally_recoverable or any(
-                        token in message.casefold() for token in remote_recovery_tokens
+                    normalized_message = message.casefold()
+                    legacy_workspace_write_enum = (
+                        "unknown variant `workspacewrite`" in normalized_message
+                        and "`workspace-write`" in normalized_message
                     )
+                    externally_recoverable = externally_recoverable or any(
+                        token in normalized_message for token in remote_recovery_tokens
+                    ) or legacy_workspace_write_enum
                 if not externally_recoverable:
                     continue
                 connection.execute(
@@ -10284,8 +12318,12 @@ class Workforce:
             "repaired_handoffs": repaired_handoffs,
             "invalid_handoffs": invalid_handoffs,
             "invalid_archives": invalid_archives,
+            "dead_lettered_messages": dead_lettered_messages,
             "requeued_messages": requeued_messages,
             "reclaimed_organization_slots": reclaimed_organization_slots,
+            "backfilled_task_continuations": backfilled_task_continuations,
+            "failed_task_continuations": failed_task_continuations,
+            "resolved_legacy_work_request_groups": resolved_legacy_work_request_groups,
             "retried_failed_outbox": retried_failed_outbox,
             "repaired_organization_files": sorted(set(organization_repairs)),
             "organization_derived_file_issues": remaining_derived_issues,

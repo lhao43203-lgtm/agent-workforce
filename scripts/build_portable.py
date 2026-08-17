@@ -75,6 +75,7 @@ INCLUDED_TOP_LEVEL = {
     "LICENSE",
     "README.md",
     "README.zh-CN.md",
+    "NEW_DEVICE_TOOLS.md",
     "START_HERE_NEW_DEVICE.txt",
     "agent_workforce",
     "hooks",
@@ -124,12 +125,13 @@ def _required_paths(root: Path, manifest: dict[str, object]) -> set[str]:
     parts = version.split("-", 1)[0].split("+", 1)[0].split(".")
     if len(parts) == 3 and all(part.isdigit() for part in parts):
         version_tuple = tuple(int(part) for part in parts)
+        release_label = f"v{version_tuple[0]}.{version_tuple[1]}"
         if version_tuple >= (0, 4, 0):
             required.update(V040_REQUIRED_PATHS)
-            integrity_error = "v0.4 release integrity manifest is missing or invalid"
+            integrity_error = f"{release_label} release integrity manifest is missing or invalid"
         elif version_tuple >= (0, 3, 0):
             required.update(V030_REQUIRED_PATHS)
-            integrity_error = "v0.3 release integrity manifest is missing or invalid"
+            integrity_error = f"{release_label} release integrity manifest is missing or invalid"
         else:
             integrity_error = "release integrity manifest is missing or invalid"
         if version_tuple >= (0, 3, 0):
@@ -140,7 +142,9 @@ def _required_paths(root: Path, manifest: dict[str, object]) -> set[str]:
             except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
                 raise PortableBuildError(integrity_error) from exc
             if not isinstance(files, dict) or any(not isinstance(path, str) for path in files):
-                raise PortableBuildError("v0.3 release integrity file inventory is invalid")
+                raise PortableBuildError(
+                    f"{release_label} release integrity file inventory is invalid"
+                )
             required.update(files)
     return required
 

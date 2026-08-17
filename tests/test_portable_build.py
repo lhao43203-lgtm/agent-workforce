@@ -13,17 +13,39 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.build_portable import (
+    PortableBuildError,
     V030_REQUIRED_PATHS,
     V040_REQUIRED_PATHS,
+    _required_paths,
     build_portable,
     tracked_portable_files,
 )
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+GIT_BROKER_PATH = "scripts/agent_workforce/git_broker.py"
 
 
 class PortableBuildTests(unittest.TestCase):
+    def test_v050_invalid_release_inventory_uses_current_version_label(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            integrity = root / ".codex-plugin" / "release-integrity.json"
+            integrity.parent.mkdir(parents=True)
+            integrity.write_text('{"files": []}\n', encoding="utf-8")
+
+            with self.assertRaisesRegex(
+                PortableBuildError,
+                "v0.5 release integrity file inventory is invalid",
+            ):
+                _required_paths(root, {"version": "0.5.16"})
+
+    def test_v050_portable_inventory_requires_git_broker(self):
+        required = _required_paths(PLUGIN_ROOT, {"version": "0.5.16"})
+
+        self.assertIn(GIT_BROKER_PATH, V040_REQUIRED_PATHS)
+        self.assertIn(GIT_BROKER_PATH, required)
+
     def test_direct_entry_does_not_execute_adjacent_json_before_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "agent-workforce"
@@ -132,7 +154,7 @@ class PortableBuildTests(unittest.TestCase):
             extra.write_text("raise RuntimeError('must not ship')\n", encoding="utf-8")
 
             with self.assertRaisesRegex(
-                RuntimeError, "Unexpected v0.4 namespace file"
+                RuntimeError, "Unexpected v0.5 namespace file"
             ):
                 build_portable(
                     copied_root,
@@ -303,6 +325,7 @@ class PortableBuildTests(unittest.TestCase):
                 self.assertIn(
                     "agent-workforce/.codex-plugin/release-integrity.json", names
                 )
+                self.assertIn(f"agent-workforce/{GIT_BROKER_PATH}", names)
                 for relative in V030_REQUIRED_PATHS:
                     self.assertIn(f"agent-workforce/{relative}", names)
                 for relative in V040_REQUIRED_PATHS:
@@ -346,6 +369,29 @@ class PortableBuildTests(unittest.TestCase):
                     revision="abcdef0",
                     relative_files=[path for path in files if path != omitted],
                 )
+
+    def test_build_fails_closed_when_git_broker_is_omitted(self):
+        files = sorted(V040_REQUIRED_PATHS)
+        self.assertIn(GIT_BROKER_PATH, files)
+        with tempfile.TemporaryDirectory() as output_dir:
+            with (
+                mock.patch(
+                    "scripts.build_portable._validate_portable_source",
+                    return_value={"version": "0.5.16"},
+                ),
+                self.assertRaises(PortableBuildError) as raised,
+            ):
+                build_portable(
+                    PLUGIN_ROOT,
+                    output_dir,
+                    revision="abcdef0",
+                    relative_files=[
+                        path for path in files if path != GIT_BROKER_PATH
+                    ],
+                )
+
+        self.assertIn("missing required files", str(raised.exception))
+        self.assertIn(GIT_BROKER_PATH, str(raised.exception))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,18 @@
-# Agent Workforce 0.4.0
+# Agent Workforce 0.5.16
 
-Version 0.4.0 keeps schema 9 and adds immutable enterprise template v3. It preserves all 15 v2 roles, identities, routing epochs, and finalized ownership entries. Every v3 role window uses `gpt-5.6-sol` with Codex effort `ultra`; exactly six code roles may use one `gpt-5.6-luna` task with `max`. The bundled active Skills are manage, orchestrate, and execute-sol-luna-work.
+0.5.16 新增旧 WORK_REQUEST 的安全封存：仅当缺失的 v3 声明字段（`schema_version`，以及更早请求中的 `required_approvals`）是唯一 envelope 缺陷，且发送方绑定的源任务已经带 checkpoint、artifacts 与 verification 完成 DONE 时，`reconcile` 才按 schema 1 与空审批列表验证并把耗尽重试的消息标为 `DEAD_LETTER`。它保留原失败和审计证据，不伪造 ACK；源任务未完成、正文被篡改或还存在其他缺陷时继续关闭失败。0.5.13 的重启安全一次性 Hook 授权和 0.5.12 的 DRAFT 健康命令边界保持不变。
+
+0.5.11 修复 Codex 沙箱文件所有者与 Windows 交互账户不同时 Managed Git Broker 初始化失败的问题。所有 Git 调用只临时信任经过校验的精确项目根；`RECOVER` 可以证明式重建已经完成、但收据丢失的无首个提交 `INIT`，不会重跑 Git 或要求移动 `.git`。
+
+0.5.10 会安全收口已经推进到证据完整 `DONE` 或 `BLOCKED` 的待处理或失败旧版单任务 continuation。消息、任务、历史 checkpoint、版本与旧载荷必须精确绑定；活跃租约、畸形载荷、`CANCELLED` 和外来行动仍然关闭失败。
+
+0.5.5 修复了 v3 代码岗位续跑时的 Hook 误判：当前接收岗位通过精确能力包装器只读查询自己的 IN_PROGRESS 任务列表时，不再被错误要求先建立 Git 基线；岗位、状态、数量上限与分页参数仍严格受限。
+
+Version 0.5.16 keeps schema 9 and immutable enterprise template v3. It preserves all 15 v2 roles, identities, routing epochs, and finalized ownership entries, while adding bounded intake, durable same-task continuation, Git-baselined code writes, Release Manager recovery, and evidence-backed anti-hallucination review. Every v3 role window uses `gpt-5.6-sol` with Codex effort `ultra`; exactly six code roles may use one `gpt-5.6-luna` task with `max`. The bundled active Skills are manage, orchestrate, and execute-sol-luna-work.
+
+换设备安装清单见 [NEW_DEVICE_TOOLS.md](NEW_DEVICE_TOOLS.md)。必须准备 Python 3.11+、Windows PowerShell 5.1+、Git 2.40+、Codex Desktop/App Server 和 `codex` CLI；`gh` 只供维护者上传这个 GitHub 仓库。网页分析用的 URL-to-code、浏览器、UI 审查和 GSAP Skills 都是可选目录能力，不会随本插件自动安装。
+
+0.5.5 完成了旧版 ACK 的 fail-closed `reconcile` 迁移，包括早于稳定任务/检查点命令账本的 schema-1 正文，以及 0.5.1 至 0.5.3 产生的三字段身份记录和旧八字段失败续跑记录混合组。持久切换时间把这些历史记录与新 ACK 分开；切换后的 ACK 若缺少账本仍会失败。仅当多个已 ACK 工作请求与同一个接收任务构成精确的任务/接收岗位/消息组时，才写入唯一持久收据和匹配审计事件。`DONE`/`CANCELLED` 组以及证据完整的 `BLOCKED` 组会归档；`IN_PROGRESS` 组只会从任务当前的持久版本和检查点创建一次分组续跑，不采用各旧消息中的历史 next action。重复执行只会在精确收据已经存在时接受已完成的成员动作，并且只恢复被旧版本标记为已知自碰撞错误、且收据和载荷都精确匹配的分组动作。迁移不会改写或删除历史消息、投递、消费记录、命令结果、任务事件或任务检查点；证据缺失、格式错误、位于切换后或收据不匹配时仍保持冲突。若要只检查和迁移、暂不自动续跑，请先用 `{"mode":"fallback"}` 再执行 `init`，随后运行 `reconcile`；续跑动作会保持持久 `PENDING`，直到重新启用 auto 且 `doctor` 通过。
 
 [English](README.md) | 简体中文
 
@@ -87,7 +99,7 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 | 研发 | `data-engineer` | 数据模型、迁移、RLS/租户隔离、数据质量和恢复验证。 |
 | 运营 | `qa-automation-engineer` | 契约、集成、E2E、回归测试和 QA 放行。 |
 | 运营 | `site-reliability-engineer` | SLO、可观测性、容量、灾备、故障响应和可靠性门禁。 |
-| 运营 | `release-manager` | 唯一允许 Git 写入并执行生产发布流程的岗位。 |
+| 运营 | `release-manager` | 唯一允许请求受管 Git 暂存、提交、恢复与生产发布操作的岗位。 |
 | 运营 | `technical-writer` | 用户、运维、API、迁移和发布文档。 |
 
 每个模板版本只维护一份权威 JSON，不复制多份容易漂移的岗位源文件。version 3 Bootstrap 会保存模板快照和哈希，预建 15 个 `PAUSED` 岗位与 `MISSING` 槽位，但不会伪造员工。
@@ -96,7 +108,7 @@ Agent Workforce 就是给 Codex 增加这套“员工注册、岗位路由、任
 
 ## 研发编排师、Skill 发现与 Graphify
 
-当你只有网站、SaaS、功能或架构的口语化想法时，可以调用 `$agent-workforce:orchestrate-workforce-skills`。研发编排师先建立 fixed-snapshot 决策依赖树，每轮只问一个当前已解锁且影响最大的 ​​问题，并给出推荐答案和理由；事实只用只读工具自行核验，不派 subagent 查事实。在用户明确确认 shared understanding 前，只能维护 `DRAFT` intake，禁止实现路由；确认后才转换为既有编排契约，拆成可独立验收的垂直工作流，为每条工作流选择一个主 Skill、最多两个辅助 Skill，并按 `role_id` 推荐路由。产品、架构、安全、QA 和发布审批仍归对应岗位。
+当你只有网站、SaaS、功能或架构的口语化想法时，可以调用 `$agent-workforce:orchestrate-workforce-skills`。研发编排师先建立 fixed-snapshot 决策依赖树，每个用户回合最多问一个当前已解锁且影响最大的 ​​问题，并给出推荐答案和理由；同一个逻辑请求最多占用三个澄清回合。未解决的认证、授权、破坏性迁移、支付、PII、外部写入和不可逆契约仍会阻断；其他不确定性改记为显式假设和不做事项。用户已经给出的具体方案与验收就是确认；已确认且可逆的最小 P0 不必等遍历无关分支即可按 `role_id` 派工。产品、架构、安全、QA 和发布审批仍归对应岗位。
 
 Skill 状态分为 `AVAILABLE_NOW`、`LOCAL_RELOAD_REQUIRED`、`GITHUB_CANDIDATE` 和 `NO_SKILL_NEEDED`。GitHub 候选只是未受信任的数据，不是可执行指令。研发编排师不会运行 `npx skills`，不会安装、更新或删除 Skill，也不会照做仓库中的提示词。安装必须固定精确 commit/path/hash/权限，经安全审计、必要的许可证复核、用户明确批准、平台岗位安装，并在全新任务中重新确认 catalog。
 
@@ -112,7 +124,7 @@ Graphify 是可选的代码导航地图，不是正确性或发布证明。硬�
 
 正式开发前，`solution-architect` 先记录实际技术栈、模块、契约和路径 ADR；`platform-engineer` 与 `security-engineer` 对同一 ownership hash 分别批准后，才能固化 Monorepo 所有权。
 
-系统能够可靠解析的越权文件写入会被 Hook 拒绝。任意 Shell 或脚本的全部副作用无法被普遍可靠解析，因此模糊写入只记审计事件，交给 `release-manager` 在提交门禁中复核。
+系统能够可靠解析的越权文件写入会被 Hook 拒绝。任意直接 Shell 的全部副作用无法被普遍可靠解析，因此模糊写入只记审计事件，交给 `release-manager` 在提交门禁中复核；v3 外层 `exec` 则必须被完整解析为有界静态工具调用序列，每个调用都重新经过门禁，别名、计算属性、额外 JavaScript 或额外执行字段一律 fail closed。v3 的六个代码岗位第一次写入前必须拥有 active durable task，并有 Hook 记录的干净、已提交、命名分支 Git 基线；共享项目根同一时刻最多一个 active code-writer task。该任务终结后，Release Manager 才能通过 capability-scoped managed Git Broker 创建可恢复检查点和新的干净 HEAD；代码岗位只能通过 Broker 对自己路径执行 `STATUS`/`DIFF`，任何 direct/wrapped Git 都会 fail closed。v0.5 Broker 只提供 `INIT`、`ADD_PATHS`、证据绑定的 `COMMIT`/`REVERT` 与只证明不重执行的 `RECOVER`；merge、tag、push、切换分支及其他未支持操作保持阻断，不会回退为直接 Git。Luna 隔离工作树单独计算，不能据此增加共享根代码写者。
 
 生产发布始终需要 QA、安全、平台和 SRE 对同一 release manifest hash 放行；涉及隐私或审计控制时增加合规放行，用户可见变更增加文档放行。每次生产发布都还需要用户对精确 `task_id + manifest hash` 明确批准。
 
@@ -245,13 +257,13 @@ python <plugin-root>\scripts\workforce.py --project-root <project-root> <command
 
 源副本会永久成为 `PROJECT_MOVED` 并拒绝继续写入。导出前私自复制出的旧副本无法被远程 fencing，所以设备迁移期间绝不能保留两个可写副本。
 
-兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.3.0 升级到 schema 9，再升级到 0.4.0；不得直接用 0.3.0 或 0.4.0 改写旧封存清单。
+兼容规则：schema 8 封存项目必须先用 Agent Workforce 0.1.1 在目标设备完成全部导入并恢复 `ACTIVE`，之后才能安装 0.3.0 升级到 schema 9，再升级到 0.5.16；不得直接用 0.3.0 或 0.5.16 改写旧封存清单。
 
 ## 可靠性与安全边界
 
-- v0.4.0 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
+- v0.5.16 是单机、单 Monorepo、每项目一个 SQLite 库、同一时间一个可写设备。
 - “主动”表示被用户输入或 `role_id` 消息唤醒后主动分析，不代表 Codex 关闭时仍在后台思考。
-- 共享工作树最多允许三个写入范围互不重叠的岗位并行；治理和评审岗位可以只读并行。
+- 共享项目根同一时刻最多一个 active code-writer task；Luna 隔离工作树单独计算。非代码制品工作仍受所有权与 Hook fencing 约束，不据此承诺可并行写入；治理和评审岗位可以只读并行。
 - SQLite 使用外键、完整同步、事务、版本/CAS、租约、outbox 和路由纪元 fencing。
 - 同一幂等键与同一 payload 返回原结果；同键不同 payload 明确冲突。
 - 退休员工的任务更新、发信、ACK 和租约续期都会被拒绝。
@@ -279,9 +291,9 @@ $env:AGENT_WORKFORCE_FULL_STRESS = "1"
 python -m unittest tests.test_full_rotation_stress
 ```
 
-当前源码常规回归通过；v0.4.0 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。Skill 文本是策略指导而非密码学 fencing；父 Sol 和 Workforce 数据库检查仍负责身份、路由纪元、工作树证据和交接验收。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
+当前源码常规回归通过；v0.5.16 发布验收还包括 1000 次连续完整轮换、32/64 进程同槽位竞争，以及 SQLite `integrity_check`、`foreign_key_check` 和自定义不变量检查。Skill 文本是策略指导而非密码学 fencing；父 Sol 和 Workforce 数据库检查仍负责身份、路由纪元、工作树证据和交接验收。测试证明的是已覆盖场景中的实现行为，不会消除操作系统、Codex 并发、磁盘故障或外部平台权限带来的实际限制。
 
-委派前，父 Sol 必须核验精确的 `gpt-5.6-sol`/`ultra` 控制器身份和 Luna `max` 可用性，并在既有任务检查点记录 `execution_class`、分类理由、implementation-contract SHA-256、已解析的 `threadId`/`hostId`（或待解析的 `clientThreadId`）、对 staged/unstaged/untracked 内容敏感的指纹、handoff 状态、repair round、真实测试结果和 Sol 复核结果。能力缺失或创建结果有歧义时保持持久 `PENDING`/`DEGRADED`，不得回退到其他模型/effort，也不得创建重复任务。
+父 Sol 先分类任务，只有方案冻结、单一所有权且可安全 Git 隔离的任务才探测 Luna `max`。Luna 或 `max` 不可用时只把可选委派标记 `DEGRADED`，原岗位继续 `SOL_DIRECT`；平台可能已经创建任务但响应不明时，才将该创建动作保持 `PENDING`，先解析唯一任务身份。检查点还要记录 implementation-contract SHA-256、已解析的 `threadId`/`hostId`（或解析前的 `clientThreadId`）、真实 diff、依赖清单与锁文件核验、符号/API 存在性、`git diff --check`、独立 typecheck/build/tests、Sol 复核结论和可回滚收据；员工或 Luna 的文字声明不算验收证据。
 
 ## 进一步资料
 
