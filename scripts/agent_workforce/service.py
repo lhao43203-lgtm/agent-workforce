@@ -5063,6 +5063,14 @@ class Workforce:
                         "INVALID_SESSION_CAPABILITY",
                         "The delivery-manager identity and capability do not match",
                     )
+                self._consume_hook_session_capability(
+                    connection,
+                    session_id=issuer_session_id,
+                    session_capability_hash=supplied_capability_hash,
+                    employee_id=issuer["employee_id"],
+                    role_id=issuer["role_id"],
+                    now=now,
+                )
             if issuer_session_id == target_session_id:
                 raise WorkforceError(
                     "ORGANIZATION_CONTROLLER_REQUIRED",
@@ -5824,39 +5832,252 @@ class Workforce:
             "session_capability": session_capability,
         }
 
+    @staticmethod
+    def _consume_hook_session_capability(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+        session_capability_hash: str,
+        employee_id: str,
+        role_id: str,
+        now: str,
+    ) -> bool:
+        setting_key = "hook_session_capability_v1:" + content_hash(session_id)
+        setting = connection.execute(
+            "SELECT value_json FROM project_settings WHERE key = ?",
+            (setting_key,),
+        ).fetchone()
+        if setting is None:
+            return False
+        try:
+            record = json.loads(setting["value_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The Hook-scoped session capability record is invalid",
+            ) from exc
+        expected_keys = {
+            "schema_version",
+            "session_id_hash",
+            "capability_hash",
+            "turn_id_hash",
+            "tool_use_id_hash",
+            "command_sha256",
+        }
+        if (
+            not isinstance(record, dict)
+            or set(record) != expected_keys
+            or record.get("schema_version") != 1
+            or record.get("session_id_hash") != content_hash(session_id)
+            or record.get("capability_hash") != session_capability_hash
+            or any(
+                re.fullmatch(r"[0-9a-f]{64}", record.get(field, "")) is None
+                for field in (
+                    "turn_id_hash",
+                    "tool_use_id_hash",
+                    "command_sha256",
+                )
+            )
+        ):
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The Hook-scoped session capability record does not match this call",
+            )
+        retired_hash = content_hash(new_id("consumed"))
+        connection.execute(
+            """
+            UPDATE employee_sessions
+            SET session_capability_hash = ?, updated_at = ?
+            WHERE session_id = ? AND employee_id = ? AND status = 'ACTIVE'
+              AND session_capability_hash = ?
+            """,
+            (retired_hash, now, session_id, employee_id, session_capability_hash),
+        )
+        if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            raise WorkforceError(
+                "INVALID_SESSION_CAPABILITY",
+                "The Hook-scoped session capability was already consumed",
+            )
+        connection.execute("DELETE FROM project_settings WHERE key = ?", (setting_key,))
+        connection.execute(
+            """
+            INSERT INTO audit_events(
+                audit_id, event_type, role_id, employee_id, details_json, created_at
+            ) VALUES (?, 'SESSION_CAPABILITY_CONSUMED', ?, ?, ?, ?)
+            """,
+            (
+                new_id("audit"),
+                role_id,
+                employee_id,
+                json_dumps(
+                    {
+                        "source": "TRUSTED_PRETOOL",
+                        "session_id_hash": record["session_id_hash"],
+                        "turn_id_hash": record["turn_id_hash"],
+                        "tool_use_id_hash": record["tool_use_id_hash"],
+                        "command_sha256": record["command_sha256"],
+                    }
+                ),
+                now,
+            ),
+        )
+        return True
+
     def authenticate_session(self, session_id: str, session_capability: str) -> dict[str, Any]:
         if not isinstance(session_capability, str) or not session_capability:
             raise WorkforceError(
                 "SESSION_CAPABILITY_REQUIRED",
                 "The current employee session capability is required",
             )
-        row = self._db().connection.execute(
-            """
-            SELECT session.employee_id, session.session_capability_hash,
-                   employee.role_id, employee.status AS employee_status,
-                   session.status AS session_status
-            FROM employee_sessions AS session
-            JOIN employees AS employee ON employee.employee_id = session.employee_id
-            WHERE session.session_id = ?
-            """,
-            (session_id,),
-        ).fetchone()
         supplied_hash = content_hash(session_capability)
-        if (
-            row is None
-            or not isinstance(row["session_capability_hash"], str)
-            or not hmac.compare_digest(row["session_capability_hash"], supplied_hash)
-        ):
-            raise WorkforceError(
-                "INVALID_SESSION_CAPABILITY",
-                "The session identity and capability do not match",
+        now = utc_now()
+        with self._db().immediate() as connection:
+            row = connection.execute(
+                """
+                SELECT session.employee_id, session.session_capability_hash,
+                       employee.role_id, employee.status AS employee_status,
+                       session.status AS session_status
+                FROM employee_sessions AS session
+                JOIN employees AS employee ON employee.employee_id = session.employee_id
+                WHERE session.session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if (
+                row is None
+                or not isinstance(row["session_capability_hash"], str)
+                or not hmac.compare_digest(row["session_capability_hash"], supplied_hash)
+            ):
+                raise WorkforceError(
+                    "INVALID_SESSION_CAPABILITY",
+                    "The session identity and capability do not match",
+                )
+            self._consume_hook_session_capability(
+                connection,
+                session_id=session_id,
+                session_capability_hash=supplied_hash,
+                employee_id=row["employee_id"],
+                role_id=row["role_id"],
+                now=now,
             )
-        return {
-            "employee_id": row["employee_id"],
-            "role_id": row["role_id"],
-            "employee_status": row["employee_status"],
-            "session_status": row["session_status"],
-        }
+            return {
+                "employee_id": row["employee_id"],
+                "role_id": row["role_id"],
+                "employee_status": row["employee_status"],
+                "session_status": row["session_status"],
+            }
+
+    def issue_hook_session_capability(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        tool_use_id: str,
+        command_sha256: str,
+    ) -> str:
+        """Rotate a root capability for one trusted, exact PreToolUse call."""
+
+        for field, value in (("turn_id", turn_id), ("tool_use_id", tool_use_id)):
+            if (
+                not isinstance(value, str)
+                or not value
+                or len(value) > 512
+                or re.search(r"[\x00-\x1f]", value)
+            ):
+                raise WorkforceError(
+                    "SESSION_REAUTHORIZATION_CONTEXT_REQUIRED",
+                    f"{field} must be a bounded host-supplied identifier",
+                )
+        if not isinstance(command_sha256, str) or re.fullmatch(
+            r"[0-9a-f]{64}", command_sha256
+        ) is None:
+            raise WorkforceError(
+                "SESSION_REAUTHORIZATION_CONTEXT_REQUIRED",
+                "The trusted Hook command fingerprint is invalid",
+            )
+
+        capability = new_id("session")
+        now = utc_now()
+        with self._db().immediate() as connection:
+            employee = self._employee_for_session(connection, session_id)
+            if employee["kind"] != "ROOT":
+                raise WorkforceError(
+                    "SESSION_REAUTHORIZATION_FORBIDDEN",
+                    "Only the current permanent root may receive a Hook-scoped capability",
+                )
+            subagent_turn = connection.execute(
+                """
+                SELECT 1 FROM subagent_runs
+                WHERE parent_session_id = ? AND turn_id = ?
+                  AND status IN ('AUTHORIZED', 'ACTIVE')
+                LIMIT 1
+                """,
+                (session_id, turn_id),
+            ).fetchone()
+            if subagent_turn is not None:
+                raise WorkforceError(
+                    "SESSION_REAUTHORIZATION_FORBIDDEN",
+                    "Temporary subagent turns cannot receive the permanent root capability",
+                )
+            connection.execute(
+                """
+                INSERT INTO project_settings(key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    "hook_session_capability_v1:" + content_hash(session_id),
+                    json_dumps(
+                        {
+                            "schema_version": 1,
+                            "session_id_hash": content_hash(session_id),
+                            "capability_hash": content_hash(capability),
+                            "turn_id_hash": content_hash(turn_id),
+                            "tool_use_id_hash": content_hash(tool_use_id),
+                            "command_sha256": command_sha256,
+                        }
+                    ),
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE employee_sessions
+                SET session_capability_hash = ?, updated_at = ?
+                WHERE session_id = ? AND employee_id = ? AND status = 'ACTIVE'
+                """,
+                (content_hash(capability), now, session_id, employee["employee_id"]),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkforceError(
+                    "STALE_EMPLOYEE",
+                    "The root session changed before Hook reauthorization",
+                )
+            connection.execute(
+                """
+                INSERT INTO audit_events(
+                    audit_id, event_type, role_id, employee_id, details_json, created_at
+                ) VALUES (?, 'SESSION_CAPABILITY_REAUTHORIZED', ?, ?, ?, ?)
+                """,
+                (
+                    new_id("audit"),
+                    employee["role_id"],
+                    employee["employee_id"],
+                    json_dumps(
+                        {
+                            "source": "TRUSTED_PRETOOL",
+                            "session_id_hash": content_hash(session_id),
+                            "turn_id_hash": content_hash(turn_id),
+                            "tool_use_id_hash": content_hash(tool_use_id),
+                            "command_sha256": command_sha256,
+                        }
+                    ),
+                    now,
+                ),
+            )
+        return capability
 
     def role_status(self, address: str) -> dict[str, Any]:
         connection = self._db().connection

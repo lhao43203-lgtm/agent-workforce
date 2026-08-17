@@ -182,7 +182,7 @@ class SafePublisherTests(unittest.TestCase):
                 {
                     "schema_version": 1,
                     "plugin_name": "agent-workforce",
-                    "plugin_version": "0.5.12",
+                    "plugin_version": "0.5.13",
                     "files": {
                         relative: _sha256(self.source / relative)
                         for relative in sorted(integrity_paths)
@@ -384,7 +384,7 @@ class SafePublisherTests(unittest.TestCase):
 
         plugin = publish_plugin._validate_source(PLUGIN_ROOT)
 
-        self.assertEqual(plugin, {"name": "agent-workforce", "version": "0.5.12"})
+        self.assertEqual(plugin, {"name": "agent-workforce", "version": "0.5.13"})
 
     def test_v050_source_validation_fails_closed_when_git_broker_is_deleted(self):
         self.make_v050_source()

@@ -260,7 +260,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn("--message-id", platform.wakes[0][1])
         self.assertEqual(self.workforce.message_status(message["message_id"])["delivery_status"], "ACKED")
 
-    def test_wake_prompt_reuses_only_the_current_root_session_capability(self):
+    def test_wake_prompt_uses_trusted_pretool_capability_injection(self):
         reviewer = self.workforce.register_role(
             alias="reviewer-capability",
             display_name="Reviewer capability",
@@ -317,13 +317,10 @@ class CoordinatorTests(unittest.TestCase):
             f"{expected_prefix} message receive --message-id {message['message_id']}",
         )
         self.assertEqual(
-            runtime["powershell_wrapper_skeleton"],
-            "$env:AGENT_WORKFORCE_SESSION_CAPABILITY = "
-            "'<RETAINED_SESSION_CAPABILITY>'; try {\n"
-            "<STATIC_MANAGED_CLI_INVOCATION>\n"
-            "} finally { Remove-Item Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY "
-            "-ErrorAction SilentlyContinue }",
+            runtime["capability_injection"],
+            "TRUSTED_PRETOOL_PROCESS_ENVIRONMENT",
         )
+        self.assertNotIn("powershell_wrapper_skeleton", runtime)
         self.assertEqual(
             runtime["json_stdin_skeleton"],
             "@'\n<COMPACT_SINGLE_LINE_JSON_OBJECT>\n'@ | "
@@ -340,16 +337,13 @@ class CoordinatorTests(unittest.TestCase):
         self.assertNotIn(
             "Create a receiving-role task before acknowledging this request", prompt
         )
-        self.assertIn("same root task's current session context", prompt)
-        self.assertIn("Do not ask another task or host", prompt)
+        self.assertIn("trusted PreToolUse Hook", prompt)
+        self.assertIn("freshly rotated capability", prompt)
         self.assertIn("recover it from the database", prompt)
-        self.assertIn("one static PowerShell tool invocation", prompt)
-        self.assertIn("process-level environment", prompt)
+        self.assertIn("only that managed CLI subprocess", prompt)
         self.assertIn("AGENT_WORKFORCE_SESSION_CAPABILITY", prompt)
-        self.assertIn("finally", prompt)
-        self.assertIn("Remove-Item Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY", prompt)
-        self.assertIn("tool input/transcript", prompt)
-        self.assertIn("Do not echo", prompt)
+        self.assertNotIn("<RETAINED_SESSION_CAPABILITY>", prompt)
+        self.assertNotIn("session capability retained", prompt)
         self.assertIn("fail closed", prompt)
         self.assertIn("message receive --message-id", prompt)
         self.assertIn(message["message_id"], prompt)

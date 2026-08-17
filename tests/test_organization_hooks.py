@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from agent_workforce import hooks as hooks_module
 from agent_workforce.hooks import handle_hook
-from agent_workforce.service import Workforce, content_hash
+from agent_workforce.service import Workforce, WorkforceError, content_hash
 
 
 class OrganizationOwnershipHookTests(unittest.TestCase):
@@ -2818,6 +2819,214 @@ class EngineeringOrchestratorHookTests(unittest.TestCase):
                     ),
                     {},
                 )
+
+    def test_trusted_pretool_rotates_and_injects_a_capability_for_a_bare_workforce_mutation(self):
+        previous_capability = "session_previous_context"
+        self.set_test_session_capability(previous_capability)
+        message_id = "msg_" + "a" * 32
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).as_posix()
+        root = self.project.resolve().as_posix()
+        command = (
+            f'& "{executable}" "{script}" --project-root "{root}" '
+            f"message receive --message-id {message_id}"
+        )
+        payload = self.payload(
+            tool_name="Bash",
+            tool_input={"command": command},
+            suffix="host-capability-injection",
+        )
+        payload["turn_id"] = "turn-host-capability-injection"
+
+        result = handle_hook(payload)
+
+        output = result["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "PreToolUse")
+        self.assertEqual(output["permissionDecision"], "allow")
+        rewritten = output["updatedInput"]["command"]
+        self.assertIn(command, rewritten)
+        self.assertIn("AGENT_WORKFORCE_SESSION_CAPABILITY", rewritten)
+        self.assertIn(
+            "Remove-Item Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY -ErrorAction SilentlyContinue",
+            rewritten,
+        )
+        match = re.search(
+            r"AGENT_WORKFORCE_SESSION_CAPABILITY\s*=\s*'(session_[0-9a-f]{32})'",
+            rewritten,
+        )
+        self.assertIsNotNone(match)
+        issued_capability = match.group(1)
+        authenticated = self.workforce.authenticate_session(
+            self.session_id, issued_capability
+        )
+        self.assertEqual(authenticated["role_id"], self.slot["role_id"])
+        with self.assertRaises(WorkforceError) as replayed:
+            self.workforce.authenticate_session(self.session_id, issued_capability)
+        self.assertEqual(replayed.exception.code, "INVALID_SESSION_CAPABILITY")
+        with self.assertRaises(WorkforceError) as raised:
+            self.workforce.authenticate_session(self.session_id, previous_capability)
+        self.assertEqual(raised.exception.code, "INVALID_SESSION_CAPABILITY")
+        self.assertNotIn(
+            issued_capability.encode("utf-8"),
+            (self.project / ".agent-workforce" / "workforce.sqlite3").read_bytes(),
+        )
+        audits = self.audit_rows("SESSION_CAPABILITY_REAUTHORIZED")
+        self.assertEqual(len(audits), 1)
+        self.assertNotIn(issued_capability, json.dumps(audits[0], sort_keys=True))
+        consumed = self.audit_rows("SESSION_CAPABILITY_CONSUMED")
+        self.assertEqual(len(consumed), 1)
+        self.assertNotIn(issued_capability, json.dumps(consumed[0], sort_keys=True))
+
+    def test_bare_workforce_mutation_without_host_turn_identity_fails_closed(self):
+        message_id = "msg_" + "a" * 32
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).as_posix()
+        root = self.project.resolve().as_posix()
+        command = (
+            f'& "{executable}" "{script}" --project-root "{root}" '
+            f"message receive --message-id {message_id}"
+        )
+
+        result = handle_hook(
+            self.payload(
+                tool_name="Bash",
+                tool_input={"command": command},
+                suffix="missing-host-turn-identity",
+            )
+        )
+
+        self.assertEqual(
+            result["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
+        self.assertIn(
+            "SESSION_REAUTHORIZATION_CONTEXT_REQUIRED",
+            result["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+
+    def test_trusted_pretool_injects_capability_into_one_static_outer_exec_call(self):
+        message_id = "msg_" + "b" * 32
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).as_posix()
+        root = self.project.resolve().as_posix()
+        command = (
+            f'& "{executable}" "{script}" --project-root "{root}" '
+            f"message receive --message-id {message_id}"
+        )
+        source = (
+            "const result = await tools.exec_command({cmd:"
+            + json.dumps(command)
+            + "}); text(result);"
+        )
+        payload = self.payload(
+            tool_name="functions.exec",
+            tool_input={"code": source},
+            suffix="outer-exec-capability-injection",
+        )
+        payload["turn_id"] = "turn-outer-exec-capability-injection"
+
+        result = handle_hook(payload)
+
+        output = result["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "allow")
+        rewritten = output["updatedInput"]["code"]
+        self.assertIn("tools.exec_command({cmd:", rewritten)
+        self.assertIn("AGENT_WORKFORCE_SESSION_CAPABILITY", rewritten)
+        self.assertIn(command, json.loads(re.search(r"\{cmd:(\".*\")\}", rewritten).group(1)))
+        self.assertNotIn("updatedInput", source)
+
+    def test_trusted_pretool_preserves_the_direct_tool_command_field(self):
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).as_posix()
+        root = self.project.resolve().as_posix()
+        command = (
+            f'& "{executable}" "{script}" --project-root "{root}" '
+            f"message receive --message-id msg_{'c' * 32}"
+        )
+        payload = self.payload(
+            tool_name="exec_command",
+            tool_input={"cmd": command, "yield_time_ms": 10000},
+            suffix="preserve-direct-command-field",
+        )
+        payload["turn_id"] = "turn-preserve-direct-command-field"
+
+        updated = handle_hook(payload)["hookSpecificOutput"]["updatedInput"]
+
+        self.assertIn("cmd", updated)
+        self.assertNotIn("command", updated)
+        self.assertEqual(updated["yield_time_ms"], 10000)
+        self.assertIn("AGENT_WORKFORCE_SESSION_CAPABILITY", updated["cmd"])
+
+    @unittest.skipUnless(sys.platform == "win32", "PowerShell wrapper is Windows-specific")
+    def test_injected_capability_executes_the_exact_cli_once_and_is_consumed(self):
+        message = self.workforce.send_message(
+            session_id=self.session_id,
+            recipient=self.slot["role_id"],
+            body="bounded test message",
+            idempotency_key="hook-injected-cli-once",
+        )
+        executable = Path(sys.executable).resolve().as_posix()
+        script = (
+            Path(__file__).resolve().parents[1] / "scripts" / "workforce.py"
+        ).as_posix()
+        root = self.project.resolve().as_posix()
+        command = (
+            f'& "{executable}" "{script}" --project-root "{root}" '
+            f"message receive --message-id {message['message_id']}"
+        )
+        payload = self.payload(
+            tool_name="Bash",
+            tool_input={"command": command},
+            suffix="execute-injected-capability",
+        )
+        payload["turn_id"] = "turn-execute-injected-capability"
+        rewritten = handle_hook(payload)["hookSpecificOutput"]["updatedInput"][
+            "command"
+        ]
+        issued_capability = re.search(
+            r"AGENT_WORKFORCE_SESSION_CAPABILITY\s*=\s*'(session_[0-9a-f]{32})'",
+            rewritten,
+        ).group(1)
+        environment = os.environ.copy()
+        environment["CODEX_THREAD_ID"] = self.session_id
+
+        completed = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                rewritten,
+            ],
+            cwd=self.project,
+            env=environment,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertNotIn(issued_capability, completed.stdout + completed.stderr)
+        response = json.loads(completed.stdout)
+        self.assertEqual(response["code"], "MESSAGES_RECEIVED")
+        self.assertEqual(response["data"][0]["message_id"], message["message_id"])
+        self.assertRegex(response["data"][0]["attempt_token"], r"^attempt_[0-9a-f]{32}$")
+        self.assertEqual(
+            self.workforce.message_status(message["message_id"])["delivery_status"],
+            "DELIVERED",
+        )
+        with self.assertRaises(WorkforceError) as replayed:
+            self.workforce.authenticate_session(self.session_id, issued_capability)
+        self.assertEqual(replayed.exception.code, "INVALID_SESSION_CAPABILITY")
 
     def test_powershell_call_operator_does_not_expand_the_workforce_cli_boundary(self):
         executable = Path(sys.executable).resolve().as_posix()

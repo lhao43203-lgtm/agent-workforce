@@ -666,6 +666,158 @@ def _parse_workforce_shell_command(
     return bool(prefix), remaining, input_path
 
 
+def _workforce_command_requires_capability(
+    parsed: tuple[bool, list[str], bool],
+) -> bool:
+    _, remaining, input_path = parsed
+    if input_path or not remaining:
+        return False
+    if remaining[0] in {"task", "message"}:
+        return not (remaining[0] == "task" and remaining[1:2] == ["list"])
+    if remaining[:2] == ["handoff", "prepare"]:
+        return True
+    if remaining[:2] == ["history", "show"]:
+        return True
+    if remaining[:2] == ["git", "broker"]:
+        return True
+    if remaining[:2] == ["role", "handbook"]:
+        return True
+    if remaining[:2] == ["organization", "upgrade"]:
+        return True
+    return tuple(remaining[:3]) in {
+        ("organization", "ownership", "finalize"),
+        ("organization", "onboarding", "ticket"),
+    }
+
+
+def _inject_hook_session_capability(
+    workforce: Workforce,
+    payload: dict[str, Any],
+    binding: dict[str, Any],
+) -> dict[str, Any] | None:
+    tool_name = payload.get("tool_name")
+    normalized_tool = (
+        tool_name.casefold().rsplit(".", 1)[-1]
+        if isinstance(tool_name, str)
+        else ""
+    )
+    if normalized_tool not in {
+        "bash",
+        "shell",
+        "shell_command",
+        "exec_command",
+        "exec",
+        "powershell",
+    }:
+        return None
+
+    outer_exec_rewrite: tuple[str, int, int, str] | None = None
+    if normalized_tool == "exec":
+        tool_input = payload.get("tool_input")
+        source = tool_input.get("code") if isinstance(tool_input, dict) else None
+        strict = (
+            _strict_static_orchestrated_exec(source)
+            if isinstance(source, str)
+            else None
+        )
+        if strict is None or len(strict[0]) != 1 or strict[1]:
+            return None
+        command = strict[0][0]
+        call = re.search(r"\btools\.(?:exec_command|shell_command)\s*\(", source)
+        if call is None:
+            return None
+        extracted = _js_call_argument(source, call.end())
+        if extracted is None:
+            return None
+        argument, call_end = extracted
+        key_match = re.match(
+            r"^\s*\{\s*(?:[\"'](?P<quoted>cmd|command)[\"']|"
+            r"(?P<bare>cmd|command))\s*:",
+            argument,
+        )
+        if key_match is None:
+            return None
+        outer_exec_rewrite = (
+            source,
+            call.end(),
+            call_end - 1,
+            key_match.group("quoted") or key_match.group("bare"),
+        )
+    else:
+        command = _shell_command(payload)
+    if command is None or "AGENT_WORKFORCE_SESSION_CAPABILITY" in command:
+        return None
+    parsed = _parse_workforce_shell_command(
+        command, project_root=workforce.project_root
+    )
+    if parsed is None or not _workforce_command_requires_capability(parsed):
+        return None
+
+    turn_id = payload.get("turn_id")
+    tool_use_id = payload.get("tool_use_id")
+    if not isinstance(turn_id, str) or not turn_id or not isinstance(
+        tool_use_id, str
+    ) or not tool_use_id:
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    "SESSION_REAUTHORIZATION_CONTEXT_REQUIRED: the trusted Hook requires "
+                    "host-supplied turn_id and tool_use_id values."
+                ),
+            }
+        }
+    try:
+        capability = workforce.issue_hook_session_capability(
+            session_id=binding["session_id"],
+            turn_id=turn_id,
+            tool_use_id=tool_use_id,
+            command_sha256=hashlib.sha256(command.encode("utf-8")).hexdigest(),
+        )
+    except WorkforceError as exc:
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": f"{exc.code}: {exc.message}",
+            }
+        }
+    wrapped = (
+        "$env:AGENT_WORKFORCE_SESSION_CAPABILITY = "
+        f"'{capability}'; try {{\n{command}\n}} finally {{ "
+        "Remove-Item Env:\\AGENT_WORKFORCE_SESSION_CAPABILITY "
+        "-ErrorAction SilentlyContinue }"
+    )
+    tool_input = payload.get("tool_input")
+    updated_input = dict(tool_input) if isinstance(tool_input, dict) else {}
+    if outer_exec_rewrite is not None:
+        source, argument_start, argument_end, command_key = outer_exec_rewrite
+        updated_input["code"] = (
+            source[:argument_start]
+            + "{"
+            + command_key
+            + ":"
+            + json.dumps(wrapped, ensure_ascii=False)
+            + "}"
+            + source[argument_end:]
+        )
+    else:
+        command_field = (
+            "cmd"
+            if "cmd" in updated_input and "command" not in updated_input
+            else "command"
+        )
+        updated_input[command_field] = wrapped
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": updated_input,
+        }
+    }
+
+
 def _managed_wake_powershell_command_allowed(
     command: str,
     *,
@@ -4600,7 +4752,15 @@ def _pretool(
                     ),
                 }
             }
-        return _organization_pretool_guard(workforce, payload, binding)
+        organization_result = _organization_pretool_guard(
+            workforce, payload, binding
+        )
+        if organization_result:
+            return organization_result
+        capability_result = _inject_hook_session_capability(
+            workforce, payload, binding
+        )
+        return capability_result or {}
     provisioning_slot = _provisioning_organization_slot(workforce, binding)
     if provisioning_slot is not None and _organization_claim_allowed(
         payload,
