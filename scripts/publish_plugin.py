@@ -110,7 +110,7 @@ V030_INTEGRITY_PATHS = {
     "templates/enterprise-web-saas-14/v2.json",
 } | V030_CORE_RUNTIME_PATHS
 V030_REQUIRED_PATHS = V030_INTEGRITY_PATHS | {".codex-plugin/release-integrity.json"}
-V040_PLUGIN_VERSION = "0.5.15"
+V040_PLUGIN_VERSION = "0.5.16"
 V040_INTEGRITY_PATHS = V030_INTEGRITY_PATHS | {
     "NEW_DEVICE_TOOLS.md",
     "scripts/agent_workforce/git_broker.py",
@@ -1393,7 +1393,7 @@ def _validate_source(
     elif _version_at_least(version, (0, 3, 0)):
         raise PublishError(
             "UNSUPPORTED_PLUGIN_VERSION",
-            "Only the pinned Agent Workforce 0.3.0 and 0.5.15 bundle contracts are publishable",
+            "Only the pinned Agent Workforce 0.3.0 and 0.5.16 bundle contracts are publishable",
             details={"version": version},
         )
     _iter_files(source, source_filter=True)

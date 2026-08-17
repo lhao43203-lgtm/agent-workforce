@@ -1,4 +1,4 @@
-AGENT WORKFORCE 0.5.15：新设备 + 全新企业 Web/SaaS 项目开箱说明
+AGENT WORKFORCE 0.5.16：新设备 + 全新企业 Web/SaaS 项目开箱说明
 ================================================================
 
 给新设备上的 Codex：
@@ -9,7 +9,7 @@ AGENT WORKFORCE 0.5.15：新设备 + 全新企业 Web/SaaS 项目开箱说明
 本包用途与边界
 --------------
 
-这是“新设备 + 全新项目”的 Agent Workforce 0.5.15 / schema 9 安装包。全新项目默认采用
+这是“新设备 + 全新项目”的 Agent Workforce 0.5.16 / schema 9 安装包。全新项目默认采用
 历史模板 ID enterprise-web-saas-14 的 version 3：保留 v2 的 15 个永久岗位，并启用严格校验的 Sol/Luna 运行时策略。
 所有 v3 岗位窗口使用 gpt-5.6-sol + ultra（Codex 中文界面最下面、带“更快消耗使用额度”说明的最高档）；六个代码岗位才可按策略使用一个 gpt-5.6-luna + max 任务。
 version 1 和 version 2 模板保持不可变兼容，只有用户明确要求旧组织时才使用。
@@ -19,10 +19,10 @@ version 1 和 version 2 模板保持不可变兼容，只有用户明确要求�
 - 不要自动安装 Graphify、第三方 Skill、Plugin、Hook、MCP 或任何可选依赖。
 - 如果用户要延续旧项目，立即停止本流程，改用 manage-agent-workforce 的离线迁移协议。
 - schema 8 封存项目必须先安装 Agent Workforce 0.1.1，完成全部导入并恢复 ACTIVE，
-  然后再安装 0.3.0 升级到 schema 9，之后才升级到 0.5.15；不得用本包改写旧封存清单。
+  然后再安装 0.3.0 升级到 schema 9，之后才升级到 0.5.16；不得用本包改写旧封存清单。
 
 从 0.4.x/0.5.0/0.5.1/0.5.2 升级的 schema 9 项目如果由 doctor 报告
-WORK_REQUEST_TASK_BINDING_CONFLICT，可用 0.5.15 的 reconcile 做 fail-closed 迁移。它通过持久切换时间区分
+WORK_REQUEST_TASK_BINDING_CONFLICT，可用 0.5.16 的 reconcile 做 fail-closed 迁移。它通过持久切换时间区分
 缺少稳定任务/检查点账本的历史 ACK 与新 ACK；仅解析精确任务/接收岗位/消息组证据：DONE/CANCELLED 和证据完整的 BLOCKED 组归档；
 IN_PROGRESS 组从任务当前持久版本与检查点创建一个分组续跑。迁移写入唯一持久收据和匹配审计事件，
 不会改写或删除历史消息、投递、消费记录、命令结果、任务事件或任务检查点。证据或收据不匹配时保持冲突。
@@ -37,7 +37,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
 
 - NEW_DEVICE_TOOLS.md（换设备工具与 Skill 清单）
 
-- .codex-plugin/plugin.json（name=agent-workforce，version=0.5.15）
+- .codex-plugin/plugin.json（name=agent-workforce，version=0.5.16）
 - .codex-plugin/release-integrity.json
 - PORTABLE-MANIFEST.sha256（位于 ZIP 内，用于核对包内文件）
 - hooks/hooks.json
@@ -62,7 +62,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
 阶段 A：安全安装插件
 --------------------
 
-1. 读取 .codex-plugin/plugin.json，确认名称/版本精确为 agent-workforce 0.5.15。
+1. 读取 .codex-plugin/plugin.json，确认名称/版本精确为 agent-workforce 0.5.16。
 2. 执行 python --version，要求 Python 3.11 或更高版本。Python 不存在或版本过低时停止；
    禁止下载、复制或静默安装运行时。
 3. 从 <plugin-root> 执行：
@@ -88,7 +88,7 @@ ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。
    codex plugin add agent-workforce@personal --json
    codex plugin list
 
-   plugin add 必须返回 agent-workforce、personal、0.5.15；plugin list 必须显示已安装并启用。
+   plugin add 必须返回 agent-workforce、personal、0.5.16；plugin list 必须显示已安装并启用。
    codex 不可用时停止并告诉用户从 Personal 插件源安装/刷新，不得硬编码旧设备 codex.exe。
 8. 告诉用户完成下面三项人工步骤，然后停止安装阶段：
 
@@ -221,7 +221,7 @@ ownership 条目；只通过既有 approval/sync 协议切换模板指针/手册
 --------------------------
 
 请完整读取 START_HERE_NEW_DEVICE.txt。
-安装并校验 Agent Workforce 0.5.15。
+安装并校验 Agent Workforce 0.5.16。
 在当前项目执行 init、doctor，并 bootstrap
 enterprise-web-saas-14 version 3。
 不要自动安装任何可选依赖，先报告需要我批准的项目。
@@ -235,7 +235,7 @@ role_id、current employee_id、缺岗数、ownership 状态和 Graphify optiona
 
 只有以下条件全部满足，才能报告“企业组织已就绪”：
 
-- 0.5.15 关键文件和发布清单哈希通过，Personal 插件已安装并启用。
+- 0.5.16 关键文件和发布清单哈希通过，Personal 插件已安装并启用。
 - 用户已重启 Codex Desktop，并在新任务中审查/信任 Hooks。
 - 项目 init 成功，数据库 schema 为 9，doctor 已报告真实核心和可选能力状态。
 - enterprise-web-saas-14 version 3 快照已保存，受管 AGENTS.md 章节哈希有效。

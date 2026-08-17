@@ -48,7 +48,7 @@ Use a tagged release, not a moving branch:
 ```powershell
 git clone https://github.com/<owner>/agent-workforce.git
 cd agent-workforce
-git checkout v0.5.15
+git checkout v0.5.16
 python scripts\publish_plugin.py
 python scripts\publish_plugin.py --verify-only
 python scripts\install_personal_marketplace.py

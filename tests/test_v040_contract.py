@@ -3722,7 +3722,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
             )
         self.assertEqual(
             publish_plugin._validate_source(ROOT),
-            {"name": "agent-workforce", "version": "0.5.15"},
+            {"name": "agent-workforce", "version": "0.5.16"},
         )
 
     def test_v040_publisher_fails_closed_for_extra_skill_and_grill_files(self):
@@ -3972,7 +3972,7 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
         self.assertFalse((vendor / "SKILL.md").exists())
 
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
-        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.15")
+        self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.16")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn("NEW_DEVICE_TOOLS.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertNotIn("NEW_DEVICE_TOOLS.md", publish_plugin.V030_REQUIRED_PATHS)
