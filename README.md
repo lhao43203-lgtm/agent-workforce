@@ -36,6 +36,8 @@ Localized UI labels and task titles are not authoritative model evidence. Every 
 
 The plugin contains three active Skills: `$agent-workforce:manage-agent-workforce` for durable state and lifecycle work, `$agent-workforce:orchestrate-workforce-skills` for fixed-snapshot requirement intake, workstream/Skill selection, safe read-only discovery, and Graphify map policy, and `$agent-workforce:execute-sol-luna-work` for the governed Sol controller decision to work directly or delegate one bounded Luna task. It also includes lifecycle and ownership Hooks, a short-lived App Server coordinator, a standard-library Python CLI/service, a safe one-way publisher, and no MCP server.
 
+For a new device, see [New-device tools and Skills](NEW_DEVICE_TOOLS.md). The short version is: Python 3.11+, Windows PowerShell 5.1+, Git 2.40+, Codex Desktop/App Server, and the `codex` CLI are required; `gh` is only needed to maintain or publish this GitHub repository. Browser, URL-to-code, UI review, and GSAP Skills are optional catalog capabilities for website work and are not installed automatically.
+
 ## Install on this or a new device
 
 Python 3.11+ must be available as `python`. Codex Desktop and its App Server must be usable for automatic onboarding and lifecycle work; the plugin never downloads or copies a runtime or CLI. The optional Graphify runtime is not bundled in the portable ZIP and is never installed automatically; only the hardened adapter, lock, provenance, and license evidence travel with the plugin.

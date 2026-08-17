@@ -35,6 +35,8 @@ IN_PROGRESS 组从任务当前持久版本与检查点创建一个分组续跑�
 ZIP 必须解压为唯一顶层目录 agent-workforce，不得平铺或改名。本文件所在目录就是
 <plugin-root>。至少必须存在：
 
+- NEW_DEVICE_TOOLS.md（换设备工具与 Skill 清单）
+
 - .codex-plugin/plugin.json（name=agent-workforce，version=0.5.15）
 - .codex-plugin/release-integrity.json
 - PORTABLE-MANIFEST.sha256（位于 ZIP 内，用于核对包内文件）

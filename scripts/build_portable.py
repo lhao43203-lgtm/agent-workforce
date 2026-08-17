@@ -75,6 +75,7 @@ INCLUDED_TOP_LEVEL = {
     "LICENSE",
     "README.md",
     "README.zh-CN.md",
+    "NEW_DEVICE_TOOLS.md",
     "START_HERE_NEW_DEVICE.txt",
     "agent_workforce",
     "hooks",

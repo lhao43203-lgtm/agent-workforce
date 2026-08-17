@@ -10,6 +10,8 @@
 
 Version 0.5.15 keeps schema 9 and immutable enterprise template v3. It preserves all 15 v2 roles, identities, routing epochs, and finalized ownership entries, while adding bounded intake, durable same-task continuation, Git-baselined code writes, Release Manager recovery, and evidence-backed anti-hallucination review. Every v3 role window uses `gpt-5.6-sol` with Codex effort `ultra`; exactly six code roles may use one `gpt-5.6-luna` task with `max`. The bundled active Skills are manage, orchestrate, and execute-sol-luna-work.
 
+换设备安装清单见 [NEW_DEVICE_TOOLS.md](NEW_DEVICE_TOOLS.md)。必须准备 Python 3.11+、Windows PowerShell 5.1+、Git 2.40+、Codex Desktop/App Server 和 `codex` CLI；`gh` 只供维护者上传这个 GitHub 仓库。网页分析用的 URL-to-code、浏览器、UI 审查和 GSAP Skills 都是可选目录能力，不会随本插件自动安装。
+
 0.5.5 完成了旧版 ACK 的 fail-closed `reconcile` 迁移，包括早于稳定任务/检查点命令账本的 schema-1 正文，以及 0.5.1 至 0.5.3 产生的三字段身份记录和旧八字段失败续跑记录混合组。持久切换时间把这些历史记录与新 ACK 分开；切换后的 ACK 若缺少账本仍会失败。仅当多个已 ACK 工作请求与同一个接收任务构成精确的任务/接收岗位/消息组时，才写入唯一持久收据和匹配审计事件。`DONE`/`CANCELLED` 组以及证据完整的 `BLOCKED` 组会归档；`IN_PROGRESS` 组只会从任务当前的持久版本和检查点创建一次分组续跑，不采用各旧消息中的历史 next action。重复执行只会在精确收据已经存在时接受已完成的成员动作，并且只恢复被旧版本标记为已知自碰撞错误、且收据和载荷都精确匹配的分组动作。迁移不会改写或删除历史消息、投递、消费记录、命令结果、任务事件或任务检查点；证据缺失、格式错误、位于切换后或收据不匹配时仍保持冲突。若要只检查和迁移、暂不自动续跑，请先用 `{"mode":"fallback"}` 再执行 `init`，随后运行 `reconcile`；续跑动作会保持持久 `PENDING`，直到重新启用 auto 且 `doctor` 通过。
 
 [English](README.md) | 简体中文

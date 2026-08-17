@@ -3974,6 +3974,8 @@ class V040SkillAndPublisherContractTests(unittest.TestCase):
     def test_v040_publisher_inventory_requires_three_active_skills_and_v3(self):
         self.assertEqual(publish_plugin.V040_PLUGIN_VERSION, "0.5.15")
         self.assertIn("templates/enterprise-web-saas-14/v3.json", publish_plugin.V040_REQUIRED_PATHS)
+        self.assertIn("NEW_DEVICE_TOOLS.md", publish_plugin.V040_REQUIRED_PATHS)
+        self.assertNotIn("NEW_DEVICE_TOOLS.md", publish_plugin.V030_REQUIRED_PATHS)
         self.assertIn("skills/execute-sol-luna-work/SKILL.md", publish_plugin.V040_REQUIRED_PATHS)
         self.assertIn(
             "scripts/agent_workforce/git_broker.py",
